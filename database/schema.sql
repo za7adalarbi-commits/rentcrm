@@ -363,6 +363,13 @@ CREATE TABLE IF NOT EXISTS sync_log (
   pages_fetched INTEGER NOT NULL DEFAULT 0,
   error_message TEXT NOT NULL DEFAULT '',
   duration_ms INTEGER NOT NULL DEFAULT 0,
+  run_id TEXT NOT NULL DEFAULT '',
+  api_response_ms INTEGER NOT NULL DEFAULT 0,
+  db_processing_ms INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  remaining_count INTEGER NOT NULL DEFAULT 0,
+  cancelled BOOLEAN NOT NULL DEFAULT FALSE,
   started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   finished_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -540,9 +547,9 @@ CREATE TABLE IF NOT EXISTS sync_worker_state (
   locked_by TEXT NOT NULL DEFAULT '',
   lock_expires_at TIMESTAMPTZ,
   auto_sync_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-  interval_seconds INTEGER NOT NULL DEFAULT 43200,
-  interval_value INTEGER NOT NULL DEFAULT 12,
-  interval_unit TEXT NOT NULL DEFAULT 'hours',
+  interval_seconds INTEGER NOT NULL DEFAULT 300,
+  interval_value INTEGER NOT NULL DEFAULT 5,
+  interval_unit TEXT NOT NULL DEFAULT 'minutes',
   last_run_at TIMESTAMPTZ,
   last_success_at TIMESTAMPTZ,
   next_run_at TIMESTAMPTZ,
@@ -555,12 +562,25 @@ CREATE TABLE IF NOT EXISTS sync_worker_state (
   last_error TEXT NOT NULL DEFAULT '',
   last_trigger_type TEXT NOT NULL DEFAULT '',
   worker_heartbeat_at TIMESTAMPTZ,
+  current_run_id TEXT NOT NULL DEFAULT '',
+  last_successful_run_id TEXT NOT NULL DEFAULT '',
+  api_response_ms INTEGER NOT NULL DEFAULT 0,
+  db_processing_ms INTEGER NOT NULL DEFAULT 0,
+  avg_duration_ms INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  remaining_count INTEGER NOT NULL DEFAULT 0,
+  paused_by TEXT NOT NULL DEFAULT '',
+  paused_at TIMESTAMPTZ DEFAULT NULL,
+  stop_requested_at TIMESTAMPTZ DEFAULT NULL,
+  concurrent_detected_count INTEGER NOT NULL DEFAULT 0,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_role_read ON notifications (recipient_role, is_read, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_employee_active ON sessions (employee_id, is_revoked, expires_at);
 CREATE INDEX IF NOT EXISTS idx_sync_log_started_at ON sync_log (started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sync_log_run_id ON sync_log (run_id) WHERE COALESCE(run_id, '') <> '';
 CREATE INDEX IF NOT EXISTS idx_mirror_outbox_pending ON sheets_mirror_outbox (status, next_retry_at) WHERE status IN ('pending', 'retry');
 CREATE INDEX IF NOT EXISTS idx_error_logs_created_at ON error_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_shift_announcements_active ON shift_announcements (is_active, is_pinned, updated_at DESC);
@@ -1000,4 +1020,8 @@ CREATE INDEX IF NOT EXISTS idx_kb_quick_replies_cat_lang ON kb_quick_replies (ca
 CREATE INDEX IF NOT EXISTS idx_kb_revisions_entity_created ON kb_revisions (entity_type, entity_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_kb_revisions_created ON kb_revisions (created_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_follow_ups_status_date_created ON follow_ups (status, follow_up_date, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_problems_updated_desc ON problems (updated_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_activity_log_entity_date_created ON activity_log (entity_type, log_date, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_action_created ON sheets_mirror_outbox (status, action, created_at DESC);
 

@@ -263,6 +263,14 @@ function createRbacMockExecutor() {
       return hit ? { rows: [hit], rowCount: 1 } : { rows: [], rowCount: 0 };
     }
     if (sql.startsWith('INSERT INTO customers')) {
+      const safeTags = (() => {
+        try {
+          return JSON.parse(typeof params[12] === 'string' ? params[12] : '[]');
+        } catch {
+          return [];
+        }
+      })();
+      const ts = new Date(params[14] || Date.now());
       const rec = {
         id: params[0],
         customer_key: params[1],
@@ -275,32 +283,52 @@ function createRbacMockExecutor() {
         id_type: params[8],
         status: params[9],
         status_override: params[10],
-        assigned_employee_id: params[11],
-        assigned_employee_name: params[12],
-        notes: params[13],
-        tags: JSON.parse(params[14] || '[]'),
-        source: params[15],
-        created_at: new Date(params[16]),
-        updated_at: new Date(params[16])
+        notes: params[11],
+        tags: safeTags,
+        last_contact_at: params[13] || '',
+        source: 'manual',
+        created_at: ts,
+        updated_at: ts
       };
       state.customers.push(rec);
       return { rows: [rec], rowCount: 1 };
     }
     if (sql.startsWith('INSERT INTO customer_notes')) {
+      const ts = new Date(params[22] || Date.now());
       const note = {
         id: params[0],
         customer_id: params[1],
         reservation_id: params[2],
         reservation_number: params[3],
-        note_type: params[4],
-        content: params[5],
-        created_by_id: params[6],
-        created_by_name: params[7],
-        created_at: new Date(params[8]),
-        updated_at: new Date(params[8])
+        problem_id: params[4],
+        problem_number: params[5],
+        title: params[6],
+        note_type: params[7],
+        content: params[8],
+        status_id: params[9],
+        status_name: params[10],
+        status_color: params[11],
+        assigned_employee_id: params[12],
+        assigned_employee_name: params[13],
+        is_internal: Boolean(params[14]),
+        is_closed: Boolean(params[15]),
+        closed_at: params[16] || null,
+        closed_by_id: params[17] || '',
+        closed_by_name: params[18] || '',
+        source_section: params[19] || 'customer_profile',
+        created_by_id: params[20],
+        created_by_name: params[21],
+        updated_by_id: params[20],
+        updated_by_name: params[21],
+        created_at: ts,
+        updated_at: ts
       };
       state.customer_notes.push(note);
       return { rows: [note], rowCount: 1 };
+    }
+    if (sql.includes('FROM customer_notes WHERE id = $1')) {
+      const hit = state.customer_notes.find((n) => n.id === params[0]);
+      return hit ? { rows: [hit], rowCount: 1 } : { rows: [], rowCount: 0 };
     }
     if (sql.startsWith('UPDATE customers SET last_contact_at')) {
       const cust = state.customers.find((c) => c.id === params[0]);
@@ -397,7 +425,6 @@ test('EMPLOYEE_SECTION_GROUPS includes customer module permissions and backend c
   assert.ok(subGroup.items.some((i: any) => i.key === 'sub_view_cust_complaints'));
   assert.ok(subGroup.items.some((i: any) => i.key === 'sub_view_cust_timeline'));
   assert.ok(actGroup.items.some((i: any) => i.key === 'act_edit_customer'));
-  assert.ok(actGroup.items.some((i: any) => i.key === 'act_assign_customer'));
   assert.ok(actGroup.items.some((i: any) => i.key === 'act_add_customer_note'));
 
   assert.equal(core.ROLE_PERMISSION_MATRIX.general_manager.includes('view_customers'), true);
@@ -544,11 +571,11 @@ test('backend dispatchCrmRequest enforces granular RBAC on customer & follow-up/
   assert.equal(deniedProblems.success, false);
   assert.match(String(deniedProblems.message), /FORBIDDEN|صلاحية/);
 
-  // Customer agent without act_assign_customer cannot assign customer employee
+  // Customer agent without assign_customer_note cannot assign customer note employee
   const deniedAssign = await dispatchCrmRequest(executor, {
-    action: 'assignCustomerEmployee',
+    action: 'assignCustomerNoteEmployee',
     token: tokens.tokenCustomerAgent,
-    payload: { customerId: 'CUS_1', employeeId: 'EMP_SUP' }
+    payload: { noteId: 'NOTE_1', employeeId: 'EMP_SUP' }
   });
   assert.equal(deniedAssign.success, false);
   assert.match(String(deniedAssign.message), /FORBIDDEN|صلاحية/);

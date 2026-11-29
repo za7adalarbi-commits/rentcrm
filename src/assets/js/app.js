@@ -7,7 +7,7 @@
   var PREFS_KEY = 'rg_crm_user_prefs';
   var UI_SIMP_STORAGE_KEY = 'rg_crm_ui_simplification_v1';
   var ROUTE_FILTERS_STORAGE_KEY = 'rg_crm_route_filters_v1';
-  var VALID_ROUTES = ['dashboard', 'reservations', 'customers', 'my-followups', 'team-followups', 'problems', 'reports', 'employees', 'activity', 'settings'];
+  var VALID_ROUTES = ['dashboard', 'reservations', 'customers', 'knowledge-base', 'my-followups', 'team-followups', 'problems', 'reports', 'employees', 'activity', 'settings'];
 
   function saveRouteFilters(userOverride) {
     try {
@@ -409,7 +409,7 @@
     roleUiDefaults: {},
     previewSession: null,
     layoutPrefs: loadLayoutPrefs(null),
-    notifications: { items: [], unreadCount: 0 },
+    notifications: { items: [], unreadCount: 0, total: 0, page: 1, pageSize: 20 },
     announcements: [],
     activeLocks: [],
     handoverSettings: normalizeHandoverSettingsSafe({}),
@@ -2200,6 +2200,7 @@
       nav_dashboard: 'لوحة التحكم',
       nav_reservations: 'الحجوزات',
       nav_customers: 'العملاء',
+      nav_knowledge_base: 'مركز المعرفة',
       nav_inactive_reservations: 'الحجوزات غير الفعالة',
       nav_my_followups: 'متابعاتي',
       nav_team_followups: 'متابعات الفريق',
@@ -2284,6 +2285,7 @@
       nav_dashboard: 'Dashboard',
       nav_reservations: 'Reservations',
       nav_customers: 'Customers',
+      nav_knowledge_base: 'Knowledge Base',
       nav_inactive_reservations: 'Inactive Reservations',
       nav_my_followups: 'My Follow-Ups',
       nav_team_followups: 'Team Follow-Ups',
@@ -2434,7 +2436,10 @@
   async function refreshNotifications(opts) {
     if (!root.RGAuth.getUser()) return;
     var startEpoch = getCombinedNotifEpoch();
-    var payload = {};
+    var payload = {
+      page: Number((opts && opts.page) || (state.notifications && state.notifications.page) || 1),
+      pageSize: Number((opts && opts.pageSize) || (state.notifications && state.notifications.pageSize) || 20)
+    };
     if (opts && opts.silent) payload.silentRefresh = true;
     if (opts && opts.forceRefresh) payload.forceRefresh = true;
     var res = await root.RGApi.callApi('getNotifications', payload);
@@ -2810,6 +2815,10 @@
     function renderNotifPopoverHtml() {
       var isEnNotif = state.prefs.lang === 'en';
       var curItems = (state.notifications && state.notifications.items) || [];
+      var curPage = Math.max(1, Number((state.notifications && state.notifications.page) || 1));
+      var curPageSize = Math.max(1, Number((state.notifications && state.notifications.pageSize) || 20));
+      var curTotal = Number((state.notifications && state.notifications.total != null) ? state.notifications.total : curItems.length);
+      var totalNotifPages = Math.max(1, Math.ceil(curTotal / curPageSize));
       return (
         '<div class="notif-popover-head">' +
           '<div style="display:flex;align-items:center;gap:8px;">' +
@@ -2847,7 +2856,29 @@
                 '</button>' +
                 '<button type="button" class="btn btn-sm btn-danger notif-delete-btn" data-del-nid="' + escNotif(n.id) + '" title="' + (isEnNotif ? 'Delete notification' : 'حذف الإشعار') + '" aria-label="' + (isEnNotif ? 'Delete notification' : 'حذف الإشعار') + '">✕</button>' +
               '</div>';
-            }).join(''))
+            }).join('')) +
+        ((root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function')
+          ? root.RGCrmCore.renderResultsCounterHtml({
+              id: 'notif-results-counter',
+              total: curTotal,
+              displayedCount: curItems.length,
+              page: curPage,
+              pageSize: curPageSize,
+              isFiltered: false,
+              lang: state.prefs.lang,
+              entityLabelAr: 'إشعار',
+              entityLabelEn: 'notifications'
+            })
+          : '') +
+        (totalNotifPages > 1
+          ? '<div class="pagination-bar" style="padding:8px 12px;border-top:1px solid var(--border-hairline);">' +
+              '<span class="meta-inline">' + (isEnNotif ? 'Page ' : 'صفحة ') + curPage + (isEnNotif ? ' of ' : ' من ') + totalNotifPages + '</span>' +
+              '<div style="display:flex;gap:6px;">' +
+                '<button type="button" class="btn btn-sm" id="notif-prev-page"' + (curPage <= 1 ? ' disabled' : '') + '>' + (isEnNotif ? 'Previous' : 'السابق') + '</button>' +
+                '<button type="button" class="btn btn-sm" id="notif-next-page"' + (curPage >= totalNotifPages ? ' disabled' : '') + '>' + (isEnNotif ? 'Next' : 'التالي') + '</button>' +
+              '</div>' +
+            '</div>'
+          : '')
       );
     }
 
@@ -2988,6 +3019,32 @@
           }
         });
       });
+
+      var notifPrevBtn = pop.querySelector('#notif-prev-page');
+      if (notifPrevBtn) {
+        notifPrevBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var curP = Math.max(1, Number((state.notifications && state.notifications.page) || 1));
+          if (curP > 1) {
+            state.notifications.page = curP - 1;
+            refreshNotifications({ page: state.notifications.page, pageSize: state.notifications.pageSize || 20, forceRefresh: true });
+          }
+        });
+      }
+      var notifNextBtn = pop.querySelector('#notif-next-page');
+      if (notifNextBtn) {
+        notifNextBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var curP = Math.max(1, Number((state.notifications && state.notifications.page) || 1));
+          var pSz = Math.max(1, Number((state.notifications && state.notifications.pageSize) || 20));
+          var curT = Number((state.notifications && state.notifications.total) || 0);
+          var tP = Math.max(1, Math.ceil(curT / pSz));
+          if (curP < tP) {
+            state.notifications.page = curP + 1;
+            refreshNotifications({ page: state.notifications.page, pageSize: pSz, forceRefresh: true });
+          }
+        });
+      }
     }
 
     pop._rgRerender = function () {
@@ -3000,7 +3057,16 @@
   }
 
   async function renderActivityLog(container, ctx) {
-    var res = await root.RGApi.callApi('getActivityLogs', { abortKey: 'act:logs' });
+    var actState = (ctx && ctx.state && ctx.state.activityLog) ? ctx.state.activityLog : { page: 1, pageSize: 20 };
+    actState.page = Math.max(1, Number(actState.page || 1));
+    actState.pageSize = 20;
+    if (ctx && ctx.state) ctx.state.activityLog = actState;
+    var isEn = ctx && ctx.lang === 'en';
+    var res = await root.RGApi.callApi('getActivityLogs', {
+      page: actState.page,
+      pageSize: actState.pageSize,
+      abortKey: 'act:logs'
+    });
     if (res && res.aborted) return;
     if (!res || !res.success) {
       var errMsg = (res && res.message) || 'تعذر تحميل سجل النشاطات.';
@@ -3024,6 +3090,8 @@
       return;
     }
     var items = (res.data && res.data.items) || [];
+    var totalLogs = Number((res.data && res.data.total != null) ? res.data.total : items.length);
+    var totalLogPages = Math.max(1, Math.ceil(totalLogs / actState.pageSize));
     container.innerHTML =
       '<div class="surface-card">' +
         '<div class="section-header"><div><h2 class="section-title">' + ctx.t('nav_activity') + '</h2><p class="section-subtitle">سجل غير قابل للتعديل أو الحذف لجميع عمليات النظام مع مقارنة القيم قبل وبعد التعديل.</p></div></div>' +
@@ -3056,7 +3124,48 @@
                 '</tr>';
               }).join('') +
             '</tbody></table></div>') +
+        ((root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function')
+          ? root.RGCrmCore.renderResultsCounterHtml({
+              id: 'act-results-counter',
+              total: totalLogs,
+              displayedCount: items.length,
+              page: actState.page,
+              pageSize: actState.pageSize,
+              isFiltered: false,
+              lang: ctx && ctx.lang,
+              entityLabelAr: 'سجل',
+              entityLabelEn: 'logs'
+            })
+          : '') +
+        (totalLogPages > 1
+          ? '<div class="pagination-bar" style="margin-top:8px;">' +
+              '<span class="meta-inline">' + (isEn ? 'Page ' : 'صفحة ') + actState.page + (isEn ? ' of ' : ' من ') + totalLogPages + '</span>' +
+              '<div style="display:flex;gap:8px;">' +
+                '<button type="button" class="btn btn-sm" id="act-prev-page"' + (actState.page <= 1 ? ' disabled' : '') + '>' + (isEn ? 'Previous' : 'السابق') + '</button>' +
+                '<button type="button" class="btn btn-sm" id="act-next-page"' + (actState.page >= totalLogPages ? ' disabled' : '') + '>' + (isEn ? 'Next' : 'التالي') + '</button>' +
+              '</div>' +
+            '</div>'
+          : '') +
       '</div>';
+
+    var actPrev = container.querySelector('#act-prev-page');
+    if (actPrev) {
+      actPrev.addEventListener('click', function () {
+        if (actState.page > 1) {
+          actState.page -= 1;
+          renderActivityLog(container, ctx);
+        }
+      });
+    }
+    var actNext = container.querySelector('#act-next-page');
+    if (actNext) {
+      actNext.addEventListener('click', function () {
+        if (actState.page < totalLogPages) {
+          actState.page += 1;
+          renderActivityLog(container, ctx);
+        }
+      });
+    }
   }
 
   function cleanAutoBindQueryFromAddressBar() {
@@ -3271,6 +3380,7 @@
     { id: 'dashboard', key: 'nav_dashboard', group: 'ops', icon: 'M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z' },
     { id: 'reservations', key: 'nav_reservations', group: 'ops', icon: 'M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 16H5V9h14v11z' },
     { id: 'customers', key: 'nav_customers', group: 'ops', icon: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm13 14v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75' },
+    { id: 'knowledge-base', key: 'nav_knowledge_base', group: 'ops', icon: 'M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z' },
     { id: 'my-followups', key: 'nav_my_followups', group: 'ops', icon: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11' },
     { id: 'team-followups', key: 'nav_team_followups', group: 'ops', icon: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm14 14v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75' },
     { id: 'problems', key: 'nav_problems', group: 'ops', icon: 'M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01' },
@@ -3424,6 +3534,8 @@
           }
         };
       }
+      case 'knowledge-base':
+        return { action: 'getKnowledgeBaseDashboard', payload: {} };
       case 'my-followups':
         return { action: 'getMyFollowUps', payload: {} };
       case 'team-followups':
@@ -3492,6 +3604,11 @@
       case 'customers':
         if (root.RGCustomers && typeof root.RGCustomers.render === 'function') {
           await root.RGCustomers.render(slot, ctx);
+        }
+        break;
+      case 'knowledge-base':
+        if (root.RGKnowledgeBase && typeof root.RGKnowledgeBase.render === 'function') {
+          await root.RGKnowledgeBase.render(slot, ctx);
         }
         break;
       case 'my-followups':
@@ -4889,11 +5006,17 @@
   function applyNotificationsState(data) {
     if (!data) return;
     var cleanData = sanitizeClientNotifs(data);
-    state.notifications = cleanData;
-    lastFingerprints.notifications = computeFingerprintSafe(cleanData);
+    var prevN = state.notifications || { items: [], unreadCount: 0, total: 0, page: 1, pageSize: 20 };
+    var normalizedTotal = Number(cleanData.total != null ? cleanData.total : (Array.isArray(cleanData.items) ? cleanData.items.length : 0));
+    state.notifications = Object.assign({}, cleanData, {
+      total: normalizedTotal,
+      page: Number(cleanData.page || prevN.page || 1),
+      pageSize: Number(cleanData.pageSize || prevN.pageSize || 20)
+    });
+    lastFingerprints.notifications = computeFingerprintSafe(state.notifications);
     var badge = document.getElementById('notif-badge');
     if (badge) {
-      var count = cleanData.unreadCount || 0;
+      var count = state.notifications.unreadCount || 0;
       badge.textContent = String(count);
       badge.classList.toggle('hidden', count === 0);
     }

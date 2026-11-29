@@ -205,7 +205,7 @@ test('Centralized Role UI Defaults normalize and override global settings per ro
 });
 
 test('Shift Handover PDF payload separates Pickups and Returns when splitPickupsAndReturns is enabled', () => {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = core.getRiyadhTodayDateStr();
   const summary = core.computeShiftHandoverSummary({
     reservations: [
       {
