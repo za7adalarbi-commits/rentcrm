@@ -11,6 +11,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "worker": "tsx scripts/auto-sync-worker.ts",
+    "gateway": "tsx gateway/server.ts",
     "migrate:ui-overrides": "node scripts/migrate-ui-overrides.mjs",
     "test": "tsx --test tests/*.test.ts"
   },

@@ -20,7 +20,7 @@ import {
   invalidateScopes,
   runWithIdempotency
 } from './cache.js';
-import { getDatabaseUrl, runWithSavepoint, type DbClient, type DbExecutor } from './db.js';
+import { getDatabaseTransportMode, getDatabaseUrl, runWithSavepoint, type DbClient, type DbExecutor } from './db.js';
 import { isCoreFilesystemWritable, maskDatabaseUrl } from './coreBinding.js';
 import {
   buildRentalGateEndpointUrl,
@@ -5952,9 +5952,12 @@ export async function testDatabaseHealth(executor: DbExecutor, session: AuthSess
   const latencyMs = Math.max(1, Date.now() - startedAt);
   const row = countsRes.rows[0] || { res_cnt: '0', emp_cnt: '0', sync_cnt: '0' };
   const ok = Boolean(dbCheck.rows[0] && Number(dbCheck.rows[0].ok) === 1);
+  const transport = getDatabaseTransportMode();
+  const label = transport === 'gateway' ? 'PostgreSQL (بوابة Windows الآمنة)' : 'PostgreSQL';
   return {
     connected: ok,
     configured: true,
+    transport,
     latencyMs,
     mode: serverCfg.mode || 'neon',
     hasGasUrl: Boolean(serverCfg.gasWebAppUrl),
@@ -5963,8 +5966,8 @@ export async function testDatabaseHealth(executor: DbExecutor, session: AuthSess
     employeesCount: Number(row.emp_cnt || 0),
     syncLogsCount: Number(row.sync_cnt || 0),
     message: ok
-      ? `اتصال Neon PostgreSQL ناجح (${latencyMs}ms) — الحجوزات: ${row.res_cnt || 0} · الموظفون: ${row.emp_cnt || 0}.`
-      : 'تعذر التحقق من استجابة قاعدة بيانات Neon PostgreSQL.'
+      ? `اتصال ${label} ناجح (${latencyMs}ms) — الحجوزات: ${row.res_cnt || 0} · الموظفون: ${row.emp_cnt || 0}.`
+      : `تعذر التحقق من استجابة قاعدة بيانات ${label}.`
   };
 }
 

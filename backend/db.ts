@@ -3,6 +3,14 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import pg from 'pg';
 import { FIXED_SERVER_CONFIG } from './fixedConfig.js';
+import {
+  checkGatewayHealth,
+  createGatewayExecutor,
+  ensureGatewaySchema,
+  getGatewayPoolMetricsSnapshot,
+  isGatewayConfigured,
+  resetGatewayClientStateForTesting
+} from './gatewayDb.js';
 import { SCHEMA_SQL } from './schemaSql.js';
 
 const require = createRequire(import.meta.url);
@@ -31,6 +39,8 @@ let cachedPool: pg.Pool | null = null;
 let schemaInitialized = false;
 let schemaInitPromise: Promise<void> | null = null;
 
+export type DatabaseTransportMode = 'pg' | 'gateway' | 'none';
+
 export function getDatabaseUrl(): string {
   return String(
     process.env.DATABASE_URL ||
@@ -41,8 +51,25 @@ export function getDatabaseUrl(): string {
   ).trim();
 }
 
+export function getDatabaseTransportMode(): DatabaseTransportMode {
+  const forced = String(process.env.DB_TRANSPORT || '').trim().toLowerCase();
+  if (forced === 'gateway') {
+    return isGatewayConfigured() ? 'gateway' : 'none';
+  }
+  if (forced === 'pg' || forced === 'postgres' || forced === 'direct') {
+    return getDatabaseUrl() ? 'pg' : 'none';
+  }
+  if (getDatabaseUrl()) {
+    return 'pg';
+  }
+  if (isGatewayConfigured()) {
+    return 'gateway';
+  }
+  return 'none';
+}
+
 export function isDatabaseConfigured(): boolean {
-  return Boolean(getDatabaseUrl());
+  return getDatabaseTransportMode() !== 'none';
 }
 
 function shouldUseSsl(connectionString: string): boolean {
@@ -129,6 +156,9 @@ export function getPoolMetrics(): {
   waitingCount: number;
   maxPoolSize: number;
 } {
+  if (getDatabaseTransportMode() === 'gateway') {
+    return getGatewayPoolMetricsSnapshot();
+  }
   const isServerless = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
   const maxPoolSize = Number(process.env.PG_POOL_MAX || (isServerless ? 3 : 10)) || (isServerless ? 3 : 10);
   if (!cachedPool) {
@@ -194,6 +224,9 @@ export async function runWithSavepoint<T>(
 }
 
 export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
+  if (!poolInstance && getDatabaseTransportMode() === 'gateway') {
+    return createGatewayExecutor();
+  }
   const pool = poolInstance || getPool();
   return {
     async query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
@@ -1529,10 +1562,15 @@ export async function runAuditAndHealthMigrations(executor: DbExecutor): Promise
 }
 
 export async function ensureSchemaInitialized(executor: DbExecutor): Promise<void> {
+  const safeExec = ensureDbExecutor(executor);
+  if ((safeExec as any)?.__isGatewayExecutor === true) {
+    await ensureGatewaySchema();
+    return;
+  }
+
   if (schemaInitialized) return;
   if (schemaInitPromise) return schemaInitPromise;
 
-  const safeExec = ensureDbExecutor(executor);
   schemaInitPromise = (async () => {
     try {
       const check = await safeExec.query<{ reg: string | null; all_ok?: boolean }>(
@@ -2176,24 +2214,37 @@ export async function recalculateReservationExtensionCounts(
 export function resetSchemaInitFlagForTesting(): void {
   schemaInitialized = false;
   schemaInitPromise = null;
+  resetGatewayClientStateForTesting();
 }
 
 export async function checkDatabaseHealth(): Promise<{
   databaseConfigured: boolean;
   connected: boolean;
+  transport: DatabaseTransportMode;
   error?: string;
 }> {
-  if (!isDatabaseConfigured()) {
-    return { databaseConfigured: false, connected: false };
+  const transport = getDatabaseTransportMode();
+  if (transport === 'none') {
+    return { databaseConfigured: false, connected: false, transport };
+  }
+  if (transport === 'gateway') {
+    const gwHealth = await checkGatewayHealth();
+    return {
+      databaseConfigured: gwHealth.databaseConfigured,
+      connected: gwHealth.connected,
+      transport,
+      error: gwHealth.error
+    };
   }
   try {
     const exec = createPgExecutor();
     await exec.query('SELECT 1 AS ok');
-    return { databaseConfigured: true, connected: true };
+    return { databaseConfigured: true, connected: true, transport };
   } catch (err: any) {
     return {
       databaseConfigured: true,
       connected: false,
+      transport,
       error: String(err?.message || 'CONNECTION_FAILED').slice(0, 200)
     };
   }

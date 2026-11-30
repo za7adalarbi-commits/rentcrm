@@ -452,6 +452,7 @@
   var syncDiagnostics = [];
   var sseConnected = false;
   var sseErrorCount = 0;
+  var lastSseSeq = 0;
   var consecutiveSyncErrors = 0;
   var networkDegraded = false;
   var lastSyncVersion = 0;
@@ -5715,8 +5716,27 @@
     if (ev && ev.data) {
       try { evData = JSON.parse(ev.data); } catch (_e) { evData = null; }
     }
+    if (ev && ev.lastEventId) {
+      var parsedLastId = Number(ev.lastEventId);
+      if (isFinite(parsedLastId) && parsedLastId > lastSseSeq) lastSseSeq = parsedLastId;
+    }
+    if (evData && typeof evData.seq === 'number' && evData.seq > lastSseSeq) {
+      lastSseSeq = evData.seq;
+    }
+    if (evData && typeof evData.lastSeq === 'number' && evData.lastSeq > lastSseSeq) {
+      lastSseSeq = evData.lastSeq;
+    }
     if (ev && ev.type === 'ready' && evData && evData.appVersion) {
       checkForUpdates({ trigger: 'sse_ready', remoteVersionHint: evData.appVersion }).catch(function () {});
+      return;
+    }
+    if (ev && ev.type === 'rotate') {
+      stopSseConnection();
+      sseConnected = true;
+      sseErrorCount = 0;
+      if (root.RGAuth && root.RGAuth.getUser && root.RGAuth.getUser() && !isAppOfflineNow() && (!document || document.visibilityState !== 'hidden')) {
+        sseReconnectTimer = setTimeout(startSseConnection, 120);
+      }
       return;
     }
     if (evData && !recordSseEventOnce(evData)) return;
@@ -5743,7 +5763,8 @@
     if (!token || isAppOfflineNow()) return;
 
     try {
-      var src = new EventSource('/api/events?token=' + encodeURIComponent(token));
+      var sseUrl = '/api/events?token=' + encodeURIComponent(token) + (lastSseSeq > 0 ? '&since=' + encodeURIComponent(String(lastSseSeq)) : '');
+      var src = new EventSource(sseUrl);
       sseSource = src;
       src.addEventListener('open', function () {
         var wasDisconnected = sseErrorCount > 0;
@@ -5756,6 +5777,7 @@
         }
       });
       src.addEventListener('ready', handleIncomingSseEvent);
+      src.addEventListener('rotate', handleIncomingSseEvent);
       src.addEventListener('crm', handleIncomingSseEvent);
       src.addEventListener('delta', handleIncomingSseEvent);
       src.addEventListener('announcement', handleIncomingSseEvent);

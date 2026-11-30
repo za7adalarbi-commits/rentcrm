@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { DbClient, DbExecutor } from './db.js';
-import { getDatabaseUrl } from './db.js';
+import { isDatabaseConfigured } from './db.js';
 import { FIXED_SERVER_CONFIG, type FixedConnectionMode } from './fixedConfig.js';
 import {
   buildRentalGateEndpointUrl,
@@ -28,6 +28,7 @@ const ENC_PREFIX = 'enc:v1:';
 function deriveEncryptionKey(): Buffer {
   const seed = String(
     process.env.RG_ENCRYPTION_KEY ||
+    process.env.DB_GATEWAY_HMAC_SECRET ||
     process.env.DATABASE_URL ||
     process.env.POSTGRES_URL ||
     process.env.NEON_DATABASE_URL ||
@@ -432,7 +433,7 @@ export async function getGasAuthFlowDiagnostics(executor?: DbClient): Promise<Ga
         vercelEnv: resolvedEnvLabel,
         region: String(process.env.VERCEL_REGION || process.env.CLOUD_RUN_REGION || process.env.FUNCTION_REGION || '').trim(),
         hasRgEncryptionKey: Boolean(String(process.env.RG_ENCRYPTION_KEY || '').trim()),
-        resolvedMode: dbMode || normalizeMode(FIXED_SERVER_CONFIG.mode || process.env.CONNECTION_MODE) || (getDatabaseUrl() ? 'neon' : '')
+        resolvedMode: dbMode || normalizeMode(FIXED_SERVER_CONFIG.mode || process.env.CONNECTION_MODE) || (isDatabaseConfigured() ? 'neon' : '')
       };
     })(),
     requestContract: {
@@ -549,7 +550,7 @@ export async function resolveServerConfig(executor: DbClient): Promise<ResolvedS
   const dbBaseUrl = rawDbBase ? normalizeRgApiBaseUrl(rawDbBase) : '';
 
   const gasWebAppUrl = dbMode === 'sandbox' ? '' : (dbGasUrl || envGasUrl || fixedGasUrl);
-  const mode = dbMode || fixedMode || envMode || (getDatabaseUrl() ? 'neon' : (gasWebAppUrl ? 'gas' : 'sandbox'));
+  const mode = dbMode || fixedMode || envMode || (isDatabaseConfigured() ? 'neon' : (gasWebAppUrl ? 'gas' : 'sandbox'));
 
   return {
     mode,
@@ -574,7 +575,7 @@ export async function readPublicHealthAutoBind(
   let dbMode: FixedConnectionMode = '';
   let dbGasUrl = '';
 
-  if (executor && getDatabaseUrl()) {
+  if (executor && isDatabaseConfigured()) {
     try {
       const res = await executor.query<{ key: string; value: string }>(
         `SELECT key, value FROM settings WHERE key = ANY($1::text[])`,
@@ -590,7 +591,7 @@ export async function readPublicHealthAutoBind(
   }
 
   const resolvedGasUrl = dbMode === 'sandbox' ? '' : (dbGasUrl || envGasUrl || fixedGasUrl);
-  const resolvedMode = dbMode || fixedMode || (getDatabaseUrl() ? 'neon' : (resolvedGasUrl ? 'gas' : ''));
+  const resolvedMode = dbMode || fixedMode || (isDatabaseConfigured() ? 'neon' : (resolvedGasUrl ? 'gas' : ''));
   return {
     mode: resolvedMode,
     gasWebAppUrl: resolvedMode === 'sandbox' ? '' : resolvedGasUrl

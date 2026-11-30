@@ -13,12 +13,15 @@ import {
 import {
   createPgExecutor,
   ensureSchemaInitialized,
+  getDatabaseTransportMode,
   getDatabaseUrl,
   isDatabaseConfigured,
   resetPoolForReconfig,
   testDatabaseConnection,
+  type DatabaseTransportMode,
   type DbExecutor
 } from './db.js';
+import { isGatewayConfigured } from './gatewayDb.js';
 import { FIXED_SERVER_CONFIG, type FixedConnectionMode } from './fixedConfig.js';
 import {
   encryptServerSecret,
@@ -38,7 +41,9 @@ export interface SetupCapabilitiesResponse {
   writableCoreFiles: boolean;
   isServerless: boolean;
   databaseConfigured: boolean;
+  databaseTransport: DatabaseTransportMode;
   hasDatabaseUrl: boolean;
+  hasGatewayUrl: boolean;
   maskedDatabaseUrl: string;
   mode: FixedConnectionMode;
   gasWebAppUrl: string;
@@ -61,6 +66,7 @@ export async function getSetupCapabilities(
 ): Promise<SetupCapabilitiesResponse> {
   const writableCoreFiles = isCoreFilesystemWritable(rootDir);
   const dbUrl = getDatabaseUrl();
+  const gwConfigured = isGatewayConfigured();
   const resolved = executor
     ? await resolveServerConfig(executor).catch(() => null)
     : null;
@@ -68,7 +74,7 @@ export async function getSetupCapabilities(
   const mode =
     (resolved?.mode) ||
     normalizeMode(FIXED_SERVER_CONFIG.mode || process.env.CONNECTION_MODE) ||
-    (dbUrl ? 'neon' : ((process.env.GAS_WEBAPP_URL || FIXED_SERVER_CONFIG.gasWebAppUrl) ? 'gas' : 'sandbox'));
+    (isDatabaseConfigured() ? 'neon' : ((process.env.GAS_WEBAPP_URL || FIXED_SERVER_CONFIG.gasWebAppUrl) ? 'gas' : 'sandbox'));
 
   const gasWebAppUrl =
     (resolved?.gasWebAppUrl) ||
@@ -89,8 +95,12 @@ export async function getSetupCapabilities(
     writableCoreFiles,
     isServerless: process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME),
     databaseConfigured: isDatabaseConfigured(),
+    databaseTransport: getDatabaseTransportMode(),
     hasDatabaseUrl: Boolean(dbUrl),
-    maskedDatabaseUrl: maskDatabaseUrl(dbUrl),
+    hasGatewayUrl: gwConfigured,
+    maskedDatabaseUrl: dbUrl
+      ? maskDatabaseUrl(dbUrl)
+      : (gwConfigured ? 'HTTPS Gateway -> Local PostgreSQL (Windows)' : ''),
     mode,
     gasWebAppUrl,
     rgApiBaseUrl,
@@ -137,7 +147,7 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
 
   let mode = normalizeMode(payload.mode);
   if (!mode) {
-    if (str(payload.databaseUrl) || getDatabaseUrl()) mode = 'neon';
+    if (str(payload.databaseUrl) || isDatabaseConfigured()) mode = 'neon';
     else if (str(payload.gasWebAppUrl || payload.gasUrl)) mode = 'gas';
     else mode = 'sandbox';
   }
@@ -162,15 +172,15 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
 
   const inputDbUrl = str(payload.databaseUrl);
   if (inputDbUrl && !/^postgres(ql)?:\/\//i.test(inputDbUrl)) {
-    throw new Error('VALIDATION_ERROR: رابط قاعدة بيانات Neon غير صالح — يجب أن يبدأ بـ postgresql:// أو postgres://.');
+    throw new Error('VALIDATION_ERROR: رابط قاعدة بيانات PostgreSQL غير صالح — يجب أن يبدأ بـ postgresql:// أو postgres://.');
   }
   const existingDbUrl = getDatabaseUrl();
   const nextDbUrl = payload.clearDatabaseUrl === true
     ? ''
     : (inputDbUrl || existingDbUrl);
 
-  if (mode === 'neon' && !nextDbUrl) {
-    throw new Error('VALIDATION_ERROR: يرجى إدخال رابط قاعدة بيانات Neon PostgreSQL (DATABASE_URL) لتفعيل وضع قاعدة البيانات السحابية.');
+  if (mode === 'neon' && !nextDbUrl && !isGatewayConfigured()) {
+    throw new Error('VALIDATION_ERROR: يرجى إدخال رابط قاعدة بيانات PostgreSQL (DATABASE_URL) أو ضبط بوابة PostgreSQL (DB_GATEWAY_URL).');
   }
 
   const existingServerCfg = opts.executor ? await resolveServerConfig(opts.executor).catch(() => null) : null;
@@ -195,16 +205,26 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
   let activeExecutor: DbExecutor | undefined = opts.executor;
   let databaseConnected = false;
 
-  // Test & bind Neon PostgreSQL when mode === 'neon' (or a new databaseUrl was explicitly provided)
-  if ((mode === 'neon' || inputDbUrl) && nextDbUrl) {
+  // Test & bind PostgreSQL (direct or HTTPS Gateway) when mode === 'neon' (or a new databaseUrl was explicitly provided)
+  if ((mode === 'neon' || inputDbUrl) && (nextDbUrl || isGatewayConfigured())) {
     const dbUrlChanged = Boolean(inputDbUrl && inputDbUrl !== existingDbUrl);
     if (!opts.skipLiveDbTest) {
-      if (inputDbUrl || !activeExecutor) {
-        await testDatabaseConnection(nextDbUrl);
-      }
-      if (!activeExecutor || dbUrlChanged) {
-        await resetPoolForReconfig(nextDbUrl);
-        activeExecutor = createPgExecutor();
+      if (nextDbUrl) {
+        if (inputDbUrl || !activeExecutor) {
+          await testDatabaseConnection(nextDbUrl);
+        }
+        if (!activeExecutor || dbUrlChanged) {
+          await resetPoolForReconfig(nextDbUrl);
+          activeExecutor = createPgExecutor();
+          await ensureSchemaInitialized(activeExecutor);
+          if (opts.ensureSeededFn) {
+            await opts.ensureSeededFn(activeExecutor);
+          }
+        }
+      } else if (isGatewayConfigured()) {
+        if (!activeExecutor) {
+          activeExecutor = createPgExecutor();
+        }
         await ensureSchemaInitialized(activeExecutor);
         if (opts.ensureSeededFn) {
           await opts.ensureSeededFn(activeExecutor);
@@ -391,8 +411,12 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
     saved: true,
     mode,
     databaseConnected,
+    databaseTransport: getDatabaseTransportMode(),
     hasDatabaseUrl: Boolean(nextDbUrl),
-    maskedDatabaseUrl: maskDatabaseUrl(nextDbUrl),
+    hasGatewayUrl: isGatewayConfigured(),
+    maskedDatabaseUrl: nextDbUrl
+      ? maskDatabaseUrl(nextDbUrl)
+      : (isGatewayConfigured() ? 'HTTPS Gateway -> Local PostgreSQL (Windows)' : ''),
     gasWebAppUrl: mode === 'sandbox' ? '' : gasUrl,
     rgApiBaseUrl: nextBaseUrl,
     neonSyncUrl,
