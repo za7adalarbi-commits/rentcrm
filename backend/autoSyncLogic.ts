@@ -4,9 +4,15 @@
  */
 
 export const MIN_AUTO_SYNC_SECONDS = 1;
-export const MAX_AUTO_SYNC_SECONDS = 43200; // 12 hours
-export const DEFAULT_AUTO_SYNC_SECONDS = 43200; // 12 hours default
+export const MAX_AUTO_SYNC_SECONDS = 43200; // 12 hours max allowed
+export const DEFAULT_AUTO_SYNC_SECONDS = 300; // 5 minutes safe default
+export const SHORT_INTERVAL_WARNING_THRESHOLD_SECONDS = 60;
 export const MAX_RETRY_BACKOFF_SECONDS = 300; // 5 minutes ceiling for backoff retries
+
+export function isShortIntervalWarning(intervalSeconds: number): boolean {
+  const n = Number(intervalSeconds);
+  return Number.isFinite(n) && n > 0 && n < SHORT_INTERVAL_WARNING_THRESHOLD_SECONDS;
+}
 
 export type AutoSyncUnit = 'seconds' | 'minutes' | 'hours';
 export type AutoSyncWorkerStatus = 'running' | 'stopped' | 'error';
@@ -107,10 +113,10 @@ export function validateAutoSyncSettingsInput(input: {
         valid: false,
         error: 'VALIDATION_ERROR: يرجى إدخال رقم صحيح لفترة المزامنة التلقائية.',
         intervalSeconds: DEFAULT_AUTO_SYNC_SECONDS,
-        value: 12,
-        unit: 'hours',
-        legacyHours: 12,
-        legacyMinutes: 0
+        value: 5,
+        unit: 'minutes',
+        legacyHours: 0,
+        legacyMinutes: 5
       };
     }
     const mult = unitToSecondsMultiplier(unit);
@@ -152,10 +158,10 @@ export function validateAutoSyncSettingsInput(input: {
         valid: false,
         error: 'VALIDATION_ERROR: يرجى إدخال رقم صحيح لفترة المزامنة التلقائية.',
         intervalSeconds: DEFAULT_AUTO_SYNC_SECONDS,
-        value: 12,
-        unit: 'hours',
-        legacyHours: 12,
-        legacyMinutes: 0
+        value: 5,
+        unit: 'minutes',
+        legacyHours: 0,
+        legacyMinutes: 5
       };
     }
     if (secNum < MIN_AUTO_SYNC_SECONDS) {
@@ -198,10 +204,10 @@ export function validateAutoSyncSettingsInput(input: {
         valid: false,
         error: 'VALIDATION_ERROR: قيم الساعات والدقائق يجب أن تكون أرقاماً صالحة غير سالبة.',
         intervalSeconds: DEFAULT_AUTO_SYNC_SECONDS,
-        value: 12,
-        unit: 'hours',
-        legacyHours: 12,
-        legacyMinutes: 0
+        value: 5,
+        unit: 'minutes',
+        legacyHours: 0,
+        legacyMinutes: 5
       };
     }
     const exactSeconds = Math.round(h * 3600 + m * 60);
@@ -233,8 +239,8 @@ export function validateAutoSyncSettingsInput(input: {
     unit = derived.unit;
   } else {
     rawSeconds = DEFAULT_AUTO_SYNC_SECONDS;
-    parsedDisplayValue = 12;
-    unit = 'hours';
+    parsedDisplayValue = 5;
+    unit = 'minutes';
   }
 
   const legacy = computeLegacyHoursMinutes(rawSeconds);

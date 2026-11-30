@@ -248,6 +248,23 @@ export async function runAutoSyncCycle(
     if (msg.includes('SYNC_IN_PROGRESS')) {
       return { executed: false, reason: 'already_in_progress', nextRunAt };
     }
+    if (err?.isSyncCancelled || msg.includes('SYNC_CANCELLED')) {
+      const updatedState = await readWorkerStateRow(executor);
+      const cancelNext = updatedState?.next_run_at
+        ? (updatedState.next_run_at instanceof Date ? updatedState.next_run_at.toISOString() : String(updatedState.next_run_at))
+        : computeNextScheduledRunAt({
+            enabled: cfg.enabled,
+            intervalSeconds: cfg.intervalSeconds,
+            nowMs: Date.now(),
+            reason: 'auto_completed'
+          });
+      return {
+        executed: false,
+        reason: 'error',
+        nextRunAt: cancelNext,
+        error: msg
+      };
+    }
     const updatedState = await readWorkerStateRow(executor);
     const errNext = updatedState?.next_run_at
       ? (updatedState.next_run_at instanceof Date ? updatedState.next_run_at.toISOString() : String(updatedState.next_run_at))

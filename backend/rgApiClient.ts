@@ -146,6 +146,8 @@ export interface RgFetchRetryOptions {
   maxRetries?: number;
   retryBaseDelayMs?: number;
   endpointLabel?: string;
+  signal?: AbortSignal;
+  onRetry?: () => void;
 }
 
 const isRetryableRgStatus = (status: number) =>
@@ -159,10 +161,63 @@ export async function rgFetchWithRetry(
   const maxRetries = Math.max(1, Math.min(4, Number(opts.maxRetries ?? 3) || 3));
   const retryBaseDelayMs = Math.max(0, Math.min(2000, Number(opts.retryBaseDelayMs ?? 150)));
   const timeoutMs = Math.max(3000, Math.min(60000, Number(opts.timeoutMs ?? 25000) || 25000));
+  const externalSignal = opts.signal;
+
+  const throwIfExternallyAborted = () => {
+    if (externalSignal && externalSignal.aborted) {
+      const abortErr: any = new Error('SYNC_ABORTED: تم إيقاف عملية المزامنة بناءً على طلب المستخدم.');
+      abortErr.name = 'AbortError';
+      abortErr.noRetry = true;
+      abortErr.permanent = true;
+      abortErr.isSyncCancelled = true;
+      throw abortErr;
+    }
+  };
+
+  const waitBackoff = async (attemptIdx: number): Promise<void> => {
+    if (retryBaseDelayMs <= 0) return;
+    throwIfExternallyAborted();
+    const expMs = Math.min(10000, retryBaseDelayMs * Math.pow(2, Math.max(0, attemptIdx - 1)));
+    const jitterMs = Math.floor(Math.random() * Math.min(250, Math.max(10, retryBaseDelayMs)));
+    const totalWaitMs = expMs + jitterMs;
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const onAbort = () => {
+        if (timer) clearTimeout(timer);
+        if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+        const abortErr: any = new Error('SYNC_ABORTED: تم إيقاف عملية المزامنة بناءً على طلب المستخدم.');
+        abortErr.name = 'AbortError';
+        abortErr.noRetry = true;
+        abortErr.permanent = true;
+        abortErr.isSyncCancelled = true;
+        reject(abortErr);
+      };
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          onAbort();
+          return;
+        }
+        externalSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      timer = setTimeout(() => {
+        if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+        resolve();
+      }, totalWaitMs);
+    });
+  };
 
   let lastErr: any = null;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    throwIfExternallyAborted();
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let onExtAbort: (() => void) | null = null;
+    if (ctrl && externalSignal) {
+      onExtAbort = () => {
+        try { ctrl.abort(); } catch {}
+      };
+      if (externalSignal.aborted) onExtAbort();
+      else externalSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
     const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch {} }, timeoutMs) : null;
     try {
       const resp = await fetchFn(targetUrl, {
@@ -171,21 +226,27 @@ export async function rgFetchWithRetry(
         headers: opts.headers
       });
       if (timer) clearTimeout(timer);
+      if (ctrl && externalSignal && onExtAbort) {
+        externalSignal.removeEventListener('abort', onExtAbort);
+      }
+      throwIfExternallyAborted();
       if (resp.ok || !isRetryableRgStatus(resp.status) || attempt === maxRetries) {
         return resp;
       }
-      if (retryBaseDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, retryBaseDelayMs * attempt));
-      }
+      if (typeof opts.onRetry === 'function') opts.onRetry();
+      await waitBackoff(attempt);
     } catch (err: any) {
       if (timer) clearTimeout(timer);
+      if (ctrl && externalSignal && onExtAbort) {
+        externalSignal.removeEventListener('abort', onExtAbort);
+      }
+      throwIfExternallyAborted();
       lastErr = err;
       if (err?.noRetry || err?.permanent || attempt >= maxRetries) {
         throw err;
       }
-      if (retryBaseDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, retryBaseDelayMs * attempt));
-      }
+      if (typeof opts.onRetry === 'function') opts.onRetry();
+      await waitBackoff(attempt);
     }
   }
   throw lastErr || new Error(`RG_API_NETWORK_ERROR${opts.endpointLabel ? ` (${opts.endpointLabel})` : ''}`);

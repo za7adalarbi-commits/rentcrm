@@ -259,7 +259,18 @@
             }).join('') +
           '</tbody></table></div>' +
         '</div>';
-      }).join('');
+      }).join('') +
+      ((core && typeof core.renderResultsCounterHtml === 'function')
+        ? core.renderResultsCounterHtml({
+            id: 'inact-id-lookup-counter',
+            total: bookings.length,
+            displayedCount: bookings.length,
+            isFiltered: true,
+            lang: ctx && ctx.lang,
+            entityLabelAr: 'حجز',
+            entityLabelEn: 'bookings'
+          })
+        : '');
     }
 
     async function executeLookup() {
@@ -631,6 +642,22 @@
             '<tbody>' + rowsHtml + '</tbody>' +
           '</table>' +
         '</div>' +
+        (core && typeof core.renderResultsCounterHtml === 'function'
+          ? core.renderResultsCounterHtml({
+              id: 'inact-results-counter',
+              total: currentTotal,
+              displayedCount: currentItems.length,
+              page: state.page,
+              pageSize: state.pageSize,
+              isFiltered: Boolean(
+                state.search || state.reservationNumber || state.companyNumber || state.company ||
+                state.newCompanyName || state.status || state.reason || state.dateFrom || state.dateTo || state.actionBy
+              ),
+              lang: ctx && ctx.lang,
+              entityLabelAr: 'حجز',
+              entityLabelEn: 'bookings'
+            })
+          : '') +
         '<div class="rg-inactive-pagination">' +
           '<div class="rg-inactive-total-label">' + (isEn ? 'Total' : 'إجمالي') + ' <strong class="tabular-nums">' + currentTotal + '</strong> ' + (isEn ? 'items' : 'عنصر') + '</div>' +
           '<div class="rg-inactive-pages-group">' +

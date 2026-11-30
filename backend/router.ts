@@ -216,7 +216,7 @@ export async function dispatchCrmRequest(
         result = await queries.getActivityLogs(executor, session, payload);
         break;
       case 'getNotifications':
-        result = await queries.getNotifications(executor, session);
+        result = await queries.getNotifications(executor, session, payload);
         break;
       case 'markNotificationRead':
         result = await queries.markNotificationRead(executor, session, payload);
@@ -253,6 +253,18 @@ export async function dispatchCrmRequest(
         break;
       case 'getSyncStatus':
         result = await queries.getSyncStatus(executor, session);
+        break;
+      case 'pauseAutoSync':
+        result = await queries.pauseAutoSync(executor, session, payload);
+        break;
+      case 'resumeAutoSync':
+        result = await queries.resumeAutoSync(executor, session, payload);
+        break;
+      case 'stopCurrentSync':
+        result = await queries.stopCurrentSync(executor, session);
+        break;
+      case 'getDeveloperSyncDiagnostics':
+        result = await queries.getDeveloperSyncDiagnostics(executor, session, payload);
         break;
       case 'getTriggerStatus':
         result = await queries.getTriggerStatus(executor, session);
@@ -403,8 +415,14 @@ export async function dispatchCrmRequest(
       case 'getOutboxCleanupPreview':
         result = await outboxPreview.getOutboxCleanupPreview(executor, session, payload);
         break;
+      case 'cancelOutboxPreview':
+        result = await outboxPreview.cancelOutboxPreview(executor, session, payload);
+        break;
       case 'getSheetsSyncControlStatus':
         result = await outboxPreview.getSheetsSyncControlStatus(executor, session);
+        break;
+      case 'getShiftHandoverDataset':
+        result = await queries.getShiftHandoverDataset(executor, session, payload);
         break;
       case 'getCustomers':
         result = await queries.getCustomers(executor, session, payload);
@@ -533,12 +551,7 @@ export async function dispatchCrmRequest(
         result = await kbService.exportKbBackup(executor, session);
         break;
       default:
-        return {
-          success: false,
-          message: 'الإجراء المطلوب غير معروف.',
-          data: null,
-          error: `UNKNOWN_ACTION: ${action}`
-        };
+        throw new Error(`UNKNOWN_ACTION: الإجراء المطلوب غير معروف (${action}).`);
     }
 
     const outResult = result;
@@ -597,7 +610,7 @@ export async function dispatchCrmRequest(
   } catch (err: any) {
     const msg = String(err?.message || 'حدث خطأ غير متوقع.');
     const errorCode = msg.includes(':') ? msg.split(':')[0].trim() : 'SERVER_ERROR';
-    const isExpectedClientErr = /^(UNAUTHORIZED|FORBIDDEN|VALIDATION_ERROR|NOT_FOUND|INVALID_CREDENTIALS|ACCOUNT_DISABLED|DUPLICATE_USERNAME|DUPLICATE_ENTRY|NO_RG_TOKEN|DATABASE_CONNECTION_ERROR|CONFLICT_STALE_DATA|RATE_LIMITED|DUPLICATE_SUBMISSION|SYNC_IN_PROGRESS)/.test(errorCode);
+    const isExpectedClientErr = /^(UNAUTHORIZED|FORBIDDEN|VALIDATION_ERROR|NOT_FOUND|INVALID_CREDENTIALS|ACCOUNT_DISABLED|DUPLICATE_USERNAME|DUPLICATE_ENTRY|NO_RG_TOKEN|DATABASE_CONNECTION_ERROR|CONFLICT_STALE_DATA|RATE_LIMITED|DUPLICATE_SUBMISSION|SYNC_IN_PROGRESS|UNKNOWN_ACTION)/.test(errorCode);
     if (!isExpectedClientErr) {
       await logBackendError(executor, 'router', action, err, { payload });
     }

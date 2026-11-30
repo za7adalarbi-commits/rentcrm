@@ -36,6 +36,7 @@ import {
   getSetupCapabilities as readSetupCapabilities
 } from './setupService.js';
 import {
+  DEFAULT_AUTO_SYNC_SECONDS,
   computeNextScheduledRunAt,
   deriveWorkerStatus,
   normalizeAutoSyncConfig,
@@ -48,14 +49,17 @@ import {
 import {
   emitSyncWorkerStatusRealtime,
   enqueueSheetsMirror,
+  ensureWorkerStateRow,
   extractRentalGatePagePayload,
   flushSheetsMirrorOutbox,
+  getActiveSyncRunState,
   getLastSyncBatchMutatedAt,
   ingestIncrementalSyncBatch,
   mapExtensionRowToClient,
   mapReservationRowToClient,
   pullFromRentalGateDirect,
   readWorkerStateRow,
+  requestStopCurrentSync,
   retryFailedSyncRecords,
   sanitizeExcludedStatusesList,
   triggerGasIncrementalSyncAction,
@@ -1384,11 +1388,14 @@ export async function getDashboard(
   );
 }
 
-async function fetchNotificationsForSession(client: DbClient, session: AuthSession) {
+async function fetchNotificationsForSession(client: DbClient, session: AuthSession, payload: Record<string, any> = {}) {
   const userId = str(session.user.id);
   const userRole = str(session.user.role);
-  const res = await client.query(
-    `SELECT * FROM notifications
+  const page = Math.max(1, num(payload?.page, 1));
+  const pageSize = Math.min(100, Math.max(1, num(payload?.pageSize, 60)));
+  const offset = (page - 1) * pageSize;
+
+  const baseWhere = `
      WHERE (
        BTRIM(COALESCE(recipient_employee_id, '')) = $1
        OR (
@@ -1402,11 +1409,25 @@ async function fetchNotificationsForSession(client: DbClient, session: AuthSessi
          WHERE nd.notification_id = notifications.id
            AND BTRIM(COALESCE(nd.employee_id, '')) = $1
            AND nd.deleted_at IS NOT NULL
-       )
-     ORDER BY created_at DESC
-     LIMIT 60`,
-    [userId, userRole]
-  );
+       )`;
+
+  const [countRes, res] = await Promise.all([
+    client.query<{ total_cnt: number; unread_cnt: number }>(
+      `SELECT COUNT(DISTINCT id)::int AS total_cnt,
+              COUNT(DISTINCT id) FILTER (WHERE is_read = FALSE)::int AS unread_cnt
+       FROM notifications
+       ${baseWhere}`,
+      [userId, userRole]
+    ).catch(() => ({ rows: [] as Array<{ total_cnt: number; unread_cnt: number }> })),
+    client.query(
+      `SELECT * FROM notifications
+       ${baseWhere}
+       ORDER BY created_at DESC
+       LIMIT $3 OFFSET $4`,
+      [userId, userRole, pageSize, offset]
+    )
+  ]);
+
   const items = res.rows.map((n) => ({
     id: str(n.id),
     recipientEmployeeId: str(n.recipient_employee_id),
@@ -1419,14 +1440,22 @@ async function fetchNotificationsForSession(client: DbClient, session: AuthSessi
     isRead: Boolean(n.is_read),
     createdAt: n.created_at instanceof Date ? n.created_at.toISOString() : str(n.created_at)
   }));
+  const total = countRes.rows[0]?.total_cnt !== undefined ? num(countRes.rows[0].total_cnt, items.length) : items.length;
+  const unreadCount = countRes.rows[0]?.unread_cnt !== undefined
+    ? num(countRes.rows[0].unread_cnt, items.filter((n) => !n.isRead).length)
+    : items.filter((n) => !n.isRead).length;
   return {
     items,
-    unreadCount: items.filter((n) => !n.isRead).length
+    unreadCount,
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize))
   };
 }
 
-export async function getNotifications(executor: DbExecutor, session: AuthSession) {
-  return fetchNotificationsForSession(executor, session);
+export async function getNotifications(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  return fetchNotificationsForSession(executor, session, payload);
 }
 
 export async function getAppBootstrap(
@@ -1609,6 +1638,7 @@ export async function getReservations(
 
   const isCalendarMode = toBool(payload.calendarMode);
   const isExportMode = toBool(payload.exportMode);
+  const isHandoverMode = toBool(payload.handoverMode);
   const calFrom = str(payload.calendarFrom).slice(0, 10);
   const calTo = str(payload.calendarTo).slice(0, 10);
   if (isCalendarMode && /^\d{4}-\d{2}-\d{2}$/.test(calFrom) && /^\d{4}-\d{2}-\d{2}$/.test(calTo)) {
@@ -1739,8 +1769,8 @@ export async function getReservations(
   }
 
   const page = Math.max(1, num(payload.page, 1));
-  const maxAllowedPageSize = (isCalendarMode || isExportMode) ? 2500 : 200;
-  const defaultPageSize = isCalendarMode ? 2500 : 25;
+  const maxAllowedPageSize = (isCalendarMode || isExportMode || isHandoverMode) ? 2500 : 200;
+  const defaultPageSize = (isCalendarMode || isHandoverMode) ? 2500 : 25;
   const pageSize = Math.min(maxAllowedPageSize, Math.max(1, num(payload.pageSize, defaultPageSize)));
   const offset = (page - 1) * pageSize;
 
@@ -1873,7 +1903,7 @@ export async function getReservations(
   ]);
 
   const mappedMain = rowsRes.rows.map((r) => mapReservationRowToClient(r, false));
-  if (isCalendarMode && mappedMain.length > 0) {
+  if ((isCalendarMode || isHandoverMode) && mappedMain.length > 0) {
     const resIds = mappedMain.map((m) => str(m.id)).filter(Boolean);
     const resNums = mappedMain.map((m) => str(m.reservationNumber)).filter(Boolean);
     const extRes = await executor.query(
@@ -3232,19 +3262,27 @@ export async function removeAssignment(executor: DbExecutor, session: AuthSessio
 }
 
 export async function getMyFollowUps(executor: DbExecutor, session: AuthSession, _payload: Record<string, any> = {}) {
-  const [resRows, fuRows, allFuRows, empRows, settingsMap] = await Promise.all([
+  const [resRows, resCntQ, fuRows, fuCntQ, allFuRows, empRows, settingsMap] = await Promise.all([
     executor.query(
       `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
-       WHERE r.assigned_employee_ids @> $1::jsonb
+       WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb
        ORDER BY r.source_order ASC NULLS LAST, r.updated_at DESC
        LIMIT 500`,
       [JSON.stringify([session.user.id])]
     ),
+    executor.query<{ cnt: number }>(
+      `SELECT COUNT(DISTINCT id)::int AS cnt FROM reservations WHERE deleted_at IS NULL AND assigned_employee_ids @> $1::jsonb`,
+      [JSON.stringify([session.user.id])]
+    ).catch(() => ({ rows: [] as Array<{ cnt: number }> })),
     executor.query(
       `SELECT * FROM follow_ups WHERE employee_id = $1 ORDER BY created_at DESC LIMIT 300`,
       [session.user.id]
     ),
+    executor.query<{ cnt: number }>(
+      `SELECT COUNT(DISTINCT id)::int AS cnt FROM follow_ups WHERE employee_id = $1`,
+      [session.user.id]
+    ).catch(() => ({ rows: [] as Array<{ cnt: number }> })),
     executor.query(
       `SELECT * FROM follow_ups WHERE action LIKE '%@%' OR notes LIKE '%@%' ORDER BY created_at DESC LIMIT 600`
     ),
@@ -3267,11 +3305,19 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
     ? Array.from(new Set(rawPinned.map((x) => str(x)).filter(Boolean))).slice(0, crmCore.MAX_PINNED_CRITICAL_RESERVATIONS || 3)
     : [];
 
+  const assignedReservations = redactReservationsList(resRows.rows.map((r) => mapReservationRowToClient(r, false)), session.user);
+  const followUps = fuRows.rows.map(formatFollowUpRow);
+  const assignedTotal = resCntQ.rows[0]?.cnt !== undefined ? num(resCntQ.rows[0].cnt, assignedReservations.length) : assignedReservations.length;
+  const followUpsTotal = fuCntQ.rows[0]?.cnt !== undefined ? num(fuCntQ.rows[0].cnt, followUps.length) : followUps.length;
+
   return {
-    assignedReservations: redactReservationsList(resRows.rows.map((r) => mapReservationRowToClient(r, false)), session.user),
-    followUps: fuRows.rows.map(formatFollowUpRow),
+    assignedReservations,
+    followUps,
     mentionFollowUps,
-    pinnedCriticalIds
+    pinnedCriticalIds,
+    assignedTotal,
+    followUpsTotal,
+    mentionsTotal: mentionFollowUps.length
   };
 }
 
@@ -3310,8 +3356,31 @@ export async function getTeamFollowUps(executor: DbExecutor, session: AuthSessio
     if (searchCondFu) clauses.push(searchCondFu);
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  const fuRes = await executor.query(`SELECT * FROM follow_ups ${where} ORDER BY created_at DESC LIMIT 500`, params);
-  return { items: fuRes.rows.map(formatFollowUpRow) };
+  const hasExplicitPaging = payload.page !== undefined || payload.pageSize !== undefined;
+  const page = Math.max(1, num(payload.page, 1));
+  const pageSize = hasExplicitPaging
+    ? Math.min(200, Math.max(1, num(payload.pageSize, 20)))
+    : 500;
+  const offset = (page - 1) * pageSize;
+
+  const listParams = [...params, pageSize, offset];
+  const [countRes, fuRes] = await Promise.all([
+    executor.query<{ cnt: number }>(`SELECT COUNT(DISTINCT id)::int AS cnt FROM follow_ups ${where}`, params)
+      .catch(() => ({ rows: [] as Array<{ cnt: number }> })),
+    executor.query(
+      `SELECT * FROM follow_ups ${where} ORDER BY created_at DESC LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    )
+  ]);
+  const items = fuRes.rows.map(formatFollowUpRow);
+  const total = countRes.rows[0]?.cnt !== undefined ? num(countRes.rows[0].cnt, items.length) : items.length;
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize))
+  };
 }
 
 // ---------- PROBLEMS & TICKETS ----------
@@ -3698,7 +3767,7 @@ export async function deleteProblem(executor: DbExecutor, session: AuthSession, 
 export async function getProblems(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
   requirePermission(session, 'view_problems');
   const params: any[] = [];
-  const clauses: string[] = [];
+  const clauses: string[] = [`deleted_at IS NULL`];
   if (payload.status) {
     params.push(str(payload.status));
     clauses.push(`status = $${params.length}`);
@@ -3729,7 +3798,23 @@ export async function getProblems(executor: DbExecutor, session: AuthSession, pa
     if (searchCondPrb) clauses.push(searchCondPrb);
   }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  const prbRes = await executor.query(`SELECT * FROM problems ${where} ORDER BY updated_at DESC LIMIT 400`, params);
+  const hasExplicitPaging = payload.page !== undefined || payload.pageSize !== undefined;
+  const page = Math.max(1, num(payload.page, 1));
+  const pageSize = hasExplicitPaging
+    ? Math.min(200, Math.max(1, num(payload.pageSize, 20)))
+    : 400;
+  const offset = (page - 1) * pageSize;
+
+  const listParams = [...params, pageSize, offset];
+  const [countRes, prbRes] = await Promise.all([
+    executor.query<{ cnt: number }>(`SELECT COUNT(DISTINCT id)::int AS cnt FROM problems ${where}`, params)
+      .catch(() => ({ rows: [] as Array<{ cnt: number }> })),
+    executor.query(
+      `SELECT * FROM problems ${where} ORDER BY updated_at DESC LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    )
+  ]);
+
   const updMap = new Map<string, any[]>();
   if (prbRes.rows.length > 0) {
     const pIds = prbRes.rows.map((p) => str(p.id)).filter(Boolean);
@@ -3745,7 +3830,14 @@ export async function getProblems(executor: DbExecutor, session: AuthSession, pa
     }
   }
   const items = prbRes.rows.map((p) => formatProblemRow(p, updMap));
-  return { items, total: items.length };
+  const total = countRes.rows[0]?.cnt !== undefined ? num(countRes.rows[0].cnt, items.length) : items.length;
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize))
+  };
 }
 
 export async function getProblemDetails(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
@@ -4416,28 +4508,54 @@ export async function getActivityLogs(executor: DbExecutor, session: AuthSession
     params.push(str(payload.dateTo));
     clauses.push(`log_date <= $${params.length}`);
   }
+  if (payload.search) {
+    const searchCondAct = buildPgSearchCondition([
+      'user_name',
+      'action_type',
+      'entity_type',
+      'entity_id',
+      'details'
+    ], payload.search, params);
+    if (searchCondAct) clauses.push(searchCondAct);
+  }
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  const limit = Math.min(500, Math.max(20, num(payload.limit, 200)));
-  params.push(limit);
-  const res = await executor.query(
-    `SELECT * FROM activity_log ${where} ORDER BY created_at DESC LIMIT $${params.length}`,
-    params
-  );
+  const hasExplicitPaging = payload.page !== undefined || payload.pageSize !== undefined;
+  const page = Math.max(1, num(payload.page, 1));
+  const pageSize = hasExplicitPaging
+    ? Math.min(200, Math.max(1, num(payload.pageSize, 20)))
+    : Math.min(500, Math.max(20, num(payload.limit, 200)));
+  const offset = (page - 1) * pageSize;
+
+  const listParams = [...params, pageSize, offset];
+  const [countRes, res] = await Promise.all([
+    executor.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM activity_log ${where}`, params)
+      .catch(() => ({ rows: [] as Array<{ cnt: number }> })),
+    executor.query(
+      `SELECT * FROM activity_log ${where} ORDER BY created_at DESC LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    )
+  ]);
+  const items = res.rows.map((l) => ({
+    id: str(l.id),
+    userId: str(l.user_id),
+    userName: str(l.user_name),
+    userRole: str(l.user_role),
+    actionType: str(l.action_type),
+    entityType: str(l.entity_type),
+    entityId: str(l.entity_id),
+    details: str(l.details),
+    changes: parseJsonArray(l.changes),
+    logDate: str(l.log_date),
+    logTime: str(l.log_time),
+    createdAt: l.created_at instanceof Date ? l.created_at.toISOString() : str(l.created_at)
+  }));
+  const total = countRes.rows[0]?.cnt !== undefined ? num(countRes.rows[0].cnt, items.length) : items.length;
   return {
-    items: res.rows.map((l) => ({
-      id: str(l.id),
-      userId: str(l.user_id),
-      userName: str(l.user_name),
-      userRole: str(l.user_role),
-      actionType: str(l.action_type),
-      entityType: str(l.entity_type),
-      entityId: str(l.entity_id),
-      details: str(l.details),
-      changes: parseJsonArray(l.changes),
-      logDate: str(l.log_date),
-      logTime: str(l.log_time),
-      createdAt: l.created_at instanceof Date ? l.created_at.toISOString() : str(l.created_at)
-    }))
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize))
   };
 }
 
@@ -5286,11 +5404,12 @@ function buildWorkerTelemetrySummary(
     const s = str(v);
     return s;
   };
+  const activeRun = getActiveSyncRunState();
   const latestLog = logs[0] || null;
   const lastSuccessLog = logs.find((l) => l.status === 'success' || l.status === 'partial') || null;
   const isSyncing = Boolean(
-    workerRow?.is_syncing &&
-    (!workerRow?.lock_expires_at || Date.parse(String(workerRow.lock_expires_at)) > Date.now())
+    activeRun ||
+    (workerRow?.is_syncing && (!workerRow?.lock_expires_at || Date.parse(String(workerRow.lock_expires_at)) > Date.now()))
   );
   const consecutiveErrors = num(workerRow?.consecutive_errors, 0);
   const lastError = str(workerRow?.last_error || (latestLog?.status === 'error' ? latestLog?.errorMessage : ''));
@@ -5321,17 +5440,30 @@ function buildWorkerTelemetrySummary(
     intervalSeconds: syncCfg.intervalSeconds,
     intervalValue: syncCfg.value,
     intervalUnit: syncCfg.unit,
+    currentRunId: activeRun?.runId || str(workerRow?.current_run_id || ''),
+    lastSuccessfulRunId: str(workerRow?.last_successful_run_id || lastSuccessLog?.runId || ''),
     lastRunAt,
     lastSuccessAt,
     nextRunAt: nextRunAtRaw,
     lastDurationMs: num(workerRow?.last_duration_ms, latestLog ? num(latestLog.durationMs, 0) : 0),
+    avgDurationMs: num(workerRow?.avg_duration_ms, latestLog ? num(latestLog.durationMs, 0) : 0),
+    apiResponseMs: activeRun ? activeRun.apiResponseMs : num(workerRow?.api_response_ms, latestLog ? num(latestLog.apiResponseMs, 0) : 0),
+    dbProcessingMs: activeRun ? activeRun.dbProcessingMs : num(workerRow?.db_processing_ms, latestLog ? num(latestLog.dbProcessingMs, 0) : 0),
     importedCount: workerRow?.last_run_at ? num(workerRow?.last_imported_count, 0) : num(latestLog?.importedCount, 0),
     updatedCount: workerRow?.last_run_at ? num(workerRow?.last_updated_count, 0) : num(latestLog?.updatedCount, 0),
     extensionsCount: workerRow?.last_run_at ? num(workerRow?.last_extensions_count, 0) : num(latestLog?.extensionsCount, 0),
     errorCount: num(workerRow?.error_count, logs.filter((l) => l.status === 'error').length),
+    failedCount: activeRun ? activeRun.failedCount : num(workerRow?.failed_count, latestLog ? num(latestLog.failedCount, 0) : 0),
+    retryCount: activeRun ? activeRun.retryCount : num(workerRow?.retry_count, latestLog ? num(latestLog.retryCount, 0) : 0),
+    remainingCount: activeRun ? activeRun.remainingCount : num(workerRow?.remaining_count, 0),
+    concurrentDetectedCount: num(workerRow?.concurrent_detected_count, 0),
     consecutiveErrors,
     lastError,
     lastTriggerType: str(workerRow?.last_trigger_type || ''),
+    pausedBy: str(workerRow?.paused_by || ''),
+    pausedAt: isoOrEmpty(workerRow?.paused_at),
+    stopRequestedAt: activeRun?.stopRequestedAt || isoOrEmpty(workerRow?.stop_requested_at),
+    activePhase: activeRun?.phase || '',
     workerHeartbeatAt: isoOrEmpty(workerRow?.worker_heartbeat_at),
     updatedAt: isoOrEmpty(workerRow?.updated_at),
     runtimeWorkerActive: getAutoSyncWorkerRuntimeStatus().running
@@ -5341,7 +5473,7 @@ function buildWorkerTelemetrySummary(
 export async function getSyncStatus(executor: DbExecutor, session: AuthSession) {
   requireApiAccess(session);
   const [logRes, ckRes, map, serverCfg, workerRow] = await Promise.all([
-    executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 20`),
+    executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 25`),
     executor.query(`SELECT * FROM sync_checkpoints ORDER BY updated_at DESC LIMIT 5`),
     getSettingsMap(executor),
     resolveServerConfig(executor),
@@ -5349,6 +5481,7 @@ export async function getSyncStatus(executor: DbExecutor, session: AuthSession) 
   ]);
   const logs = logRes.rows.map((s) => ({
     id: str(s.id),
+    runId: str(s.run_id || ''),
     triggeredById: str(s.triggered_by_id),
     triggeredByName: str(s.triggered_by_name),
     status: str(s.status),
@@ -5358,6 +5491,12 @@ export async function getSyncStatus(executor: DbExecutor, session: AuthSession) 
     pagesFetched: num(s.pages_fetched),
     errorMessage: str(s.error_message),
     durationMs: num(s.duration_ms),
+    apiResponseMs: num(s.api_response_ms),
+    dbProcessingMs: num(s.db_processing_ms),
+    failedCount: num(s.failed_count),
+    retryCount: num(s.retry_count),
+    remainingCount: num(s.remaining_count),
+    cancelled: Boolean(s.cancelled),
     startedAt: s.started_at instanceof Date ? (isNaN(s.started_at.getTime()) ? '' : s.started_at.toISOString()) : str(s.started_at),
     finishedAt: s.finished_at instanceof Date ? (isNaN(s.finished_at.getTime()) ? '' : s.finished_at.toISOString()) : str(s.finished_at)
   }));
@@ -5384,7 +5523,9 @@ export async function getSyncStatus(executor: DbExecutor, session: AuthSession) 
   );
   const worker = buildWorkerTelemetrySummary(workerRow, syncCfg, logs);
   return {
+    dbConnected: true,
     hasToken: Boolean(serverCfg.rgToken || serverCfg.gasWebAppUrl),
+    hasDirectToken: Boolean(serverCfg.rgToken),
     autoSyncEnabled: syncCfg.enabled,
     autoSyncIntervalSeconds: syncCfg.intervalSeconds,
     autoSyncIntervalValue: syncCfg.value,
@@ -5393,14 +5534,24 @@ export async function getSyncStatus(executor: DbExecutor, session: AuthSession) 
     autoSyncIntervalMinutes: syncInterval.minutes,
     workerStatus: worker.status,
     isSyncing: worker.isSyncing,
+    currentRunId: worker.currentRunId,
+    lastSuccessfulRunId: worker.lastSuccessfulRunId,
     lastRunAt: worker.lastRunAt,
     lastSuccessAt: worker.lastSuccessAt,
     nextRunAt: worker.nextRunAt,
     lastDurationMs: worker.lastDurationMs,
+    avgDurationMs: worker.avgDurationMs,
+    apiResponseMs: worker.apiResponseMs,
+    dbProcessingMs: worker.dbProcessingMs,
     errorCount: worker.errorCount,
+    failedCount: worker.failedCount,
+    retryCount: worker.retryCount,
+    remainingCount: worker.remainingCount,
+    concurrentDetectedCount: worker.concurrentDetectedCount,
     consecutiveErrors: worker.consecutiveErrors,
     lastError: worker.lastError,
     worker,
+    activeRun: getActiveSyncRunState(),
     lastSync: logs[0] || null,
     lastReconciliation: (primaryCheckpoint && primaryCheckpoint.meta) || null,
     lastCheckpointStatus: primaryCheckpoint ? str(primaryCheckpoint.last_status) : '',
@@ -6306,17 +6457,26 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
       status: deriveWorkerStatus({ enabled: wEnabled, isSyncing: wIsSyncing, consecutiveErrors: wConsecErr, lastError: wLastErr }),
       isSyncing: wIsSyncing,
       autoSyncEnabled: wEnabled,
-      intervalSeconds: num(rawWorkerRow.interval_seconds, 43200),
-      intervalValue: num(rawWorkerRow.interval_value, 12),
-      intervalUnit: str(rawWorkerRow.interval_unit || 'hours'),
+      intervalSeconds: num(rawWorkerRow.interval_seconds, DEFAULT_AUTO_SYNC_SECONDS),
+      intervalValue: num(rawWorkerRow.interval_value, 5),
+      intervalUnit: str(rawWorkerRow.interval_unit || 'minutes'),
+      currentRunId: str(rawWorkerRow.current_run_id || ''),
+      lastSuccessfulRunId: str(rawWorkerRow.last_successful_run_id || ''),
       lastRunAt: rawWorkerRow.last_run_at instanceof Date ? rawWorkerRow.last_run_at.toISOString() : str(rawWorkerRow.last_run_at),
       lastSuccessAt: rawWorkerRow.last_success_at instanceof Date ? rawWorkerRow.last_success_at.toISOString() : str(rawWorkerRow.last_success_at),
       nextRunAt: rawWorkerRow.next_run_at instanceof Date ? rawWorkerRow.next_run_at.toISOString() : str(rawWorkerRow.next_run_at),
       lastDurationMs: num(rawWorkerRow.last_duration_ms, 0),
+      avgDurationMs: num(rawWorkerRow.avg_duration_ms, 0),
+      apiResponseMs: num(rawWorkerRow.api_response_ms, 0),
+      dbProcessingMs: num(rawWorkerRow.db_processing_ms, 0),
       importedCount: num(rawWorkerRow.last_imported_count, 0),
       updatedCount: num(rawWorkerRow.last_updated_count, 0),
       extensionsCount: num(rawWorkerRow.last_extensions_count, 0),
       errorCount: num(rawWorkerRow.error_count, 0),
+      failedCount: num(rawWorkerRow.failed_count, 0),
+      retryCount: num(rawWorkerRow.retry_count, 0),
+      remainingCount: num(rawWorkerRow.remaining_count, 0),
+      concurrentDetectedCount: num(rawWorkerRow.concurrent_detected_count, 0),
       consecutiveErrors: wConsecErr,
       lastError: wLastErr,
       lastTriggerType: str(rawWorkerRow.last_trigger_type || ''),
@@ -9054,7 +9214,7 @@ export async function updateCustomerNote(
              WHEN $9::boolean THEN CASE WHEN COALESCE(closed_by_name, '') = '' THEN $11::text ELSE closed_by_name END
              ELSE ''::text
            END,
-           updated_by_id = $10, updated_by_name = $11, updated_at = $12::timestamptz
+           updated_by_id = $10::text, updated_by_name = $11::text, updated_at = $12::timestamptz
        WHERE id = $1`,
       [noteId, val.title, val.noteType, val.content, str(stObj.id), str(stObj.name), str(stObj.color), val.isInternal, isClosed, session.user.id, session.user.name, nowIso, explicitClosedAt]
     );
@@ -9487,5 +9647,318 @@ export async function getCustomerNoteHistory(
     }))
   };
 }
+
+// ---------- DEVELOPER SYNC CONTROLS & DIAGNOSTICS + SHIFT HANDOVER FULL DATASET ----------
+
+function assertSyncControlPermission(session: AuthSession) {
+  requireApiAccess(session);
+  const canControl =
+    session.role === 'developer' ||
+    crmCore.canUserPerform(session.user, 'manage_developer_tools') ||
+    crmCore.canUserPerform(session.user, 'manage_settings');
+  if (!canControl) {
+    throw new Error('FORBIDDEN: ليس لديك صلاحية التحكم في عمليات المزامنة التلقائية.');
+  }
+}
+
+export async function pauseAutoSync(
+  executor: DbExecutor,
+  session: AuthSession,
+  _payload: Record<string, any> = {}
+) {
+  assertSyncControlPermission(session);
+  const nowIso = new Date().toISOString();
+  await executor.withTransaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO settings (key, value, updated_by, updated_at)
+       VALUES ('auto_sync_enabled', 'false', $1, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = 'false', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [session.user.name]
+    );
+    await ensureWorkerStateRow(tx);
+    await tx.query(
+      `UPDATE sync_worker_state
+       SET status = 'stopped',
+           auto_sync_enabled = FALSE,
+           next_run_at = NULL,
+           paused_by = $1,
+           paused_at = $2::timestamptz,
+           updated_at = NOW()
+       WHERE id = 'primary'`,
+      [session.user.name, nowIso]
+    ).catch(() => undefined);
+    await logActivity(tx, session.user, 'إيقاف المزامنة التلقائية مؤقتاً', 'Settings', 'auto_sync', `تم إيقاف الجدولة بواسطة ${session.user.name}`);
+  });
+  notifyAutoSyncConfigChanged();
+  invalidateScopes(executor, ['settings', 'sync']);
+  void emitSyncWorkerStatusRealtime(executor, 'syncWorkerPaused', session.user.id).catch(() => undefined);
+  return {
+    paused: true,
+    pausedAt: nowIso,
+    pausedBy: session.user.name,
+    status: await getSyncStatus(executor, session)
+  };
+}
+
+export async function resumeAutoSync(
+  executor: DbExecutor,
+  session: AuthSession,
+  _payload: Record<string, any> = {}
+) {
+  assertSyncControlPermission(session);
+  const map = await getSettingsMap(executor);
+  const cfg = normalizeAutoSyncConfig({ ...map, auto_sync_enabled: true });
+  const nextRunAt = computeNextScheduledRunAt({
+    enabled: true,
+    intervalSeconds: cfg.intervalSeconds,
+    nowMs: Date.now(),
+    consecutiveErrors: 0,
+    reason: 'config_changed'
+  });
+
+  await executor.withTransaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO settings (key, value, updated_by, updated_at)
+       VALUES ('auto_sync_enabled', 'true', $1, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = 'true', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [session.user.name]
+    );
+    await ensureWorkerStateRow(tx);
+    await tx.query(
+      `UPDATE sync_worker_state
+       SET status = 'running',
+           auto_sync_enabled = TRUE,
+           interval_seconds = $1,
+           interval_value = $2,
+           interval_unit = $3,
+           next_run_at = $4::timestamptz,
+           consecutive_errors = 0,
+           paused_by = '',
+           paused_at = NULL,
+           updated_at = NOW()
+       WHERE id = 'primary'`,
+      [cfg.intervalSeconds, cfg.value, cfg.unit, nextRunAt]
+    ).catch(() => undefined);
+    await logActivity(tx, session.user, 'استئناف المزامنة التلقائية', 'Settings', 'auto_sync', `تم استئناف الجدولة كل ${cfg.intervalSeconds} ثانية بواسطة ${session.user.name}`);
+  });
+  notifyAutoSyncConfigChanged();
+  invalidateScopes(executor, ['settings', 'sync']);
+  void emitSyncWorkerStatusRealtime(executor, 'syncWorkerResumed', session.user.id).catch(() => undefined);
+  return {
+    resumed: true,
+    nextRunAt,
+    intervalSeconds: cfg.intervalSeconds,
+    status: await getSyncStatus(executor, session)
+  };
+}
+
+export async function stopCurrentSync(
+  executor: DbExecutor,
+  session: AuthSession
+) {
+  assertSyncControlPermission(session);
+  const stopRes = await requestStopCurrentSync(executor, { id: session.user.id, name: session.user.name });
+  invalidateScopes(executor, ['settings', 'sync']);
+  return {
+    ...stopRes,
+    status: await getSyncStatus(executor, session)
+  };
+}
+
+export async function getDeveloperSyncDiagnostics(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  if (
+    !session ||
+    session.role !== 'developer' ||
+    !crmCore.canUserPerform(session.user, 'manage_developer_tools')
+  ) {
+    throw new Error('FORBIDDEN: تشخيصات المزامنة المتقدمة متاحة للمبرمج (Developer) فقط.');
+  }
+
+  const runIdFilter = str(payload.runId);
+  const [syncStatus, dbHealthQ, slowQ, lockQ] = await Promise.all([
+    getSyncStatus(executor, session),
+    executor.query(`SELECT NOW() AS server_time`).then(() => ({ ok: true, error: '' })).catch((e: any) => ({ ok: false, error: str(e?.message || e) })),
+    executor.query(
+      `SELECT pid, state, COALESCE(EXTRACT(EPOCH FROM (NOW() - query_start)) * 1000, 0)::int AS duration_ms, LEFT(query, 240) AS query_text
+       FROM pg_stat_activity
+       WHERE datname = current_database()
+         AND state = 'active'
+         AND pid <> pg_backend_pid()
+         AND query_start IS NOT NULL
+         AND NOW() - query_start > INTERVAL '1500 milliseconds'
+       ORDER BY duration_ms DESC
+       LIMIT 10`
+    ).catch(() => ({ rows: [] as any[] })),
+    executor.query(
+      `SELECT id, is_syncing, locked_by, lock_expires_at, current_run_id, last_successful_run_id,
+              api_response_ms, db_processing_ms, avg_duration_ms, failed_count, retry_count, remaining_count,
+              concurrent_detected_count, paused_by, paused_at, stop_requested_at
+       FROM sync_worker_state
+       WHERE id = 'primary'
+       LIMIT 1`
+    ).catch(() => ({ rows: [] as any[] }))
+  ]);
+
+  const allLogs = Array.isArray(syncStatus.logs) ? syncStatus.logs : [];
+  const filteredLogs = runIdFilter
+    ? allLogs.filter((l: any) => str(l.runId).toLowerCase().includes(runIdFilter.toLowerCase()) || str(l.id).toLowerCase().includes(runIdFilter.toLowerCase()))
+    : allLogs;
+  const failedLogs = allLogs.filter((l: any) => l.status === 'error' || l.status === 'partial' || l.cancelled || Number(l.failedCount || 0) > 0);
+  const slowLogs = allLogs.filter((l: any) => Number(l.durationMs || 0) >= 5000);
+  const rawW = lockQ.rows?.[0] || {};
+
+  return {
+    generatedAt: new Date().toISOString(),
+    runIdFilter,
+    dbConnected: dbHealthQ.ok,
+    dbError: dbHealthQ.error,
+    rgTokenConfigured: syncStatus.hasToken,
+    hasDirectToken: syncStatus.hasDirectToken,
+    activeRun: getActiveSyncRunState(),
+    worker: syncStatus.worker,
+    lockState: {
+      isSyncing: Boolean(rawW.is_syncing),
+      lockedBy: str(rawW.locked_by),
+      lockExpiresAt: rawW.lock_expires_at instanceof Date ? rawW.lock_expires_at.toISOString() : str(rawW.lock_expires_at),
+      currentRunId: str(rawW.current_run_id),
+      lastSuccessfulRunId: str(rawW.last_successful_run_id),
+      concurrentDetectedCount: num(rawW.concurrent_detected_count, 0),
+      pausedBy: str(rawW.paused_by),
+      pausedAt: rawW.paused_at instanceof Date ? rawW.paused_at.toISOString() : str(rawW.paused_at),
+      stopRequestedAt: rawW.stop_requested_at instanceof Date ? rawW.stop_requested_at.toISOString() : str(rawW.stop_requested_at)
+    },
+    logs: filteredLogs,
+    failedLogs,
+    slowLogs,
+    slowQueries: (slowQ.rows || []).map((q: any) => ({
+      pid: num(q.pid, 0),
+      state: str(q.state),
+      durationMs: num(q.duration_ms, 0),
+      queryText: str(q.query_text)
+    }))
+  };
+}
+
+export async function getShiftHandoverDataset(
+  executor: DbExecutor,
+  session: AuthSession,
+  _payload: Record<string, any> = {}
+) {
+  requireApiAccess(session);
+  const settings = await getSettingsMap(executor);
+  const allowAgentViewAll = settings.allow_agent_view_all !== false;
+  const scopeParams: any[] = [];
+  const resScopeWhere = session.user.role === 'agent' && !allowAgentViewAll
+    ? (scopeParams.push(JSON.stringify([session.user.id])), `WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb`)
+    : `WHERE r.deleted_at IS NULL`;
+
+  const handoverSelectCols = RESERVATION_CLIENT_COLUMNS
+    .split(',')
+    .map((c) => c.trim())
+    .filter(Boolean)
+    .concat(['reference_number', 'paid_amount', 'delivery_failure_reason', 'driver_notes'])
+    .map((c) => `r.${c}`)
+    .join(', ');
+
+  const [resCountRes, resRows, extRows, fuRows, prbRows, empRows, syncRes] = await Promise.all([
+    executor.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM reservations r ${resScopeWhere}`,
+      scopeParams
+    ).catch(() => ({ rows: [] as Array<{ cnt: number }> })),
+    executor.query(
+      `SELECT ${handoverSelectCols},
+              EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
+       FROM reservations r
+       ${resScopeWhere}
+       ORDER BY COALESCE(NULLIF(r.extended_until_date, ''), NULLIF(r.end_date, ''), r.start_date) DESC,
+                r.source_order ASC NULLS LAST,
+                r.created_at DESC
+       LIMIT 25000`,
+      scopeParams
+    ),
+    executor.query(`SELECT * FROM extensions`).catch(() => ({ rows: [] as any[] })),
+    executor.query(`SELECT * FROM follow_ups ORDER BY created_at DESC LIMIT 10000`).catch(() => ({ rows: [] as any[] })),
+    executor.query(`SELECT * FROM problems WHERE deleted_at IS NULL ORDER BY updated_at DESC, created_at DESC LIMIT 5000`).catch(() => ({ rows: [] as any[] })),
+    executor.query(`SELECT id, name, username, role, status, job_title FROM employees ORDER BY created_at ASC`).catch(() => ({ rows: [] as any[] })),
+    executor.query(`SELECT last_run_at, last_success_at FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] as any[] }))
+  ]);
+
+  const mappedReservations = (resRows.rows || []).map((r) => mapReservationRowToClient(r, false));
+  const extByResId: Record<string, any[]> = {};
+  const extByResNum: Record<string, any[]> = {};
+  const extBySourceId: Record<string, any[]> = {};
+  for (const exRow of extRows.rows || []) {
+    const ex = mapExtensionRowToClient(exRow);
+    if (ex.reservationId) {
+      if (!extByResId[ex.reservationId]) extByResId[ex.reservationId] = [];
+      extByResId[ex.reservationId].push(ex);
+    }
+    if (ex.reservationNumber) {
+      if (!extByResNum[ex.reservationNumber]) extByResNum[ex.reservationNumber] = [];
+      extByResNum[ex.reservationNumber].push(ex);
+    }
+    if (ex.sourceReservationId) {
+      if (!extBySourceId[ex.sourceReservationId]) extBySourceId[ex.sourceReservationId] = [];
+      extBySourceId[ex.sourceReservationId].push(ex);
+    }
+  }
+
+  let activeCount = 0;
+  let cancelledCount = 0;
+  let rejectedCount = 0;
+  for (const item of mappedReservations) {
+    const seenExt = new Set<string>();
+    const collected: any[] = [];
+    const pools = [
+      extByResId[item.id] || [],
+      extByResNum[item.reservationNumber] || [],
+      item.sourceReservationId ? (extBySourceId[item.sourceReservationId] || []) : []
+    ];
+    for (const pool of pools) {
+      for (const ex of pool) {
+        const k = str(ex.id || ex.extensionNumber);
+        if (k && seenExt.has(k)) continue;
+        if (k) seenExt.add(k);
+        collected.push(ex);
+      }
+    }
+    if (collected.length > 0) {
+      item.extensions = collected;
+    }
+    const lc = crmCore.getReservationLifecycleCategory
+      ? crmCore.getReservationLifecycleCategory(item)
+      : (item.internalStatus === 'مرفوض' ? 'rejected' : (item.internalStatus === 'ملغي' ? 'cancelled' : 'active'));
+    if (lc === 'rejected') rejectedCount += 1;
+    else if (lc === 'cancelled') cancelledCount += 1;
+    else activeCount += 1;
+  }
+
+  const lastPullRaw = syncRes.rows?.[0]?.last_success_at || syncRes.rows?.[0]?.last_run_at || '';
+  const lastPulledAt = lastPullRaw instanceof Date ? lastPullRaw.toISOString() : str(lastPullRaw);
+  const totalInDb = resCountRes.rows?.[0]?.cnt !== undefined
+    ? num(resCountRes.rows[0].cnt, mappedReservations.length)
+    : mappedReservations.length;
+
+  return {
+    reservations: redactReservationsList(mappedReservations, session.user),
+    followUps: (fuRows.rows || []).map(formatFollowUpRow),
+    problems: (prbRows.rows || []).map((p) => formatProblemRow(p)),
+    employees: (empRows.rows || []).map((e) => mapEmployeeRow(e)),
+    baselineStats: {
+      total: mappedReservations.length,
+      totalInDb,
+      truncated: totalInDb > mappedReservations.length,
+      active: activeCount,
+      cancelled: cancelledCount,
+      rejected: rejectedCount,
+      lastPulledAt
+    }
+  };
+}
+
 
 

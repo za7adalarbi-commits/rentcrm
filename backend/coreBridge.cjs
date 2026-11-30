@@ -4421,7 +4421,17 @@
 
   function getGasActionTimeoutMs(action) {
     var key = normalizeStr(action);
-    if (key === 'pullReservations' || key === 'syncRentalGate' || key === 'retryFailedSyncRecords' || key === 'exportReportData' || key === 'getReports') {
+    if (
+      key === 'pullReservations' ||
+      key === 'syncRentalGate' ||
+      key === 'retryFailedSyncRecords' ||
+      key === 'exportReportData' ||
+      key === 'getReports' ||
+      key === 'getOutboxCleanupPreview' ||
+      key === 'getShiftHandoverDataset' ||
+      key === 'getDatabaseHealthCenterReport' ||
+      key === 'getDeveloperSyncDiagnostics'
+    ) {
       return 90000;
     }
     return 35000;
@@ -4589,6 +4599,14 @@
     getDataIntegrityReport: { cacheable: false, ttlMs: 0, scope: 'settings' },
     getDataIntegritySettings: { cacheable: false, ttlMs: 0, scope: 'settings' },
     getDatabaseHealthCenterReport: { cacheable: false, ttlMs: 0, scope: 'settings' },
+    getOutboxCleanupPreview: { cacheable: false, ttlMs: 0, scope: 'settings' },
+    getSheetsSyncControlStatus: { cacheable: false, ttlMs: 0, scope: 'settings' },
+    cancelOutboxPreview: { cacheable: false, ttlMs: 0, scope: 'settings' },
+    getDeveloperSyncDiagnostics: { cacheable: false, ttlMs: 0, scope: 'sync' },
+    pauseAutoSync: { cacheable: false, ttlMs: 0, scope: 'sync' },
+    resumeAutoSync: { cacheable: false, ttlMs: 0, scope: 'sync' },
+    stopCurrentSync: { cacheable: false, ttlMs: 0, scope: 'sync' },
+    getShiftHandoverDataset: { cacheable: false, ttlMs: 0, scope: 'reservations' },
     getTodayAndRadar: { cacheable: true, ttlMs: 25000, scope: 'todayRadar' },
     getReservations: { cacheable: true, ttlMs: 60000, scope: 'reservations' },
     getInactiveReservations: { cacheable: true, ttlMs: 45000, scope: 'reservations' },
@@ -4703,6 +4721,10 @@
     importReservationsFromExcel: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
     syncRentalGate: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
     retryFailedSyncRecords: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
+    pauseAutoSync: ['settings', 'sync', 'activity'],
+    resumeAutoSync: ['settings', 'sync', 'activity'],
+    stopCurrentSync: ['settings', 'sync', 'activity'],
+    cancelOutboxPreview: [],
     saveApiToken: ['settings', 'sync', 'activity'],
     saveGlobalConnectionSettings: ['settings', 'sync', 'activity'],
     applyUnifiedConnectionSetup: ['*'],
@@ -5448,6 +5470,13 @@
 
   var MIN_AUTO_SYNC_SECONDS = 1;
   var MAX_AUTO_SYNC_SECONDS = 43200; // 12 hours
+  var DEFAULT_AUTO_SYNC_SECONDS = 300; // 5 minutes safe default
+  var SHORT_INTERVAL_WARNING_SECONDS = 60;
+
+  function isShortIntervalWarning(intervalSeconds) {
+    var n = Number(intervalSeconds);
+    return isFinite(n) && n > 0 && n < SHORT_INTERVAL_WARNING_SECONDS;
+  }
 
   function normalizeAutoSyncUnitCore(rawUnit) {
     var u = normalizeStr(rawUnit).toLowerCase();
@@ -5464,7 +5493,7 @@
   }
 
   function deriveBestSyncValueUnitCore(intervalSeconds) {
-    var sec = Math.max(MIN_AUTO_SYNC_SECONDS, Math.min(MAX_AUTO_SYNC_SECONDS, Math.round(Number(intervalSeconds) || 43200)));
+    var sec = Math.max(MIN_AUTO_SYNC_SECONDS, Math.min(MAX_AUTO_SYNC_SECONDS, Math.round(Number(intervalSeconds) || DEFAULT_AUTO_SYNC_SECONDS)));
     if (sec % 3600 === 0) return { value: sec / 3600, unit: 'hours' };
     if (sec % 60 === 0) return { value: sec / 60, unit: 'minutes' };
     return { value: sec, unit: 'seconds' };
@@ -5475,8 +5504,8 @@
     var hasValue = obj.value !== undefined && obj.value !== null && convertEasternDigitsToAscii(String(obj.value)).trim() !== '';
     var hasSec = obj.intervalSeconds !== undefined && obj.intervalSeconds !== null && convertEasternDigitsToAscii(String(obj.intervalSeconds)).trim() !== '';
     var unit = normalizeAutoSyncUnitCore(obj.unit || 'seconds');
-    var intervalSeconds = 43200;
-    var value = 12;
+    var intervalSeconds = DEFAULT_AUTO_SYNC_SECONDS;
+    var value = 5;
 
     if (hasValue) {
       var strVal = convertEasternDigitsToAscii(String(obj.value)).trim();
@@ -5485,11 +5514,11 @@
         return {
           valid: false,
           error: 'يرجى إدخال قيمة رقمية صحيحة لفترة المزامنة التلقائية.',
-          intervalSeconds: 43200,
-          value: 12,
-          unit: 'hours',
-          hours: 12,
-          minutes: 0
+          intervalSeconds: DEFAULT_AUTO_SYNC_SECONDS,
+          value: 5,
+          unit: 'minutes',
+          hours: 0,
+          minutes: 5
         };
       }
       var exactSec = numVal * unitSecondsMultiplierCore(unit);
@@ -5552,8 +5581,8 @@
       value = bestFromSec.value;
       unit = bestFromSec.unit;
     } else {
-      var h = Number(convertEasternDigitsToAscii(String(obj.hours !== undefined ? obj.hours : 12)).trim() || '0');
-      var m = Number(convertEasternDigitsToAscii(String(obj.minutes !== undefined ? obj.minutes : 0)).trim() || '0');
+      var h = Number(convertEasternDigitsToAscii(String(obj.hours !== undefined ? obj.hours : 0)).trim() || '0');
+      var m = Number(convertEasternDigitsToAscii(String(obj.minutes !== undefined ? obj.minutes : 5)).trim() || '0');
       var totalSec = Math.round((isFinite(h) ? h : 0) * 3600 + (isFinite(m) ? m : 0) * 60);
       if (totalSec < MIN_AUTO_SYNC_SECONDS || totalSec > MAX_AUTO_SYNC_SECONDS) {
         return {
@@ -5562,10 +5591,10 @@
             ? 'الحد الأدنى للفترة الزمنية للمزامنة التلقائية هو ثانية واحدة (1 ثانية).'
             : 'الحد الأقصى للفترة الزمنية للمزامنة التلقائية هو 12 ساعة (43,200 ثانية).',
           intervalSeconds: Math.max(MIN_AUTO_SYNC_SECONDS, Math.min(MAX_AUTO_SYNC_SECONDS, totalSec || 1)),
-          value: 12,
-          unit: 'hours',
-          hours: 12,
-          minutes: 0
+          value: 5,
+          unit: 'minutes',
+          hours: 0,
+          minutes: 5
         };
       }
       intervalSeconds = totalSec;
@@ -5578,6 +5607,10 @@
     return {
       valid: true,
       error: '',
+      warning: isShortIntervalWarning(intervalSeconds)
+        ? 'تحذير أداء: الفواصل الأقل من 60 ثانية قد تزيد الضغط على خادم Rental Gate API وقاعدة بيانات Neon.'
+        : '',
+      isShortInterval: isShortIntervalWarning(intervalSeconds),
       intervalSeconds: intervalSeconds,
       value: value,
       unit: unit,
@@ -5594,7 +5627,7 @@
     var rawVal = s.auto_sync_interval_value !== undefined ? s.auto_sync_interval_value : s.value;
     var rawUnit = s.auto_sync_interval_unit !== undefined ? s.auto_sync_interval_unit : s.unit;
 
-    var sec = 43200;
+    var sec = DEFAULT_AUTO_SYNC_SECONDS;
     if (hasSec && rawSec !== null && String(rawSec).trim() !== '') {
       var pSec = Number(convertEasternDigitsToAscii(String(rawSec)).trim());
       if (isFinite(pSec) && pSec > 0) {
@@ -5634,7 +5667,7 @@
   function formatAutoSyncIntervalSecondsAr(secondsOrObj) {
     var sec = (secondsOrObj && typeof secondsOrObj === 'object')
       ? normalizeAutoSyncIntervalSeconds(secondsOrObj).intervalSeconds
-      : Math.max(MIN_AUTO_SYNC_SECONDS, Math.min(MAX_AUTO_SYNC_SECONDS, Math.round(Number(secondsOrObj) || 43200)));
+      : Math.max(MIN_AUTO_SYNC_SECONDS, Math.min(MAX_AUTO_SYNC_SECONDS, Math.round(Number(secondsOrObj) || DEFAULT_AUTO_SYNC_SECONDS)));
     var h = Math.floor(sec / 3600);
     var rem = sec % 3600;
     var m = Math.floor(rem / 60);
@@ -5649,7 +5682,7 @@
     if (s > 0) {
       parts.push(s === 1 ? 'ثانية واحدة' : (s === 2 ? 'ثانيتين' : (s <= 10 ? (s + ' ثوانٍ') : (s + ' ثانية'))));
     }
-    if (!parts.length) return 'كل 12 ساعة';
+    if (!parts.length) return 'كل 5 دقائق';
     return 'كل ' + parts.join(' و');
   }
 
@@ -6903,8 +6936,7 @@
       }
     }
 
-    var dt = new Date(year, month - 1, day, hh, mm, 0, 0);
-    var ms = dt.getTime();
+    var ms = Date.UTC(year, month - 1, day, hh - 3, mm, 0, 0);
     return isNaN(ms) ? null : ms;
   }
 
@@ -7235,11 +7267,18 @@
     };
   }
 
+  function riyadhTimestampFromParts(year, month, day, hh, mm, ss, ms) {
+    return Date.UTC(year, month - 1, day, (hh || 0) - 3, mm || 0, ss || 0, ms || 0);
+  }
+
   function resolveShiftWindow(preset, customFrom, customTo, nowMs, timeOpts) {
     var now = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs : Date.now();
     var key = normalizeStr(preset || '8h').toLowerCase();
-    var nowDate = new Date(now);
-    var todayStr = formatIsoDateParts(nowDate.getFullYear(), nowDate.getMonth() + 1, nowDate.getDate());
+    var riyadhNowDate = new Date(now + 3 * 3600000);
+    var rYear = riyadhNowDate.getUTCFullYear();
+    var rMonth = riyadhNowDate.getUTCMonth() + 1;
+    var rDay = riyadhNowDate.getUTCDate();
+    var todayStr = formatIsoDateParts(rYear, rMonth, rDay);
     var tOpts = (timeOpts && typeof timeOpts === 'object') ? timeOpts : {};
     var timeFromClean = normalizeTimeHHmm(tOpts.timeFrom, '');
     var timeToClean = normalizeTimeHHmm(tOpts.timeTo, '');
@@ -7261,52 +7300,57 @@
 
     if (key === '12h') {
       if (hasTimeRange) {
-        startMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), fH, fM, 0, 0).getTime();
-        endMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), tH, tM, 59, 999).getTime();
+        startMs = riyadhTimestampFromParts(rYear, rMonth, rDay, fH, fM, 0, 0);
+        endMs = riyadhTimestampFromParts(rYear, rMonth, rDay, tH, tM, 59, 999);
       } else {
         startMs = now - 12 * 3600000;
       }
       labelAr = 'آخر 12 ساعة';
       labelEn = 'Last 12 Hours';
     } else if (key === 'today') {
-      startMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), hasTimeRange ? fH : 0, hasTimeRange ? fM : 0, 0, 0).getTime();
-      endMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), hasTimeRange ? tH : 23, hasTimeRange ? tM : 59, 59, 999).getTime();
+      startMs = riyadhTimestampFromParts(rYear, rMonth, rDay, hasTimeRange ? fH : 0, hasTimeRange ? fM : 0, 0, 0);
+      endMs = riyadhTimestampFromParts(rYear, rMonth, rDay, hasTimeRange ? tH : 23, hasTimeRange ? tM : 59, 59, 999);
       labelAr = 'وردية اليوم (' + formatDisplayDate(todayStr) + ')';
       labelEn = "Today's Shift (" + formatDisplayDate(todayStr) + ')';
     } else if (key === 'yesterday') {
-      var yDate = new Date(now - 86400000);
-      var yStr = formatIsoDateParts(yDate.getFullYear(), yDate.getMonth() + 1, yDate.getDate());
-      startMs = new Date(yDate.getFullYear(), yDate.getMonth(), yDate.getDate(), hasTimeRange ? fH : 0, hasTimeRange ? fM : 0, 0, 0).getTime();
-      endMs = new Date(yDate.getFullYear(), yDate.getMonth(), yDate.getDate(), hasTimeRange ? tH : 23, hasTimeRange ? tM : 59, 59, 999).getTime();
+      var yDate = new Date(now + 3 * 3600000 - 86400000);
+      var yYear = yDate.getUTCFullYear();
+      var yMonth = yDate.getUTCMonth() + 1;
+      var yDay = yDate.getUTCDate();
+      var yStr = formatIsoDateParts(yYear, yMonth, yDay);
+      startMs = riyadhTimestampFromParts(yYear, yMonth, yDay, hasTimeRange ? fH : 0, hasTimeRange ? fM : 0, 0, 0);
+      endMs = riyadhTimestampFromParts(yYear, yMonth, yDay, hasTimeRange ? tH : 23, hasTimeRange ? tM : 59, 59, 999);
       labelAr = 'وردية الأمس (' + formatDisplayDate(yStr) + ')';
       labelEn = "Yesterday's Shift (" + formatDisplayDate(yStr) + ')';
     } else if (key === 'custom') {
       var parsedFrom = parseIsoDateStrict(customFrom);
       var parsedTo = parseIsoDateStrict(customTo);
-      var fromObj = parsedFrom
-        ? new Date(parsedFrom.year, parsedFrom.month - 1, parsedFrom.day, hasTimeRange ? fH : 0, hasTimeRange ? fM : 0, 0, 0)
-        : new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), hasTimeRange ? fH : 0, hasTimeRange ? fM : 0, 0, 0);
-      var toObj = parsedTo
-        ? new Date(parsedTo.year, parsedTo.month - 1, parsedTo.day, hasTimeRange ? tH : 23, hasTimeRange ? tM : 59, 59, 999)
-        : (hasTimeRange
-          ? new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), tH, tM, 59, 999)
-          : new Date(now));
-      if (fromObj.getTime() > toObj.getTime()) {
-        var swapTmp = fromObj;
-        fromObj = toObj;
-        toObj = new Date(swapTmp.getFullYear(), swapTmp.getMonth(), swapTmp.getDate(), hasTimeRange ? tH : 23, hasTimeRange ? tM : 59, 59, 999);
+      var fYear = parsedFrom ? parsedFrom.year : rYear;
+      var fMonth = parsedFrom ? parsedFrom.month : rMonth;
+      var fDay = parsedFrom ? parsedFrom.day : rDay;
+      var tYear = parsedTo ? parsedTo.year : rYear;
+      var tMonth = parsedTo ? parsedTo.month : rMonth;
+      var tDay = parsedTo ? parsedTo.day : rDay;
+      startMs = riyadhTimestampFromParts(fYear, fMonth, fDay, hasTimeRange ? fH : 0, hasTimeRange ? fM : 0, 0, 0);
+      endMs = parsedTo
+        ? riyadhTimestampFromParts(tYear, tMonth, tDay, hasTimeRange ? tH : 23, hasTimeRange ? tM : 59, 59, 999)
+        : (hasTimeRange ? riyadhTimestampFromParts(rYear, rMonth, rDay, tH, tM, 59, 999) : now);
+      if (startMs > endMs) {
+        var tmpY = fYear; var tmpM = fMonth; var tmpD = fDay;
+        fYear = tYear; fMonth = tMonth; fDay = tDay;
+        tYear = tmpY; tMonth = tmpM; tDay = tmpD;
+        startMs = riyadhTimestampFromParts(fYear, fMonth, fDay, hasTimeRange ? fH : 0, hasTimeRange ? fM : 0, 0, 0);
+        endMs = riyadhTimestampFromParts(tYear, tMonth, tDay, hasTimeRange ? tH : 23, hasTimeRange ? tM : 59, 59, 999);
       }
-      startMs = fromObj.getTime();
-      endMs = toObj.getTime();
-      var fStr = formatIsoDateParts(fromObj.getFullYear(), fromObj.getMonth() + 1, fromObj.getDate());
-      var tStr = formatIsoDateParts(toObj.getFullYear(), toObj.getMonth() + 1, toObj.getDate());
+      var fStr = formatIsoDateParts(fYear, fMonth, fDay);
+      var tStr = formatIsoDateParts(tYear, tMonth, tDay);
       labelAr = 'نطاق مخصص (' + formatDisplayDate(fStr) + ' ← ' + formatDisplayDate(tStr) + ')';
       labelEn = 'Custom (' + formatDisplayDate(fStr) + ' -> ' + formatDisplayDate(tStr) + ')';
     } else {
       key = '8h';
       if (hasTimeRange) {
-        startMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), fH, fM, 0, 0).getTime();
-        endMs = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), tH, tM, 59, 999).getTime();
+        startMs = riyadhTimestampFromParts(rYear, rMonth, rDay, fH, fM, 0, 0);
+        endMs = riyadhTimestampFromParts(rYear, rMonth, rDay, tH, tM, 59, 999);
       } else {
         startMs = now - 8 * 3600000;
       }
@@ -7336,21 +7380,47 @@
     };
   }
 
-  function parseTimestampLooseMs(val) {
+  function parseTimestampRangeLoose(val) {
     var s = normalizeStr(val);
     if (!s) return null;
-    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-      return parseReservationEndTimestampMs(s, '12:00');
+    if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(s)) {
+      var p = parseIsoDateStrict(s.replace(/\//g, '-'));
+      if (p) {
+        return {
+          startMs: riyadhTimestampFromParts(p.year, p.month, p.day, 0, 0, 0, 0),
+          endMs: riyadhTimestampFromParts(p.year, p.month, p.day, 23, 59, 59, 999)
+        };
+      }
+    }
+    var naiveDateTime = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/);
+    if (naiveDateTime) {
+      var y = Number(naiveDateTime[1]);
+      var mo = Number(naiveDateTime[2]);
+      var d = Number(naiveDateTime[3]);
+      var hh = Number(naiveDateTime[4]);
+      var mm = Number(naiveDateTime[5]);
+      var ss = Number(naiveDateTime[6] || 0);
+      var riyadhMs = riyadhTimestampFromParts(y, mo, d, hh, mm, ss, 0);
+      if (isFinite(riyadhMs)) {
+        return { startMs: riyadhMs, endMs: riyadhMs };
+      }
     }
     var ms = Date.parse(s);
-    if (!isNaN(ms)) return ms;
-    return parseReservationEndTimestampMs(s.substring(0, 10), '');
+    if (!isNaN(ms)) return { startMs: ms, endMs: ms };
+    var fallbackMs = parseReservationEndTimestampMs(s.substring(0, 10), '');
+    return fallbackMs !== null ? { startMs: fallbackMs, endMs: fallbackMs } : null;
+  }
+
+  function parseTimestampLooseMs(val) {
+    var rng = parseTimestampRangeLoose(val);
+    return rng ? rng.startMs : null;
   }
 
   function isRecordInShiftWindow(tsValues, win) {
-    for (var i = 0; i < tsValues.length; i++) {
-      var ms = parseTimestampLooseMs(tsValues[i]);
-      if (ms !== null && ms >= win.startMs && ms <= win.endMs) {
+    var list = Array.isArray(tsValues) ? tsValues : [];
+    for (var i = 0; i < list.length; i++) {
+      var rng = parseTimestampRangeLoose(list[i]);
+      if (rng && rng.endMs >= win.startMs && rng.startMs <= win.endMs) {
         return true;
       }
     }
@@ -7395,9 +7465,24 @@
       if (!r) continue;
       var enriched = Object.assign({}, r, { isFollowed: Boolean(r.isFollowed || followedSet[r.id]) });
       var isClosed = isReservationClosedStatus(enriched);
+      var extList = Array.isArray(enriched.extensions) ? enriched.extensions : [];
+      var extDates = [];
+      for (var ei = 0; ei < extList.length; ei++) {
+        if (extList[ei]) {
+          if (extList[ei].startDate) extDates.push(extList[ei].startDate);
+          if (extList[ei].endDate) extDates.push(extList[ei].endDate);
+        }
+      }
 
       if (isClosed) {
-        if (isRecordInShiftWindow([enriched.lastUpdatedAt, enriched.updatedAt, enriched.endDate], win)) {
+        var closedDatesToCheck = [
+          enriched.lastUpdatedAt,
+          enriched.updatedAt,
+          enriched.extendedUntilDate,
+          enriched.endDate,
+          enriched.originalEndDate
+        ].concat(extDates);
+        if (isRecordInShiftWindow(closedDatesToCheck, win)) {
           closedReservations.push(enriched);
         }
         continue;
@@ -7447,6 +7532,7 @@
 
     var radar = computeExpiryRadarSummary(reservations, nowMs, { windowHours: 24, gracePastHours: 12 });
     var todayMovementsSummary = computeTodayMovementsSummary(reservations, nowMs, {
+      shiftWindow: (win.preset === 'yesterday' || win.preset === 'custom') ? win : undefined,
       timeFrom: win.timeFrom,
       timeTo: win.timeTo
     });
@@ -7485,6 +7571,221 @@
         todayMovementsCount: todayMovementsSummary.items.length
       }
     };
+  }
+
+  function diagnoseShiftHandoverExclusions(input) {
+    var cfg = (input && typeof input === 'object') ? input : {};
+    var reservations = Array.isArray(cfg.reservations) ? cfg.reservations : [];
+    var followUps = Array.isArray(cfg.followUps) ? cfg.followUps : [];
+    var employees = Array.isArray(cfg.employees) ? cfg.employees : [];
+    var nowMs = (typeof cfg.nowMs === 'number' && isFinite(cfg.nowMs)) ? cfg.nowMs : Date.now();
+    var hSettings = normalizeHandoverSettings(cfg.handoverSettings);
+    var win = cfg.shiftWindow && typeof cfg.shiftWindow.startMs === 'number'
+      ? cfg.shiftWindow
+      : resolveShiftWindow(cfg.preset || hSettings.defaultPreset || '8h', cfg.dateFrom, cfg.dateTo, nowMs, {
+          timeFrom: cfg.timeFrom !== undefined ? cfg.timeFrom : hSettings.defaultTimeFrom,
+          timeTo: cfg.timeTo !== undefined ? cfg.timeTo : hSettings.defaultTimeTo
+        });
+
+    var empNameById = {};
+    for (var empIdx = 0; empIdx < employees.length; empIdx++) {
+      var emp = employees[empIdx];
+      if (emp && emp.id) empNameById[String(emp.id)] = normalizeStr(emp.name || emp.username);
+    }
+
+    var followedSet = {};
+    for (var fi = 0; fi < followUps.length; fi++) {
+      var fu = followUps[fi];
+      if (fu && fu.reservationId) followedSet[fu.reservationId] = true;
+    }
+
+    var radar = computeExpiryRadarSummary(reservations, nowMs, { windowHours: 24, gracePastHours: 12 });
+    var radarSet = {};
+    (radar.items || []).forEach(function (it) {
+      if (it && it.reservation && it.reservation.id) radarSet[it.reservation.id] = true;
+    });
+
+    var todayMv = computeTodayMovementsSummary(reservations, nowMs, {
+      shiftWindow: (win.preset === 'yesterday' || win.preset === 'custom') ? win : undefined,
+      timeFrom: win.timeFrom,
+      timeTo: win.timeTo
+    });
+    var todaySet = {};
+    (todayMv.items || []).forEach(function (it) {
+      if (it && it.reservation && it.reservation.id) todaySet[it.reservation.id] = true;
+    });
+
+    var included = [];
+    var excluded = [];
+    var reasonCounts = {
+      deleted: 0,
+      cancelled_or_rejected_outside_window: 0,
+      closed_outside_window: 0,
+      already_followed_healthy: 0,
+      outside_filters: 0
+    };
+
+    for (var i = 0; i < reservations.length; i++) {
+      var r = reservations[i];
+      if (!r || typeof r !== 'object') continue;
+      var enriched = Object.assign({}, r, { isFollowed: Boolean(r.isFollowed || followedSet[r.id]) });
+      var rid = normalizeStr(enriched.id);
+      var resNum = normalizeStr(enriched.reservationNumber || rid);
+      var isClosed = isReservationClosedStatus(enriched);
+      var assigned = Array.isArray(enriched.assignedEmployeeIds) ? enriched.assignedEmployeeIds : [];
+      var assignedNamesRaw = Array.isArray(enriched.assignedEmployeeNames) ? enriched.assignedEmployeeNames : [];
+      var resolvedNames = [];
+      for (var ni = 0; ni < assignedNamesRaw.length; ni++) {
+        var nm = normalizeStr(assignedNamesRaw[ni]);
+        if (nm && resolvedNames.indexOf(nm) === -1) resolvedNames.push(nm);
+      }
+      for (var ai = 0; ai < assigned.length; ai++) {
+        var aid = String(assigned[ai] || '');
+        var mappedNm = empNameById[aid];
+        if (mappedNm && resolvedNames.indexOf(mappedNm) === -1) resolvedNames.push(mappedNm);
+      }
+      var employeeNamesLabel = resolvedNames.length > 0
+        ? resolvedNames.join('، ')
+        : (normalizeStr(enriched.lastUpdatedByName) || 'غير مسند');
+
+      var extList = Array.isArray(enriched.extensions) ? enriched.extensions : [];
+      var extDates = [];
+      for (var ei = 0; ei < extList.length; ei++) {
+        if (extList[ei]) {
+          if (extList[ei].startDate) extDates.push(extList[ei].startDate);
+          if (extList[ei].endDate) extDates.push(extList[ei].endDate);
+        }
+      }
+
+      var st = normalizeStr(enriched.internalStatus);
+      var origSt = normalizeStr(enriched.originalStatusAr);
+      var sections = [];
+
+      if (todaySet[rid]) sections.push('todayMovements');
+      if (radarSet[rid]) sections.push('expiring24h');
+      if (isClosed) {
+        if (isRecordInShiftWindow([enriched.lastUpdatedAt, enriched.updatedAt, enriched.extendedUntilDate, enriched.endDate, enriched.originalEndDate].concat(extDates), win)) {
+          sections.push('closedReservations');
+        }
+      } else {
+        var needsFollow = PENDING_WORKFLOW_STATUSES.indexOf(st) !== -1 ||
+          PENDING_WORKFLOW_STATUSES.indexOf(origSt) !== -1 ||
+          !enriched.isFollowed ||
+          assigned.length === 0 ||
+          Boolean(enriched.hasProblem);
+        if (needsFollow) {
+          sections.push('pendingReservations');
+        }
+      }
+
+      if (sections.length > 0) {
+        included.push({
+          id: rid,
+          reservationNumber: resNum,
+          customerName: normalizeStr(enriched.customerName),
+          internalStatus: st,
+          originalStatusAr: origSt,
+          startDate: normalizeStr(enriched.startDate),
+          endDate: normalizeStr(enriched.endDate),
+          extendedUntilDate: normalizeStr(enriched.extendedUntilDate),
+          assignedEmployeeIds: assigned,
+          assignedEmployeeNames: resolvedNames,
+          employeeNamesLabel: employeeNamesLabel,
+          includedInSections: sections
+        });
+      } else {
+        var reasonCode = 'outside_filters';
+        var reasonAr = 'خارج معايير الوردية المحددة';
+        var reasonEn = 'Outside active shift window/filters';
+        if (enriched.deletedAt) {
+          reasonCode = 'deleted';
+          reasonAr = 'محذوف منطقياً (Soft Deleted)';
+          reasonEn = 'Soft-deleted record';
+        } else if (isInactiveReservation(enriched)) {
+          reasonCode = 'cancelled_or_rejected_outside_window';
+          reasonAr = 'حجز ملغي أو مرفوض خارج نطاق الوردية المحدد';
+          reasonEn = 'Cancelled/rejected outside shift window';
+        } else if (isClosed) {
+          reasonCode = 'closed_outside_window';
+          reasonAr = 'حجز منتهي/مغلق خارج نطاق الوردية المحدد';
+          reasonEn = 'Closed outside shift window';
+        } else {
+          reasonCode = 'already_followed_healthy';
+          reasonAr = 'حجز نشط مستقر (مُسند وتمت متابعته ولا ينتهي خلال 24 ساعة أو نطاق الوردية)';
+          reasonEn = 'Active healthy rental (assigned & followed, not due in shift window/24h)';
+        }
+        reasonCounts[reasonCode] = (reasonCounts[reasonCode] || 0) + 1;
+        excluded.push({
+          id: rid,
+          reservationNumber: resNum,
+          customerName: normalizeStr(enriched.customerName),
+          internalStatus: st,
+          originalStatusAr: origSt,
+          startDate: normalizeStr(enriched.startDate),
+          endDate: normalizeStr(enriched.endDate),
+          extendedUntilDate: normalizeStr(enriched.extendedUntilDate),
+          assignedEmployeeIds: assigned,
+          assignedEmployeeNames: resolvedNames,
+          employeeNamesLabel: employeeNamesLabel,
+          branchName: normalizeStr(enriched.branchName),
+          lastUpdatedAt: normalizeStr(enriched.lastUpdatedAt || enriched.updatedAt),
+          exclusionReasonCode: reasonCode,
+          exclusionReasonAr: reasonAr,
+          exclusionReasonEn: reasonEn
+        });
+      }
+    }
+
+    return {
+      shiftWindow: win,
+      baselineStats: cfg.baselineStats || null,
+      summary: {
+        totalEvaluated: reservations.length,
+        includedCount: included.length,
+        excludedCount: excluded.length,
+        byReason: reasonCounts
+      },
+      included: included,
+      excluded: excluded
+    };
+  }
+
+  function renderResultsCounterHtml(opts) {
+    var o = (opts && typeof opts === 'object') ? opts : {};
+    var isEn = o.lang === 'en';
+    var total = Math.max(0, Math.round(Number(o.total !== undefined ? o.total : o.displayedCount || 0) || 0));
+    var displayed = Math.max(0, Math.round(Number(o.displayedCount !== undefined ? o.displayedCount : total) || 0));
+    var page = Math.max(1, Math.round(Number(o.page || 1) || 1));
+    var pageSize = Math.max(0, Math.round(Number(o.pageSize || 0) || 0));
+    var isFiltered = Boolean(o.isFiltered);
+    var escText = function (v) {
+      return String(v === undefined || v === null ? '' : v)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    };
+    var idAttr = o.id ? (' id="' + escText(o.id) + '"') : '';
+    var entityAr = o.entityLabelAr ? (' ' + escText(o.entityLabelAr)) : '';
+    var entityEn = o.entityLabelEn ? (' ' + escText(o.entityLabelEn)) : '';
+
+    var textHtml = '';
+    if (total === 0 && displayed === 0) {
+      textHtml = isEn
+        ? (isFiltered ? 'No matching results' : ('0' + (entityEn || ' results')))
+        : (isFiltered ? 'لا توجد نتائج مطابقة' : ('0' + (entityAr || ' نتيجة')));
+    } else {
+      var effectiveSize = pageSize > 0 ? pageSize : Math.max(displayed, total, 1);
+      var startIdx = displayed > 0 ? ((page - 1) * effectiveSize + 1) : 0;
+      var endIdx = displayed > 0 ? Math.min(total, startIdx + displayed - 1) : 0;
+      textHtml = isEn
+        ? ('Showing <strong class="tabular-nums" dir="ltr">' + startIdx + '–' + endIdx + '</strong> of <strong class="tabular-nums">' + total + '</strong>' + (entityEn || ' results'))
+        : ('عرض <strong class="tabular-nums" dir="ltr">' + startIdx + '–' + endIdx + '</strong> من إجمالي <strong class="tabular-nums">' + total + '</strong>' + (entityAr || ' نتيجة'));
+    }
+
+    return '<div class="rg-results-counter"' + idAttr + ' role="status" aria-live="polite">' +
+      '<span class="rg-results-counter-text">' + textHtml + '</span>' +
+    '</div>';
   }
 
   function buildShiftHandoverPdfPayload(summary, lang, options) {
@@ -8117,8 +8418,27 @@
     var opts = options || {};
     var now = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs : Date.now();
     var todayDate = formatDisplayDate(opts.todayDate) || getRiyadhTodayDateStr(now);
+    var shiftWin = opts.shiftWindow && typeof opts.shiftWindow.startMs === 'number' && typeof opts.shiftWindow.endMs === 'number'
+      ? opts.shiftWindow
+      : null;
+    var winStartDate = shiftWin ? getRiyadhTodayDateStr(shiftWin.startMs) : todayDate;
+    var winEndDate = shiftWin ? getRiyadhTodayDateStr(shiftWin.endMs) : todayDate;
     var subFilter = normalizeStr(opts.subFilter || 'all').toLowerCase();
     var search = normalizeStr(opts.search);
+
+    var matchesMovementWindow = function (dateStr, explicitTimeStr, timestampMs) {
+      if (!dateStr) return false;
+      if (!shiftWin) return dateStr === todayDate;
+      if (dateStr < winStartDate || dateStr > winEndDate) return false;
+      var hasTime = Boolean(normalizeStr(explicitTimeStr));
+      if (!hasTime) {
+        return isRecordInShiftWindow([dateStr], shiftWin);
+      }
+      if (timestampMs !== null && timestampMs !== undefined && isFinite(timestampMs)) {
+        return timestampMs >= shiftWin.startMs && timestampMs <= shiftWin.endMs;
+      }
+      return isRecordInShiftWindow([dateStr], shiftWin);
+    };
 
     var allItems = [];
     var pickupCount = 0;
@@ -8134,7 +8454,7 @@
       if (isExcludedMovementStatus(r)) continue;
 
       var startInfo = resolveReservationStartInfo(r);
-      if (startInfo.date && startInfo.date === todayDate) {
+      if (matchesMovementWindow(startInfo.date, r.startTime, startInfo.timestampMs)) {
         var pickupDone = isPickupCompletedStatus(r);
         var pickupOverdue = !pickupDone && startInfo.timestampMs !== null && startInfo.timestampMs < now;
         pickupCount += 1;
@@ -8145,7 +8465,7 @@
           key: String(r.id || r.reservationNumber || i) + ':pickup',
           movementType: 'pickup',
           reservation: r,
-          scheduledDate: todayDate,
+          scheduledDate: startInfo.date,
           scheduledTime: startInfo.time,
           scheduledMinutes: startInfo.minutesOfDay !== null ? startInfo.minutesOfDay : 540,
           scheduledTimestampMs: startInfo.timestampMs,
@@ -8156,7 +8476,8 @@
       }
 
       var effEnd = resolveReservationEffectiveEnd(r);
-      if (effEnd.date && effEnd.date === todayDate) {
+      var hasExplicitRetTime = Boolean(normalizeStr(r.extendedUntilTime || r.endTime || r.originalEndTime));
+      if (matchesMovementWindow(effEnd.date, hasExplicitRetTime ? effEnd.time : '', effEnd.timestampMs)) {
         var retTime = normalizeTimeHHmm(effEnd.time, '23:59');
         var retMins = parseMinutesOfDay(retTime);
         var retDone = isReservationClosedStatus(r);
@@ -8169,7 +8490,7 @@
           key: String(r.id || r.reservationNumber || i) + ':return',
           movementType: 'return',
           reservation: r,
-          scheduledDate: todayDate,
+          scheduledDate: effEnd.date,
           scheduledTime: retTime,
           scheduledMinutes: retMins !== null ? retMins : 1439,
           scheduledTimestampMs: effEnd.timestampMs,
@@ -8181,6 +8502,7 @@
     }
 
     allItems.sort(function (a, b) {
+      if (a.scheduledDate !== b.scheduledDate) return String(a.scheduledDate).localeCompare(String(b.scheduledDate));
       if (a.scheduledMinutes !== b.scheduledMinutes) return a.scheduledMinutes - b.scheduledMinutes;
       if (a.movementType !== b.movementType) return a.movementType === 'pickup' ? -1 : 1;
       var ra = normalizeStr(a.reservation && a.reservation.reservationNumber);
@@ -8191,7 +8513,16 @@
     var filtered = allItems.filter(function (item) {
       if (subFilter === 'pickup' && item.movementType !== 'pickup') return false;
       if (subFilter === 'return' && item.movementType !== 'return') return false;
-      if ((opts.timeFrom || opts.timeTo) && !isTimeInRange(item.scheduledTime, opts.timeFrom, opts.timeTo)) return false;
+      if (!shiftWin && (opts.timeFrom || opts.timeTo) && !isTimeInRange(item.scheduledTime, opts.timeFrom, opts.timeTo)) return false;
+      if (shiftWin && (opts.timeFrom || opts.timeTo)) {
+        var rCheck = item.reservation || {};
+        var hasExpTime = item.movementType === 'pickup'
+          ? Boolean(normalizeStr(rCheck.startTime))
+          : Boolean(normalizeStr(rCheck.extendedUntilTime || rCheck.endTime || rCheck.originalEndTime));
+        if (hasExpTime && winStartDate === winEndDate && !isTimeInRange(item.scheduledTime, opts.timeFrom, opts.timeTo)) {
+          return false;
+        }
+      }
       if (search) {
         var r = item.reservation || {};
         if (!matchesSearchFields([
@@ -9341,6 +9672,10 @@
     getTriggerStatus: true,
     getOutboxCleanupPreview: true,
     getSheetsSyncControlStatus: true,
+    getDeveloperSyncDiagnostics: true,
+    cancelOutboxPreview: true,
+    stopCurrentSync: true,
+    getShiftHandoverDataset: true,
     getAnnouncements: true,
     getDelegations: true,
     getReservationLocks: true,
@@ -12481,8 +12816,14 @@
     filterDeletedNotificationsPayload: filterDeletedNotificationsPayload,
     MIN_AUTO_SYNC_SECONDS: MIN_AUTO_SYNC_SECONDS,
     MAX_AUTO_SYNC_SECONDS: MAX_AUTO_SYNC_SECONDS,
+    DEFAULT_AUTO_SYNC_SECONDS: DEFAULT_AUTO_SYNC_SECONDS,
+    SHORT_INTERVAL_WARNING_SECONDS: SHORT_INTERVAL_WARNING_SECONDS,
+    isShortIntervalWarning: isShortIntervalWarning,
     validateAutoSyncInterval: validateAutoSyncInterval,
     normalizeAutoSyncIntervalSeconds: normalizeAutoSyncIntervalSeconds,
-    formatAutoSyncIntervalSecondsAr: formatAutoSyncIntervalSecondsAr
+    formatAutoSyncIntervalSecondsAr: formatAutoSyncIntervalSecondsAr,
+    diagnoseShiftHandoverExclusions: diagnoseShiftHandoverExclusions,
+    parseTimestampRangeLoose: parseTimestampRangeLoose,
+    renderResultsCounterHtml: renderResultsCounterHtml
   };
 }));

@@ -956,6 +956,17 @@
           ) : '') +
 
           notesListHtml +
+          (core && typeof core.renderResultsCounterHtml === 'function' && !panelState.loading
+            ? core.renderResultsCounterHtml({
+                id: 'cn-results-counter',
+                total: panelState.notes.length,
+                displayedCount: panelState.notes.length,
+                isFiltered: Boolean(panelState.search || panelState.statusId || panelState.noteType),
+                lang: ctx && ctx.lang,
+                entityLabelAr: 'ملاحظة',
+                entityLabelEn: 'notes'
+              })
+            : '') +
         '</div>';
 
       enhanceSelects(hostEl);
@@ -1442,6 +1453,7 @@
                   '<div class="table-wrap rg-cust-table-wrap"><table class="data-table rg-cust-table"><thead><tr><th>رقم الحجز</th><th>الشركة</th><th>المركبة</th><th>الاستلام</th><th>الانتهاء</th><th>الإجمالي</th><th>الحالة</th><th>التمديدات</th></tr></thead><tbody>' +
                     resRowsHtml +
                   '</tbody></table></div>' +
+                  (core.renderResultsCounterHtml ? core.renderResultsCounterHtml({ id: 'cust-prof-res-counter', total: reservations.length, displayedCount: reservations.length, lang: ctx && ctx.lang, entityLabelAr: 'حجز', entityLabelEn: 'bookings' }) : '') +
                 '</section>'
               ) : '') +
               (csCfg.showExtensionsTab !== false ? (
@@ -1450,6 +1462,7 @@
                   '<div class="table-wrap rg-cust-table-wrap"><table class="data-table rg-cust-table"><thead><tr><th>رقم التمديد</th><th>الحجز</th><th>المدة</th><th>الفترة</th><th>المبلغ</th><th>الحالة</th></tr></thead><tbody>' +
                     extRowsHtml +
                   '</tbody></table></div>' +
+                  (core.renderResultsCounterHtml ? core.renderResultsCounterHtml({ id: 'cust-prof-ext-counter', total: extensions.length, displayedCount: extensions.length, lang: ctx && ctx.lang, entityLabelAr: 'تمديد', entityLabelEn: 'extensions' }) : '') +
                 '</section>'
               ) : '') +
             '</div>' +
@@ -1465,6 +1478,7 @@
             '<div class="table-wrap rg-cust-table-wrap"><table class="data-table rg-cust-table"><thead><tr><th>الرقم</th><th>النوع</th><th>الحجز</th><th>التفاصيل</th><th>الحالة</th><th>آخر تحديث</th></tr></thead><tbody>' +
               prbRowsHtml +
             '</tbody></table></div>' +
+            (core.renderResultsCounterHtml ? core.renderResultsCounterHtml({ id: 'cust-prof-prb-counter', total: problems.length, displayedCount: problems.length, lang: ctx && ctx.lang, entityLabelAr: 'تذكرة', entityLabelEn: 'tickets' }) : '') +
           '</section>'
         ) : '') +
 
@@ -1474,6 +1488,7 @@
             '<section class="surface-card">' +
               '<h3 class="section-title" style="margin-bottom:10px;">متابعات الحجوزات المرتبطة (' + followUps.length + ')</h3>' +
               fuRowsHtml +
+              (core.renderResultsCounterHtml ? core.renderResultsCounterHtml({ id: 'cust-prof-fu-counter', total: followUps.length, displayedCount: followUps.length, lang: ctx && ctx.lang, entityLabelAr: 'متابعة', entityLabelEn: 'follow-ups' }) : '') +
             '</section>' +
           '</div>'
         ) : '') +
@@ -1482,6 +1497,7 @@
           '<section class="surface-card" id="cust-timeline-panel">' +
             '<h3 class="section-title" style="margin-bottom:12px;">السجل الزمني الموحد لتعاملات العميل</h3>' +
             timelineHtml +
+            (core.renderResultsCounterHtml ? core.renderResultsCounterHtml({ id: 'cust-prof-timeline-counter', total: timeline.length, displayedCount: timeline.length, lang: ctx && ctx.lang, entityLabelAr: 'حدث', entityLabelEn: 'events' }) : '') +
           '</section>'
         ) : '') +
       '</div>';
@@ -1838,6 +1854,17 @@
               '<tbody>' + rowsHtml + '</tbody>' +
             '</table>' +
           '</div>' +
+          (core.renderResultsCounterHtml ? core.renderResultsCounterHtml({
+            id: 'cust-results-counter',
+            total: total,
+            displayedCount: items.length,
+            page: page,
+            pageSize: Number((listData && listData.pageSize) || cSt.pageSize || 20),
+            isFiltered: Boolean(cSt.search || cSt.status || cSt.company || cSt.dateFrom || cSt.dateTo || cSt.problemFilter || (cSt.kpiFilter && cSt.kpiFilter !== 'all')),
+            lang: (ctx && ctx.lang) || 'ar',
+            entityLabelAr: 'عميل',
+            entityLabelEn: 'customers'
+          }) : '') +
           '<div class="flex items-center justify-between gap-2 px-4 py-3 border-t" style="border-color:var(--border-hairline);">' +
             '<span class="text-xs tabular-nums" style="color:var(--text-muted);">الإجمالي: <strong style="color:var(--text-primary);">' + total.toLocaleString('en-US') + '</strong> عميل · صفحة ' + page + ' من ' + totalPages + '</span>' +
             '<div class="flex items-center gap-1.5">' +

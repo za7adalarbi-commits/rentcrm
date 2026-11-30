@@ -193,6 +193,7 @@
       } catch (_e) {}
     }
 
+    var isDevTools = Boolean(user && user.role === 'developer' && core && core.canUserPerform && core.canUserPerform(user, 'manage_developer_tools'));
     var rootEl = ensureRoot();
     var state = {
       preset: opts.preset || savedHo.defaultPreset || '8h',
@@ -213,6 +214,10 @@
         followUps: [],
         employees: []
       },
+      baselineStats: null,
+      diagnosticsFilter: 'all',
+      diagnosticsSearch: '',
+      diagnosticsReport: null,
       summary: null,
       pdfCtrl: null,
       pdfSettings: (root.RGPdfControls && root.RGPdfControls.createDefaultState)
@@ -220,6 +225,7 @@
         : { targetPages: 2, preset: 'balanced', optimizeFileSize: true, quality: 'balanced', paperSize: 'a4', orientation: 'landscape' },
       restoreFocusEl: document.activeElement
     };
+    if (state.activeTab === 'diagnostics' && !isDevTools) state.activeTab = 'today';
     activeInstance = state;
 
     if (root.RGApp && typeof root.RGApp.setUnsavedGuard === 'function') {
@@ -281,6 +287,23 @@
             todayMovementsCount: 0
           }
         };
+      }
+      if (isDevTools && core && typeof core.diagnoseShiftHandoverExclusions === 'function') {
+        state.diagnosticsReport = core.diagnoseShiftHandoverExclusions({
+          reservations: state.dataset.reservations,
+          followUps: state.dataset.followUps,
+          employees: state.dataset.employees || [],
+          shiftWindow: state.summary ? state.summary.shiftWindow : null,
+          preset: state.preset,
+          dateFrom: state.dateFrom,
+          dateTo: state.dateTo,
+          timeFrom: state.timeFrom,
+          timeTo: state.timeTo,
+          handoverSettings: state.handoverSettings,
+          baselineStats: state.baselineStats
+        });
+      } else {
+        state.diagnosticsReport = null;
       }
       if (state.pdfCtrl) {
         state.pdfCtrl.setContentStats(getContentStatsForSummary(state.summary));
@@ -395,12 +418,140 @@
       }
     }
 
+    function renderBaselineStripHtml() {
+      var b = state.baselineStats;
+      if (!b || typeof b !== 'object') return '';
+      var totalDb = Number(b.total || 0);
+      var activeDb = Number(b.active || 0);
+      var canDb = Number(b.cancelled || 0);
+      var rejDb = Number(b.rejected || 0);
+      var lastSyncTxt = b.lastPulledAt ? formatTimestamp(b.lastPulledAt, appCtx.lang) : '-';
+      return '<div class="rg-ho-baseline-strip" id="handover-baseline-strip">' +
+        '<span>' + (isEn ? 'Neon DB Baseline:' : 'قاعدة بيانات Neon:') + ' <strong class="tabular-nums">' + totalDb + '</strong> ' + (isEn ? 'total' : 'إجمالي') + '</span>' +
+        '<span aria-hidden="true">·</span>' +
+        '<span>' + (isEn ? 'Active:' : 'نشطة:') + ' <strong class="tabular-nums">' + activeDb + '</strong></span>' +
+        '<span aria-hidden="true">·</span>' +
+        '<span>' + (isEn ? 'Cancelled:' : 'ملغاة:') + ' <strong class="tabular-nums">' + canDb + '</strong></span>' +
+        '<span aria-hidden="true">·</span>' +
+        '<span>' + (isEn ? 'Rejected:' : 'مرفوضة:') + ' <strong class="tabular-nums">' + rejDb + '</strong></span>' +
+        '<span aria-hidden="true">·</span>' +
+        '<span>' + (isEn ? 'Last sync:' : 'آخر سحب:') + ' <strong class="mono tabular-nums" dir="ltr">' + esc(lastSyncTxt) + '</strong></span>' +
+      '</div>';
+    }
+
+    function wrapTabWithCounter(bodyHtml, totalCount, entityAr, entityEn, isFilteredFlag) {
+      var counterHtml = (core && typeof core.renderResultsCounterHtml === 'function')
+        ? core.renderResultsCounterHtml({
+            id: 'ho-results-counter',
+            total: totalCount,
+            displayedCount: totalCount,
+            isFiltered: Boolean(isFilteredFlag),
+            lang: appCtx.lang || 'ar',
+            entityLabelAr: entityAr,
+            entityLabelEn: entityEn
+          })
+        : '';
+      return bodyHtml + counterHtml;
+    }
+
     function renderActiveTabListHtml() {
       if (state.loading) {
         return '<div class="rg-skeleton-card"><div class="rg-skeleton-line lg"></div><div class="rg-skeleton-line sm"></div><div class="rg-skeleton-line lg"></div></div>';
       }
       var s = state.summary;
       if (!s) return '';
+
+      if (state.activeTab === 'diagnostics' && isDevTools) {
+        var diag = state.diagnosticsReport || {
+          summary: { totalEvaluated: 0, includedCount: 0, excludedCount: 0, byReason: {} },
+          excluded: []
+        };
+        var ds = diag.summary || {};
+        var br = ds.byReason || {};
+        var allExcl = Array.isArray(diag.excluded) ? diag.excluded : [];
+        var q = String(state.diagnosticsSearch || '').trim().toLowerCase();
+        var fCode = state.diagnosticsFilter || 'all';
+        var filteredExcl = allExcl.filter(function (row) {
+          if (fCode !== 'all' && row.exclusionReasonCode !== fCode) return false;
+          if (q) {
+            var hay = (
+              String(row.reservationNumber || '') + ' ' +
+              String(row.customerName || '') + ' ' +
+              String(row.employeeNamesLabel || '') + ' ' +
+              String(row.internalStatus || '') + ' ' +
+              String(row.startDate || '') + ' ' +
+              String(row.extendedUntilDate || row.endDate || '') + ' ' +
+              String(row.exclusionReasonAr || '')
+            ).toLowerCase();
+            if (hay.indexOf(q) === -1) return false;
+          }
+          return true;
+        });
+
+        var reasonOpts = [
+          { code: 'all', label: (isEn ? 'All Reasons' : 'جميع أسباب الاستبعاد') + ' (' + allExcl.length + ')' },
+          { code: 'already_followed_healthy', label: (isEn ? 'Active Followed & Healthy' : 'نشط مستقر ومتابع') + ' (' + Number(br.already_followed_healthy || 0) + ')' },
+          { code: 'closed_outside_window', label: (isEn ? 'Closed Outside Window' : 'مغلق خارج نطاق الوردية') + ' (' + Number(br.closed_outside_window || 0) + ')' },
+          { code: 'cancelled_or_rejected_outside_window', label: (isEn ? 'Cancelled / Rejected' : 'ملغي أو مرفوض خارج الوردية') + ' (' + Number(br.cancelled_or_rejected_outside_window || 0) + ')' },
+          { code: 'deleted', label: (isEn ? 'Soft Deleted' : 'محذوف منطقياً') + ' (' + Number(br.deleted || 0) + ')' },
+          { code: 'outside_filters', label: (isEn ? 'Other Outside Window' : 'أخرى خارج المعايير') + ' (' + Number(br.outside_filters || 0) + ')' }
+        ];
+
+        var diagHtml =
+          '<div class="rg-ho-diag-card" id="ho-diagnostics-panel">' +
+            (state.baselineStats && state.baselineStats.truncated
+              ? '<div class="rg-hc-alert-box is-warning" style="margin-bottom:10px;"><div>' + (isEn ? 'Warning: Dataset reached the DB batch safety ceiling; check date filters or indexes.' : 'تنبيه: تم الوصول إلى الحد الأقصى لحجم الدفعة المقروءة من قاعدة البيانات — يُنصح بتضييق النطاق.') + '</div></div>'
+              : '') +
+            '<div class="rg-ho-diag-grid">' +
+              '<div class="rg-ho-diag-stat"><span>' + (isEn ? 'Evaluated from DB' : 'إجمالي المقيّمة من Neon') + '</span><strong class="tabular-nums">' + Number(ds.totalEvaluated || 0) + '</strong></div>' +
+              '<div class="rg-ho-diag-stat is-ok"><span>' + (isEn ? 'Included in Shift' : 'مشمولة في تسليم الوردية') + '</span><strong class="tabular-nums">' + Number(ds.includedCount || 0) + '</strong></div>' +
+              '<div class="rg-ho-diag-stat is-warn"><span>' + (isEn ? 'Excluded' : 'المستبعدة من التقرير') + '</span><strong class="tabular-nums">' + Number(ds.excludedCount || 0) + '</strong></div>' +
+              '<div class="rg-ho-diag-stat"><span>' + (isEn ? 'Active Healthy' : 'نشطة مستقرة') + '</span><strong class="tabular-nums">' + Number(br.already_followed_healthy || 0) + '</strong></div>' +
+              '<div class="rg-ho-diag-stat"><span>' + (isEn ? 'Closed Outside' : 'مغلقة خارج النطاق') + '</span><strong class="tabular-nums">' + Number(br.closed_outside_window || 0) + '</strong></div>' +
+              '<div class="rg-ho-diag-stat"><span>' + (isEn ? 'Cancelled / Rejected' : 'ملغاة / مرفوضة') + '</span><strong class="tabular-nums">' + Number(br.cancelled_or_rejected_outside_window || 0) + '</strong></div>' +
+            '</div>' +
+            '<div class="rg-ho-diag-filters">' +
+              '<select class="select" id="ho-diag-reason-filter" aria-label="' + (isEn ? 'Filter by exclusion reason' : 'تصفية حسب سبب الاستبعاد') + '">' +
+                reasonOpts.map(function (ro) {
+                  return '<option value="' + esc(ro.code) + '"' + (fCode === ro.code ? ' selected' : '') + '>' + esc(ro.label) + '</option>';
+                }).join('') +
+              '</select>' +
+              '<input type="search" class="input" id="ho-diag-search" value="' + esc(state.diagnosticsSearch || '') + '" placeholder="' + (isEn ? 'Search booking #, customer, employee, or date...' : 'ابحث برقم الحجز أو العميل أو الموظف أو التاريخ...') + '">' +
+            '</div>' +
+            (filteredExcl.length === 0
+              ? '<div class="empty-state" style="padding:18px;">' + (isEn ? 'No excluded reservations match this filter.' : 'لا توجد حجوزات مستبعدة مطابقة للفلتر الحالي.') + '</div>'
+              : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
+                  '<th>' + (isEn ? 'Booking #' : 'رقم الحجز') + '</th>' +
+                  '<th>' + (isEn ? 'Customer' : 'العميل') + '</th>' +
+                  '<th>' + (isEn ? 'Employee' : 'الموظف') + '</th>' +
+                  '<th>' + (isEn ? 'Status' : 'الحالة') + '</th>' +
+                  '<th>' + (isEn ? 'Dates (Start → End)' : 'التواريخ (الاستلام ← الانتهاء)') + '</th>' +
+                  '<th>' + (isEn ? 'Exclusion Reason' : 'سبب الاستبعاد الدقيق') + '</th>' +
+                '</tr></thead><tbody>' +
+                  filteredExcl.slice(0, 200).map(function (row) {
+                    var startStr = formatDateOnly(row.startDate) || '-';
+                    var endStr = formatDateOnly(row.extendedUntilDate || row.endDate) || '-';
+                    var empStr = row.employeeNamesLabel || (isEn ? 'Unassigned' : 'غير مسند');
+                    return '<tr>' +
+                      '<td class="mono" style="white-space:nowrap;"><button type="button" class="btn-link-inline handover-open-res" style="white-space:nowrap;" dir="ltr" data-res-id="' + esc(row.id) + '">' + esc(row.reservationNumber || row.id) + '</button></td>' +
+                      '<td>' + esc(row.customerName || '-') + '</td>' +
+                      '<td>' + esc(empStr) + '</td>' +
+                      '<td><span class="status-tag ' + statusTagClass(row.internalStatus || row.originalStatusAr) + '">' + esc(row.internalStatus || row.originalStatusAr || '-') + '</span></td>' +
+                      '<td class="mono tabular-nums" dir="ltr" style="white-space:nowrap;">' + esc(startStr + ' → ' + endStr) + '</td>' +
+                      '<td>' + esc(isEn ? row.exclusionReasonEn : row.exclusionReasonAr) + '</td>' +
+                    '</tr>';
+                  }).join('') +
+                '</tbody></table></div>') +
+          '</div>';
+
+        return wrapTabWithCounter(
+          diagHtml,
+          filteredExcl.length,
+          'حجز مستبعد',
+          'excluded bookings',
+          Boolean(fCode !== 'all' || q)
+        );
+      }
 
       if (state.activeTab === 'today') {
         var mvs = s.todayMovements || [];
@@ -448,12 +599,19 @@
         '</div>';
 
         if (!mvs.length) {
-          return splitToolbarHtml + '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No pickups or returns scheduled for today in this time range.' : 'لا توجد حركات تسليم أو استلام اليوم ضمن نطاق الوقت المحدد.') + '</div>';
+          return wrapTabWithCounter(
+            splitToolbarHtml + '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No pickups or returns scheduled for today in this time range.' : 'لا توجد حركات تسليم أو استلام اليوم ضمن نطاق الوقت المحدد.') + '</div>',
+            0,
+            'حركة',
+            'movements',
+            Boolean(state.timeFrom || state.timeTo)
+          );
         }
         if (isSplitView) {
           var pickups = mvs.filter(function (it) { return it.movementType !== 'return'; });
           var returns = mvs.filter(function (it) { return it.movementType === 'return'; });
-          return splitToolbarHtml +
+          return wrapTabWithCounter(
+            splitToolbarHtml +
             '<div class="ho-split-movements-grid">' +
               '<div class="ho-split-col">' +
                 '<div class="ho-split-col-head is-pickup"><strong>' + (isEn ? 'Today\'s Pickups (Out)' : 'التسليم اليوم (تسليم السيارة للعميل)') + '</strong><span class="status-tag status-info tabular-nums">' + pickups.length + '</span></div>' +
@@ -463,113 +621,124 @@
                 '<div class="ho-split-col-head is-return"><strong>' + (isEn ? 'Today\'s Returns (In)' : 'الاستلام / الإرجاع اليوم (استلام من العميل)') + '</strong><span class="status-tag status-warning tabular-nums">' + returns.length + '</span></div>' +
                 (returns.length ? '<div class="handover-list">' + returns.map(renderMovementRow).join('') + '</div>' : '<div class="empty-state" style="padding:14px;">' + (isEn ? 'No returns scheduled.' : 'لا توجد عمليات استلام في هذا النطاق.') + '</div>') +
               '</div>' +
-            '</div>';
+            '</div>',
+            mvs.length,
+            'حركة',
+            'movements',
+            Boolean(state.timeFrom || state.timeTo)
+          );
         }
-        return splitToolbarHtml + '<div class="handover-list">' + mvs.map(renderMovementRow).join('') + '</div>';
+        return wrapTabWithCounter(
+          splitToolbarHtml + '<div class="handover-list">' + mvs.map(renderMovementRow).join('') + '</div>',
+          mvs.length,
+          'حركة',
+          'movements',
+          Boolean(state.timeFrom || state.timeTo)
+        );
       }
 
       if (state.activeTab === 'pending') {
         var pend = s.pendingReservations || [];
-        if (!pend.length) {
-          return '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No pending reservations requiring follow-up.' : 'لا توجد حجوزات قيد الانتظار أو تحتاج متابعة حالياً.') + '</div>';
-        }
-        return '<div class="handover-list">' + pend.map(function (r) {
-          var assigned = Array.isArray(r.assignedEmployeeNames) && r.assignedEmployeeNames.length
-            ? r.assignedEmployeeNames.join('، ')
-            : (isEn ? 'Unassigned' : 'غير مسند');
-          return '<button type="button" class="handover-row handover-open-res" data-res-id="' + esc(r.id) + '">' +
-            '<div class="handover-row-main">' +
-              '<div class="handover-row-top">' +
-                '<strong class="mono" dir="ltr">' + esc(r.reservationNumber || r.id) + '</strong>' +
-                '<span class="handover-row-customer">' + esc(r.customerName || '-') + '</span>' +
-                (r.hasProblem ? '<span class="status-tag status-danger">' + (isEn ? 'Problem' : 'مشكلة') + '</span>' : '') +
-              '</div>' +
-              '<div class="handover-row-sub">' +
-                esc(r.carName || '-') + ' · ' + esc(assigned) + (r.lastUpdateText ? ' · ' + esc(r.lastUpdateText) : '') +
-              '</div>' +
-            '</div>' +
-            '<div class="handover-row-end">' +
-              '<span class="status-tag ' + statusTagClass(r.internalStatus) + '">' + esc(r.internalStatus || r.originalStatusAr || '-') + '</span>' +
-              '<span class="status-tag ' + priorityTagClass(r.priority) + '">' + esc(r.priority || 'عادي') + '</span>' +
-            '</div>' +
-          '</button>';
-        }).join('') + '</div>';
+        var pendHtml = !pend.length
+          ? '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No pending reservations requiring follow-up.' : 'لا توجد حجوزات قيد الانتظار أو تحتاج متابعة حالياً.') + '</div>'
+          : '<div class="handover-list">' + pend.map(function (r) {
+              var assigned = Array.isArray(r.assignedEmployeeNames) && r.assignedEmployeeNames.length
+                ? r.assignedEmployeeNames.join('، ')
+                : (isEn ? 'Unassigned' : 'غير مسند');
+              return '<button type="button" class="handover-row handover-open-res" data-res-id="' + esc(r.id) + '">' +
+                '<div class="handover-row-main">' +
+                  '<div class="handover-row-top">' +
+                    '<strong class="mono" dir="ltr">' + esc(r.reservationNumber || r.id) + '</strong>' +
+                    '<span class="handover-row-customer">' + esc(r.customerName || '-') + '</span>' +
+                    (r.hasProblem ? '<span class="status-tag status-danger">' + (isEn ? 'Problem' : 'مشكلة') + '</span>' : '') +
+                  '</div>' +
+                  '<div class="handover-row-sub">' +
+                    esc(r.carName || '-') + ' · ' + esc(assigned) + (r.lastUpdateText ? ' · ' + esc(r.lastUpdateText) : '') +
+                  '</div>' +
+                '</div>' +
+                '<div class="handover-row-end">' +
+                  '<span class="status-tag ' + statusTagClass(r.internalStatus) + '">' + esc(r.internalStatus || r.originalStatusAr || '-') + '</span>' +
+                  '<span class="status-tag ' + priorityTagClass(r.priority) + '">' + esc(r.priority || 'عادي') + '</span>' +
+                '</div>' +
+              '</button>';
+            }).join('') + '</div>';
+        return wrapTabWithCounter(pendHtml, pend.length, 'حجز', 'bookings', false);
       }
 
       if (state.activeTab === 'problems') {
         var prbs = s.openProblems || [];
-        if (!prbs.length) {
-          return '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No open problems to hand over.' : 'لا توجد مشكلات مفتوحة لتسليمها للوردية التالية.') + '</div>';
-        }
-        return '<div class="handover-list">' + prbs.map(function (p) {
-          return '<button type="button" class="handover-row handover-open-prb" data-prb-id="' + esc(p.id) + '">' +
-            '<div class="handover-row-main">' +
-              '<div class="handover-row-top">' +
-                '<strong class="mono" dir="ltr">' + esc(p.problemNumber || p.id) + '</strong>' +
-                '<span class="mono" dir="ltr" style="color:var(--text-muted);font-size:12px;">' + esc(p.reservationNumber || '') + '</span>' +
-                '<span class="handover-row-customer">' + esc(p.customerName || '-') + '</span>' +
-              '</div>' +
-              '<div class="handover-row-sub">' + esc(p.description || '-') + '</div>' +
-            '</div>' +
-            '<div class="handover-row-end">' +
-              '<span class="status-tag ' + statusTagClass(p.status) + '">' + esc(p.status || '-') + '</span>' +
-              '<span class="status-tag ' + priorityTagClass(p.priority) + '">' + esc(p.priority || 'عادي') + '</span>' +
-            '</div>' +
-          '</button>';
-        }).join('') + '</div>';
+        var prbHtml = !prbs.length
+          ? '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No open problems to hand over.' : 'لا توجد مشكلات مفتوحة لتسليمها للوردية التالية.') + '</div>'
+          : '<div class="handover-list">' + prbs.map(function (p) {
+              return '<button type="button" class="handover-row handover-open-prb" data-prb-id="' + esc(p.id) + '">' +
+                '<div class="handover-row-main">' +
+                  '<div class="handover-row-top">' +
+                    '<strong class="mono" dir="ltr">' + esc(p.problemNumber || p.id) + '</strong>' +
+                    '<span class="mono" dir="ltr" style="color:var(--text-muted);font-size:12px;">' + esc(p.reservationNumber || '') + '</span>' +
+                    '<span class="handover-row-customer">' + esc(p.customerName || '-') + '</span>' +
+                  '</div>' +
+                  '<div class="handover-row-sub">' + esc(p.description || '-') + '</div>' +
+                '</div>' +
+                '<div class="handover-row-end">' +
+                  '<span class="status-tag ' + statusTagClass(p.status) + '">' + esc(p.status || '-') + '</span>' +
+                  '<span class="status-tag ' + priorityTagClass(p.priority) + '">' + esc(p.priority || 'عادي') + '</span>' +
+                '</div>' +
+              '</button>';
+            }).join('') + '</div>';
+        return wrapTabWithCounter(prbHtml, prbs.length, 'مشكلة', 'problems', false);
       }
 
       if (state.activeTab === 'closed') {
         var closed = s.closedReservations || [];
-        if (!closed.length) {
-          return '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No reservations closed inside this shift window.' : 'لا توجد حجوزات مغلقة ضمن نطاق الوردية المحدد.') + '</div>';
-        }
-        return '<div class="handover-list">' + closed.map(function (r) {
-          return '<button type="button" class="handover-row handover-open-res" data-res-id="' + esc(r.id) + '">' +
-            '<div class="handover-row-main">' +
-              '<div class="handover-row-top">' +
-                '<strong class="mono" dir="ltr">' + esc(r.reservationNumber || r.id) + '</strong>' +
-                '<span class="handover-row-customer">' + esc(r.customerName || '-') + '</span>' +
-              '</div>' +
-              '<div class="handover-row-sub">' +
-                esc(r.carName || '-') + ' · ' + esc(r.lastUpdatedByName || '-') + ' · ' +
-                '<span class="mono tabular-nums" dir="ltr">' + esc(formatTimestamp(r.lastUpdatedAt || r.updatedAt, appCtx.lang)) + '</span>' +
-              '</div>' +
-            '</div>' +
-            '<div class="handover-row-end">' +
-              '<span class="status-tag ' + statusTagClass(r.internalStatus || r.originalStatusAr) + '">' + esc(r.internalStatus || r.originalStatusAr || '-') + '</span>' +
-            '</div>' +
-          '</button>';
-        }).join('') + '</div>';
+        var closedHtml = !closed.length
+          ? '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No reservations closed inside this shift window.' : 'لا توجد حجوزات مغلقة ضمن نطاق الوردية المحدد.') + '</div>'
+          : '<div class="handover-list">' + closed.map(function (r) {
+              return '<button type="button" class="handover-row handover-open-res" data-res-id="' + esc(r.id) + '">' +
+                '<div class="handover-row-main">' +
+                  '<div class="handover-row-top">' +
+                    '<strong class="mono" dir="ltr">' + esc(r.reservationNumber || r.id) + '</strong>' +
+                    '<span class="handover-row-customer">' + esc(r.customerName || '-') + '</span>' +
+                  '</div>' +
+                  '<div class="handover-row-sub">' +
+                    esc(r.carName || '-') + ' · ' + esc(r.lastUpdatedByName || '-') + ' · ' +
+                    '<span class="mono tabular-nums" dir="ltr">' + esc(formatTimestamp(r.lastUpdatedAt || r.updatedAt, appCtx.lang)) + '</span>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="handover-row-end">' +
+                  '<span class="status-tag ' + statusTagClass(r.internalStatus || r.originalStatusAr) + '">' + esc(r.internalStatus || r.originalStatusAr || '-') + '</span>' +
+                '</div>' +
+              '</button>';
+            }).join('') + '</div>';
+        return wrapTabWithCounter(closedHtml, closed.length, 'حجز', 'bookings', true);
       }
 
       var exp = s.expiring24h || [];
-      if (!exp.length) {
-        return '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No reservations expiring within the next 24 hours.' : 'لا توجد حجوزات تقترب من الانتهاء خلال 24 ساعة.') + '</div>';
-      }
-      return '<div class="handover-list">' + exp.map(function (entry) {
-        var r = entry.reservation || {};
-        var remLabel = isEn ? entry.remainingLabelEn : entry.remainingLabelAr;
-        var toneCls = entry.bucket === 'expired_unclosed' ? 'status-danger' : (entry.bucket === 'critical_6h' ? 'status-warning' : 'status-info');
-        return '<button type="button" class="handover-row handover-open-res" data-res-id="' + esc(r.id) + '">' +
-          '<div class="handover-row-main">' +
-            '<div class="handover-row-top">' +
-              '<strong class="mono" dir="ltr">' + esc(r.reservationNumber || r.id) + '</strong>' +
-              '<span class="handover-row-customer">' + esc(r.customerName || '-') + '</span>' +
-              (entry.isExtended ? '<span class="status-tag status-info">' + (isEn ? 'Extended' : 'ممدد') + '</span>' : '') +
-            '</div>' +
-            '<div class="handover-row-sub">' +
-              esc(r.carName || '-') + ' · ' +
-              (entry.effectiveEndTime
-                ? renderBookingTimezoneHtml(entry.effectiveEndDate, entry.effectiveEndTime, appCtx.lang, { compact: true })
-                : '<span class="mono tabular-nums" dir="ltr">' + esc(formatDateOnly(entry.effectiveEndDate)) + '</span>') +
-            '</div>' +
-          '</div>' +
-          '<div class="handover-row-end">' +
-            '<span class="status-tag ' + toneCls + ' tabular-nums">' + esc(remLabel) + '</span>' +
-          '</div>' +
-        '</button>';
-      }).join('') + '</div>';
+      var expHtml = !exp.length
+        ? '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No reservations expiring within the next 24 hours.' : 'لا توجد حجوزات تقترب من الانتهاء خلال 24 ساعة.') + '</div>'
+        : '<div class="handover-list">' + exp.map(function (entry) {
+            var r = entry.reservation || {};
+            var remLabel = isEn ? entry.remainingLabelEn : entry.remainingLabelAr;
+            var toneCls = entry.bucket === 'expired_unclosed' ? 'status-danger' : (entry.bucket === 'critical_6h' ? 'status-warning' : 'status-info');
+            return '<button type="button" class="handover-row handover-open-res" data-res-id="' + esc(r.id) + '">' +
+              '<div class="handover-row-main">' +
+                '<div class="handover-row-top">' +
+                  '<strong class="mono" dir="ltr">' + esc(r.reservationNumber || r.id) + '</strong>' +
+                  '<span class="handover-row-customer">' + esc(r.customerName || '-') + '</span>' +
+                  (entry.isExtended ? '<span class="status-tag status-info">' + (isEn ? 'Extended' : 'ممدد') + '</span>' : '') +
+                '</div>' +
+                '<div class="handover-row-sub">' +
+                  esc(r.carName || '-') + ' · ' +
+                  (entry.effectiveEndTime
+                    ? renderBookingTimezoneHtml(entry.effectiveEndDate, entry.effectiveEndTime, appCtx.lang, { compact: true })
+                    : '<span class="mono tabular-nums" dir="ltr">' + esc(formatDateOnly(entry.effectiveEndDate)) + '</span>') +
+                '</div>' +
+              '</div>' +
+              '<div class="handover-row-end">' +
+                '<span class="status-tag ' + toneCls + ' tabular-nums">' + esc(remLabel) + '</span>' +
+              '</div>' +
+            '</button>';
+          }).join('') + '</div>';
+      return wrapTabWithCounter(expHtml, exp.length, 'حجز', 'bookings', false);
     }
 
     function updateDynamicSections() {
@@ -581,6 +750,9 @@
 
       var subEl = rootEl.querySelector('#handover-window-sub');
       if (subEl) subEl.textContent = winLabel;
+
+      var baseHost = rootEl.querySelector('#handover-baseline-host');
+      if (baseHost) baseHost.innerHTML = renderBaselineStripHtml();
 
       var setTxt = function (id, val) {
         var el = rootEl.querySelector('#' + id);
@@ -599,6 +771,9 @@
       setTxt('ho-tab-cnt-problems', counts.openProblemsCount || 0);
       setTxt('ho-tab-cnt-closed', counts.closedCount || 0);
       setTxt('ho-tab-cnt-expiring', counts.expiring24hCount || 0);
+      if (isDevTools && state.diagnosticsReport && state.diagnosticsReport.summary) {
+        setTxt('ho-tab-cnt-diag', state.diagnosticsReport.summary.excludedCount || 0);
+      }
 
       var listWrap = rootEl.querySelector('#handover-tab-body');
       if (listWrap) {
@@ -619,6 +794,27 @@
           persistPdfVisibility(state.pdfVisibility);
           syncVisibilityUi();
           updateDynamicSections();
+        });
+      }
+      var diagFilterSel = scopeEl.querySelector('#ho-diag-reason-filter');
+      if (diagFilterSel) {
+        diagFilterSel.addEventListener('change', function () {
+          state.diagnosticsFilter = diagFilterSel.value || 'all';
+          scopeEl.innerHTML = renderActiveTabListHtml();
+          bindRowHandlers(scopeEl);
+        });
+      }
+      var diagSearchInp = scopeEl.querySelector('#ho-diag-search');
+      if (diagSearchInp) {
+        diagSearchInp.addEventListener('input', function () {
+          state.diagnosticsSearch = diagSearchInp.value || '';
+          var caretPos = diagSearchInp.selectionStart || 0;
+          scopeEl.innerHTML = renderActiveTabListHtml();
+          bindRowHandlers(scopeEl);
+          var nextInp = scopeEl.querySelector('#ho-diag-search');
+          if (nextInp) {
+            try { nextInp.focus(); nextInp.setSelectionRange(caretPos, caretPos); } catch (_e) {}
+          }
         });
       }
       scopeEl.querySelectorAll('.handover-open-res').forEach(function (btn) {
@@ -778,6 +974,7 @@
               '</button>' +
             '</div>' +
 
+            '<div id="handover-baseline-host">' + renderBaselineStripHtml() + '</div>' +
             '<div class="handover-tabs" role="tablist">' +
               '<button type="button" class="handover-tab-btn' + (state.activeTab === 'today' ? ' is-active' : '') + '" data-ho-tab="today">' +
                 (isEn ? "Today's Pickups & Returns" : 'التسليم والاستلام اليوم') + ' (<span class="tabular-nums" id="ho-tab-cnt-today">' + (counts.todayMovementsCount || 0) + '</span>)' +
@@ -794,6 +991,11 @@
               '<button type="button" class="handover-tab-btn' + (state.activeTab === 'expiring' ? ' is-active' : '') + '" data-ho-tab="expiring">' +
                 (isEn ? 'Expiring 24h' : 'تنبيهات الانتهاء 24س') + ' (<span class="tabular-nums" id="ho-tab-cnt-expiring">' + (counts.expiring24hCount || 0) + '</span>)' +
               '</button>' +
+              (isDevTools
+                ? '<button type="button" class="handover-tab-btn' + (state.activeTab === 'diagnostics' ? ' is-active' : '') + '" data-ho-tab="diagnostics">' +
+                    (isEn ? 'Exclusion Diagnostics' : 'تشخيص استبعاد الحجوزات') + ' (<span class="tabular-nums" id="ho-tab-cnt-diag">' + ((state.diagnosticsReport && state.diagnosticsReport.summary && state.diagnosticsReport.summary.excludedCount) || 0) + '</span>)' +
+                  '</button>'
+                : '') +
             '</div>' +
 
             '<div id="handover-tab-body">' + renderActiveTabListHtml() + '</div>' +
@@ -1163,8 +1365,28 @@
 
     async function reloadData(showToast) {
       try {
+        var dsResp = await root.RGApi.callApi('getShiftHandoverDataset', {
+          forceRefresh: Boolean(showToast),
+          silentRefresh: true
+        }).catch(function () { return null; });
+        if (activeInstance !== state) return;
+        if (dsResp && dsResp.success && dsResp.data && Array.isArray(dsResp.data.reservations)) {
+          state.loading = false;
+          state.dataset = {
+            reservations: dsResp.data.reservations || [],
+            problems: dsResp.data.problems || [],
+            followUps: dsResp.data.followUps || [],
+            employees: dsResp.data.employees || []
+          };
+          state.baselineStats = dsResp.data.baselineStats || null;
+          updateDynamicSections();
+          if (showToast && appCtx.toast) {
+            appCtx.toast(isEn ? 'Shift handover data refreshed.' : 'تم تحديث بيانات تسليم الوردية.');
+          }
+          return;
+        }
         var [resResp, prbResp, fuResp, empResp] = await Promise.all([
-          root.RGApi.callApi('getReservations', { page: 1, pageSize: 200, silentRefresh: true }),
+          root.RGApi.callApi('getReservations', { handoverMode: true, page: 1, pageSize: 2500, silentRefresh: true }),
           root.RGApi.callApi('getProblems', { silentRefresh: true }),
           root.RGApi.callApi('getTeamFollowUps', { silentRefresh: true }),
           root.RGApi.callApi('getEmployees', { silentRefresh: true })
@@ -1177,6 +1399,7 @@
           followUps: (fuResp && fuResp.success && fuResp.data && fuResp.data.items) || [],
           employees: (empResp && empResp.success && empResp.data && empResp.data.items) || []
         };
+        state.baselineStats = null;
         updateDynamicSections();
         if (showToast && appCtx.toast) {
           appCtx.toast(isEn ? 'Shift handover data refreshed.' : 'تم تحديث بيانات تسليم الوردية.');

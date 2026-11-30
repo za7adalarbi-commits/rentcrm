@@ -183,6 +183,12 @@ export interface SyncIngestResult {
   rangeFilteredCount?: number;
   missingNationalIdCount?: number;
   missingNationalIdReservations?: string[];
+  runId?: string;
+  apiResponseMs?: number;
+  dbProcessingMs?: number;
+  retryCount?: number;
+  remainingCount?: number;
+  cancelled?: boolean;
 }
 
 function str(v: unknown, fallback = ''): string {
@@ -1093,9 +1099,21 @@ export async function ingestIncrementalSyncBatch(
     : [];
 
   const safeExec = ensureDbExecutor(executor);
+  const normLookupKey = (val: unknown) => str(val).replace(/^#+/, '').trim();
+  const existingByNumber = new Map<string, Record<string, any>>();
+  const existingBySourceId = new Map<string, Record<string, any>>();
+  const existingById = new Map<string, Record<string, any>>();
+  const resIdByRef = new Map<string, string>();
+  const knownDbResIds = new Set<string>();
+  let normalizedExts: Record<string, any>[] = [];
+  let reservationBatch: Record<string, any>[] = [];
+  let historyBatch: Record<string, any>[] = [];
+  const successfullyPersistedRes = new Set<string>();
+  let persistedResList: Record<string, any>[] = [];
+
   try {
+    // PHASE 1 TRANSACTION: Reservations + Customers Backfill + Full-Snapshot Flags (decoupled from Extensions)
     await safeExec.withTransaction(async (tx) => {
-      const normLookupKey = (val: unknown) => str(val).replace(/^#+/, '').trim();
       const lookupNums = Array.from(new Set([
         ...incomingRes.map((r) => str(extractSyncReservationNumber(r))),
         ...incomingRes.map((r) => normLookupKey(extractSyncReservationNumber(r))),
@@ -1124,11 +1142,6 @@ export async function ingestIncrementalSyncBatch(
           )
         : { rows: [] };
 
-      const existingByNumber = new Map<string, Record<string, any>>();
-      const existingBySourceId = new Map<string, Record<string, any>>();
-      const existingById = new Map<string, Record<string, any>>();
-      const resIdByRef = new Map<string, string>();
-      const knownDbResIds = new Set<string>();
       for (const row of existingResRes.rows) {
         const clientObj = mapReservationRowToClient(row);
         if (clientObj.id) {
@@ -1168,7 +1181,6 @@ export async function ingestIncrementalSyncBatch(
         let targetResNum = extractedNum;
 
         if (existing) {
-          // If rawResNum collides with a different DB row, keep existing/disambiguated number instead of crashing or overwriting
           const numConflict = existingByNumber.get(targetResNum) || (cleanNum ? existingByNumber.get(cleanNum) : null) || null;
           if (numConflict && numConflict.id !== existing.id) {
             const exNum = str(existing.reservationNumber);
@@ -1178,7 +1190,6 @@ export async function ingestIncrementalSyncBatch(
               : disambig;
           }
         } else {
-          // 2) Fallback match by reservationNumber or primary key id, strictly checking sourceReservationId compatibility
           const numMatch =
             existingByNumber.get(extractedNum) ||
             (cleanNum ? existingByNumber.get(cleanNum) : null) ||
@@ -1187,7 +1198,6 @@ export async function ingestIncrementalSyncBatch(
           if (numMatch) {
             const existingSrc = normLookupKey(numMatch.sourceReservationId);
             if (existingSrc && cleanSrc && existingSrc !== cleanSrc) {
-              // Two distinct source bookings share the same display number -> do NOT overwrite! Disambiguate cleanly.
               existing = null;
               const baseNum = cleanNum || extractedNum;
               targetResNum = baseNum.endsWith(`-${cleanSrc}`) ? baseNum : `${baseNum}-${cleanSrc}`;
@@ -1270,11 +1280,11 @@ export async function ingestIncrementalSyncBatch(
           });
         }
       }
-      const normalizedExts = Array.from(extDedupMap.values());
+      normalizedExts = Array.from(extDedupMap.values());
 
       // Normalize and safely deduplicate reservations with per-record error isolation
       const resDedupMap = new Map<string, Record<string, any>>();
-      const historyBatch: Record<string, any>[] = [];
+      historyBatch = [];
 
       let seqIdx = 0;
       for (const raw of incomingRes) {
@@ -1364,7 +1374,6 @@ export async function ingestIncrementalSyncBatch(
             const dupSrc = normLookupKey(dupExisting.sourceReservationId);
             const curSrc = normLookupKey(record.sourceReservationId);
             if (dupSrc && curSrc && dupSrc !== curSrc) {
-              // Two genuinely distinct source IDs collided on the same reservationNumber: disambiguate cleanly rather than dropping one!
               let disambigNum = `${record.reservationNumber}-${curSrc}`;
               let attemptIdx = 1;
               while (resDedupMap.has(disambigNum) && normLookupKey(resDedupMap.get(disambigNum)?.sourceReservationId) !== curSrc) {
@@ -1412,8 +1421,7 @@ export async function ingestIncrementalSyncBatch(
         }
       }
 
-      const reservationBatch = Array.from(resDedupMap.values());
-      const successfullyPersistedRes = new Set<string>();
+      reservationBatch = Array.from(resDedupMap.values());
 
       const recordCommittedReservationChunk = (savedRows: Record<string, any>[], upsertRows: Array<{ inserted?: boolean }>) => {
         for (const row of upsertRows) {
@@ -1492,7 +1500,7 @@ export async function ingestIncrementalSyncBatch(
         }
       }
 
-      const persistedResList = reservationBatch.filter((r) => successfullyPersistedRes.has(str(r.reservationNumber)));
+      persistedResList = reservationBatch.filter((r) => successfullyPersistedRes.has(str(r.reservationNumber)));
       if (persistedResList.length > 0) {
         await upsertCustomersFromReservationsTx(tx, persistedResList, {
           source: sourceName,
@@ -1536,115 +1544,136 @@ export async function ingestIncrementalSyncBatch(
           );
         }
       }
+    });
 
-      // Verify exact existing reservation IDs in PostgreSQL before inserting extensions to eliminate FK violations
-      if (normalizedExts.length > 0) {
-        const extCandidateIds = Array.from(new Set(
-          normalizedExts.map((e) => str(e.reservationId)).filter(Boolean)
-        ));
-        const extCandidateRefs = Array.from(new Set([
-          ...normalizedExts.map((e) => str(e.reservationNumber)),
-          ...normalizedExts.map((e) => str(e.sourceReservationId))
-        ].filter(Boolean)));
-        if (extCandidateIds.length > 0 || extCandidateRefs.length > 0) {
-          const verifiedResRows = await tx.query<{ id: string; reservation_number: string; source_reservation_id: string }>(
-            `SELECT id, reservation_number, source_reservation_id FROM reservations
-             WHERE id = ANY($1::text[])
-                OR reservation_number = ANY($2::text[])
-                OR source_reservation_id = ANY($2::text[])`,
-            [extCandidateIds, extCandidateRefs]
-          );
-          knownDbResIds.clear();
-          for (const vr of verifiedResRows.rows) {
-            const vid = str(vr.id);
-            if (!vid) continue;
-            knownDbResIds.add(vid);
-            resIdByRef.set(vid, vid);
-            if (str(vr.reservation_number)) resIdByRef.set(str(vr.reservation_number), vid);
-            if (str(vr.source_reservation_id)) resIdByRef.set(str(vr.source_reservation_id), vid);
-          }
-        }
-      }
-
-      // Backfill any previously orphaned extensions whose parent reservations arrived in this batch
-      if (reservationBatch.length > 0) {
-        const batchResIds = reservationBatch.map((r) => r.id).filter(Boolean);
-        if (batchResIds.length > 0) {
-          await runWithSavepoint(
-            tx,
-            'ext_orphan_backfill',
-            async () => {
-              await tx.query(
-                `UPDATE extensions e
-                 SET reservation_id = r.id
-                 FROM reservations r
-                 WHERE e.reservation_id IS NULL
-                   AND r.id = ANY($1::text[])
-                   AND (
-                     (e.reservation_number <> '' AND e.reservation_number = r.reservation_number)
-                     OR (e.source_reservation_id <> '' AND e.source_reservation_id = r.source_reservation_id)
-                   )`,
-                [batchResIds]
+    // PHASE 2 TRANSACTION: Extensions Persistence & Parent Linking (isolated so extension errors never roll back committed reservations)
+    if (normalizedExts.length > 0 || reservationBatch.length > 0) {
+      try {
+        await safeExec.withTransaction(async (tx) => {
+          // Verify exact existing reservation IDs in PostgreSQL before inserting extensions to eliminate FK violations
+          if (normalizedExts.length > 0) {
+            const extCandidateIds = Array.from(new Set(
+              normalizedExts.map((e) => str(e.reservationId)).filter(Boolean)
+            ));
+            const extCandidateRefs = Array.from(new Set([
+              ...normalizedExts.map((e) => str(e.reservationNumber)),
+              ...normalizedExts.map((e) => str(e.sourceReservationId))
+            ].filter(Boolean)));
+            if (extCandidateIds.length > 0 || extCandidateRefs.length > 0) {
+              const verifiedResRows = await tx.query<{ id: string; reservation_number: string; source_reservation_id: string }>(
+                `SELECT id, reservation_number, source_reservation_id FROM reservations
+                 WHERE id = ANY($1::text[])
+                    OR reservation_number = ANY($2::text[])
+                    OR source_reservation_id = ANY($2::text[])`,
+                [extCandidateIds, extCandidateRefs]
               );
-            },
-            undefined
-          );
-        }
-      }
-
-      // Chunked UNNEST upserts for Extensions with SAVEPOINT + single-row fallback
-      let extChunkIndex = 0;
-      for (const extChunk of chunkList(normalizedExts, 250)) {
-        extChunkIndex++;
-        const spExt = `rg_ext_chunk_${extChunkIndex}`;
-        await trySavepoint(tx, spExt);
-        try {
-          await execExtensionUpsertBatch(tx, extChunk, resIdByRef, knownDbResIds);
-          await tryReleaseSavepoint(tx, spExt);
-          extensionsCount += extChunk.length;
-        } catch {
-          await tryRollbackToSavepoint(tx, spExt);
-          for (let extOffset = 0; extOffset < extChunk.length; extOffset++) {
-            const singleExt = extChunk[extOffset];
-            const spExtRow = `rg_ext_row_${extChunkIndex}_${extOffset}`;
-            await trySavepoint(tx, spExtRow);
-            try {
-              await execExtensionUpsertBatch(tx, [singleExt], resIdByRef, knownDbResIds);
-              await tryReleaseSavepoint(tx, spExtRow);
-              extensionsCount++;
-            } catch (extRowErr: any) {
-              await tryRollbackToSavepoint(tx, spExtRow);
-              failedRecords.push({
-                identifier: str(singleExt.extensionNumber || singleExt.id),
-                sourceReservationId: str(singleExt.sourceReservationId) || undefined,
-                reservationNumber: str(singleExt.reservationNumber) || undefined,
-                entityType: 'extension',
-                stage: 'upsert',
-                reason: String(extRowErr?.message || 'EXT_UPSERT_ERROR').slice(0, 240)
-              });
+              knownDbResIds.clear();
+              for (const vr of verifiedResRows.rows) {
+                const vid = str(vr.id);
+                if (!vid) continue;
+                knownDbResIds.add(vid);
+                resIdByRef.set(vid, vid);
+                if (str(vr.reservation_number)) resIdByRef.set(str(vr.reservation_number), vid);
+                if (str(vr.source_reservation_id)) resIdByRef.set(str(vr.source_reservation_id), vid);
+              }
             }
           }
+
+          // Backfill any previously orphaned extensions whose parent reservations arrived in this batch
+          if (persistedResList.length > 0) {
+            const batchResIds = persistedResList.map((r) => r.id).filter(Boolean);
+            if (batchResIds.length > 0) {
+              await runWithSavepoint(
+                tx,
+                'ext_orphan_backfill',
+                async () => {
+                  await tx.query(
+                    `UPDATE extensions e
+                     SET reservation_id = r.id
+                     FROM reservations r
+                     WHERE e.reservation_id IS NULL
+                       AND r.id = ANY($1::text[])
+                       AND (
+                         (e.reservation_number <> '' AND e.reservation_number = r.reservation_number)
+                         OR (e.source_reservation_id <> '' AND e.source_reservation_id = r.source_reservation_id)
+                       )`,
+                    [batchResIds]
+                  );
+                },
+                undefined
+              );
+            }
+          }
+
+          // Chunked UNNEST upserts for Extensions with SAVEPOINT + single-row fallback
+          let extChunkIndex = 0;
+          for (const extChunk of chunkList(normalizedExts, 250)) {
+            extChunkIndex++;
+            const spExt = `rg_ext_chunk_${extChunkIndex}`;
+            await trySavepoint(tx, spExt);
+            try {
+              await execExtensionUpsertBatch(tx, extChunk, resIdByRef, knownDbResIds);
+              await tryReleaseSavepoint(tx, spExt);
+              extensionsCount += extChunk.length;
+            } catch {
+              await tryRollbackToSavepoint(tx, spExt);
+              for (let extOffset = 0; extOffset < extChunk.length; extOffset++) {
+                const singleExt = extChunk[extOffset];
+                const spExtRow = `rg_ext_row_${extChunkIndex}_${extOffset}`;
+                await trySavepoint(tx, spExtRow);
+                try {
+                  await execExtensionUpsertBatch(tx, [singleExt], resIdByRef, knownDbResIds);
+                  await tryReleaseSavepoint(tx, spExtRow);
+                  extensionsCount++;
+                } catch (extRowErr: any) {
+                  await tryRollbackToSavepoint(tx, spExtRow);
+                  failedRecords.push({
+                    identifier: str(singleExt.extensionNumber || singleExt.id),
+                    sourceReservationId: str(singleExt.sourceReservationId) || undefined,
+                    reservationNumber: str(singleExt.reservationNumber) || undefined,
+                    entityType: 'extension',
+                    stage: 'upsert',
+                    reason: String(extRowErr?.message || 'EXT_UPSERT_ERROR').slice(0, 240)
+                  });
+                }
+              }
+            }
+          }
+
+          // Recalculate exact extensions_count & has_extensions from extensions rows for all affected reservations
+          const touchedResIds = Array.from(
+            new Set(
+              [
+                ...persistedResList.map((r) => str(r.id)),
+                ...normalizedExts.map((ext) =>
+                  str(resIdByRef.get(ext.reservationNumber) || resIdByRef.get(ext.sourceReservationId) || ext.reservationId)
+                )
+              ].filter((id) => Boolean(id) && knownDbResIds.has(id))
+            )
+          );
+          if (touchedResIds.length > 0) {
+            await recalculateReservationExtensionCounts(tx, touchedResIds);
+          } else if (normalizedExts.length > 0) {
+            await recalculateReservationExtensionCounts(tx);
+          }
+        });
+      } catch (extTxErr: any) {
+        const extErrMsg = String(extTxErr?.message || 'EXTENSION_TX_ERROR').slice(0, 240);
+        for (const ext of normalizedExts) {
+          failedRecords.push({
+            identifier: str(ext.extensionNumber || ext.id),
+            sourceReservationId: str(ext.sourceReservationId) || undefined,
+            reservationNumber: str(ext.reservationNumber) || undefined,
+            entityType: 'extension',
+            stage: 'upsert',
+            reason: extErrMsg
+          });
         }
       }
+    }
 
-      // Recalculate exact extensions_count & has_extensions from extensions rows for all affected reservations
-      const touchedResIds = Array.from(
-        new Set(
-          [
-            ...persistedResList.map((r) => str(r.id)),
-            ...normalizedExts.map((ext) =>
-              str(resIdByRef.get(ext.reservationNumber) || resIdByRef.get(ext.sourceReservationId) || ext.reservationId)
-            )
-          ].filter((id) => Boolean(id) && knownDbResIds.has(id))
-        )
-      );
-      if (touchedResIds.length > 0) {
-        await recalculateReservationExtensionCounts(tx, touchedResIds);
-      } else if (normalizedExts.length > 0) {
-        await recalculateReservationExtensionCounts(tx);
-      }
-
-      // Chunked UNNEST inserts for FollowUpHistory (only for reservations that actually succeeded)
+    // PHASE 3 TRANSACTION: FollowUpHistory + DB Reconciliation + Sync Log & Checkpoints
+    await safeExec.withTransaction(async (tx) => {
       const safeHistoryBatch = historyBatch.filter((h) => !h.reservationNumber || successfullyPersistedRes.has(str(h.reservationNumber)));
       for (const hChunk of chunkList(safeHistoryBatch, 250)) {
         await tx.query(
@@ -1899,6 +1928,33 @@ export async function ingestIncrementalSyncBatch(
           syncId, actor.id, actor.name, finalStatus, importedCount, updatedCount,
           extensionsCount, pagesFetched, statusMessage, durationMs, startedAt, finishedAt
         ]
+      );
+      await runWithSavepoint(
+        tx,
+        'sync_log_telemetry_ext',
+        async () => {
+          await tx.query(
+            `UPDATE sync_log
+             SET run_id = $2,
+                 api_response_ms = $3,
+                 db_processing_ms = $4,
+                 failed_count = $5,
+                 retry_count = $6,
+                 remaining_count = $7,
+                 cancelled = FALSE
+             WHERE id = $1`,
+            [
+              syncId,
+              str((payload as any)?.runId),
+              Math.max(0, Math.round(num((payload as any)?.apiResponseMs, 0))),
+              durationMs,
+              failedRecords.length,
+              Math.max(0, Math.round(num((payload as any)?.retryCount, 0))),
+              Math.max(0, Math.round(num((payload as any)?.remainingCount, 0)))
+            ]
+          );
+        },
+        undefined
       );
 
       const missingIdResNums = reservationBatch
@@ -2234,6 +2290,82 @@ export async function enqueueSheetsMirror(
     undefined
   );
   return { enqueued: true, outboxId };
+}
+
+export async function enqueueSheetsMirrorBatch(
+  client: DbClient,
+  items: Array<{ entityType: string; entityId: string; action: string; payload: Record<string, any> }>
+): Promise<{ enqueuedCount: number; blockedCount: number }> {
+  const safeRows: Array<{
+    id: string;
+    entityType: string;
+    entityId: string;
+    action: string;
+    payloadJson: string;
+    idempotencyKey: string;
+    correlationId: string;
+  }> = [];
+  const seenKeys = new Set<string>();
+  let blockedCount = 0;
+
+  for (const item of items) {
+    const cleanAction = str(item.action);
+    if (cleanAction === 'deleteAllReservations' || /^bulk.*delete/i.test(cleanAction)) {
+      blockedCount++;
+      continue;
+    }
+    const idempotencyKey = buildOutboxIdempotencyKey(item.entityType, item.entityId, cleanAction, item.payload);
+    if (seenKeys.has(idempotencyKey)) continue;
+    seenKeys.add(idempotencyKey);
+    safeRows.push({
+      id: generateId('MIR'),
+      entityType: str(item.entityType),
+      entityId: str(item.entityId),
+      action: cleanAction,
+      payloadJson: JSON.stringify(item.payload || {}),
+      idempotencyKey,
+      correlationId: str(item.payload?.correlationId)
+    });
+  }
+
+  if (safeRows.length === 0) {
+    return { enqueuedCount: 0, blockedCount };
+  }
+
+  for (const chunk of chunkList(safeRows, 100)) {
+    await runWithSavepoint(
+      client,
+      'enqueue_sheets_mirror_batch',
+      async () => {
+        await client.query(
+          `INSERT INTO sheets_mirror_outbox (
+             id, entity_type, entity_id, action, payload, status, retry_count, next_retry_at, idempotency_key, correlation_id, created_at
+           )
+           SELECT
+             r.id, r.entity_type, r.entity_id, r.action, r.payload, 'pending', 0, NOW(), r.idempotency_key, r.correlation_id, NOW()
+           FROM unnest(
+             $1::text[], $2::text[], $3::text[], $4::text[], $5::jsonb[], $6::text[], $7::text[]
+           ) AS r(id, entity_type, entity_id, action, payload, idempotency_key, correlation_id)
+           ON CONFLICT (idempotency_key) WHERE COALESCE(idempotency_key, '') <> ''
+           DO UPDATE SET
+             payload = EXCLUDED.payload,
+             correlation_id = COALESCE(NULLIF(EXCLUDED.correlation_id, ''), sheets_mirror_outbox.correlation_id),
+             updated_at = NOW()`,
+          [
+            chunk.map((r) => r.id),
+            chunk.map((r) => r.entityType),
+            chunk.map((r) => r.entityId),
+            chunk.map((r) => r.action),
+            chunk.map((r) => r.payloadJson),
+            chunk.map((r) => r.idempotencyKey),
+            chunk.map((r) => r.correlationId)
+          ]
+        );
+      },
+      undefined
+    );
+  }
+  return { enqueuedCount: safeRows.length, blockedCount };
 }
 
 export interface OutboxErrorClassification {
@@ -5205,7 +5337,115 @@ export function sanitizeExcludedStatusesList(rawList: unknown): string[] {
 
 let activePullInFlight = false;
 
-export async function ensureWorkerStateRow(executor: DbExecutor): Promise<void> {
+interface ActiveSyncRunState {
+  runId: string;
+  triggerType: 'auto' | 'manual';
+  actorId: string;
+  lockOwner: string;
+  startedAt: string;
+  startedMs: number;
+  phase: 'starting' | 'fetching_api' | 'backfilling' | 'processing_db' | 'mirroring' | 'retrying_failed' | 'completed' | 'cancelled' | 'error';
+  cancelRequested: boolean;
+  stopRequestedAt: string;
+  processedCount: number;
+  remainingCount: number;
+  failedCount: number;
+  retryCount: number;
+  apiResponseMs: number;
+  dbProcessingMs: number;
+  abortController: AbortController | null;
+}
+
+let activeSyncRunState: ActiveSyncRunState | null = null;
+
+export function getActiveSyncRunState(): Omit<ActiveSyncRunState, 'abortController'> | null {
+  if (!activeSyncRunState) return null;
+  const { abortController: _ac, ...safeState } = activeSyncRunState;
+  return { ...safeState };
+}
+
+export async function requestStopCurrentSync(
+  executor: DbExecutor,
+  actor?: SyncActor | null
+): Promise<{
+  stopped: boolean;
+  wasRunning: boolean;
+  runId: string;
+  phase: string;
+  message: string;
+}> {
+  const safeExec = ensureDbExecutor(executor);
+  const nowIso = new Date().toISOString();
+  const stateSnap = activeSyncRunState;
+  let dbWasRunning = false;
+  let dbRunId = stateSnap?.runId || '';
+  try {
+    const rowRes = await safeExec.query<{ is_syncing: boolean; current_run_id: string }>(
+      `SELECT is_syncing, COALESCE(current_run_id, '') AS current_run_id FROM sync_worker_state WHERE id = 'primary' LIMIT 1`
+    );
+    dbWasRunning = Boolean(rowRes.rows?.[0]?.is_syncing);
+    if (!dbRunId && rowRes.rows?.[0]?.current_run_id) {
+      dbRunId = str(rowRes.rows[0].current_run_id);
+    }
+  } catch {
+    // Non-fatal in mock executors
+  }
+
+  if (!stateSnap && !dbWasRunning) {
+    return {
+      stopped: false,
+      wasRunning: false,
+      runId: '',
+      phase: 'idle',
+      message: 'لا توجد عملية مزامنة جارية حالياً لإيقافها.'
+    };
+  }
+
+  if (stateSnap) {
+    stateSnap.cancelRequested = true;
+    stateSnap.stopRequestedAt = nowIso;
+    try {
+      stateSnap.abortController?.abort(new Error('SYNC_CANCELLED: تم طلب إيقاف المزامنة يدوياً.'));
+    } catch {
+      // ignore
+    }
+  }
+
+  await safeExec.query(
+    `UPDATE sync_worker_state
+     SET stop_requested_at = $1::timestamptz,
+         updated_at = NOW()
+     WHERE id = 'primary'`,
+    [nowIso]
+  ).catch(() => undefined);
+
+  // If DB lock is orphaned without active in-process run (e.g. cold serverless restart), clear lock cleanly
+  if (!stateSnap && dbWasRunning) {
+    await safeExec.query(
+      `UPDATE sync_worker_state
+       SET is_syncing = FALSE,
+           locked_by = '',
+           lock_expires_at = NULL,
+           last_error = 'تم تحرير قفل المزامنة يدوياً بواسطة المطور',
+           updated_at = NOW()
+       WHERE id = 'primary'`,
+      []
+    ).catch(() => undefined);
+  }
+
+  await emitSyncWorkerStatusRealtime(safeExec, 'syncWorkerStopRequested', actor?.id || 'DEV_CONTROL').catch(() => undefined);
+  return {
+    stopped: true,
+    wasRunning: true,
+    runId: dbRunId || 'ACTIVE',
+    phase: stateSnap?.phase || 'running',
+    message: stateSnap
+      ? 'تم إرسال إشارة الإيقاف التعاوني للمزامنة الجارية، سيتم إنهاء المعالجة بأمان وتحرير الأقفال.'
+      : 'تم تحرير قفل المزامنة العالق بنجاح.'
+  };
+}
+
+export async function ensureWorkerStateRow(executor: DbClient): Promise<void> {
   try {
     await executor.query(
       `INSERT INTO sync_worker_state (id) VALUES ('primary') ON CONFLICT (id) DO NOTHING`
@@ -5269,9 +5509,15 @@ export async function emitSyncWorkerStatusRealtime(
 export async function acquireSyncDistributedLock(
   executor: DbExecutor,
   lockOwner: string,
-  leaseSeconds = 300
+  leaseSeconds = 300,
+  runId = ''
 ): Promise<boolean> {
-  if (activePullInFlight) return false;
+  if (activePullInFlight) {
+    await executor.query(
+      `UPDATE sync_worker_state SET concurrent_detected_count = COALESCE(concurrent_detected_count, 0) + 1 WHERE id = 'primary'`
+    ).catch(() => undefined);
+    return false;
+  }
   await ensureWorkerStateRow(executor);
   try {
     const res = await executor.query(
@@ -5291,7 +5537,19 @@ export async function acquireSyncDistributedLock(
       if (!Array.isArray(verifyRow.rows) || verifyRow.rows.length === 0) {
         return !activePullInFlight;
       }
+      await executor.query(
+        `UPDATE sync_worker_state SET concurrent_detected_count = COALESCE(concurrent_detected_count, 0) + 1 WHERE id = 'primary'`
+      ).catch(() => undefined);
       return false;
+    }
+    if (runId) {
+      await executor.query(
+        `UPDATE sync_worker_state
+         SET current_run_id = $1,
+             stop_requested_at = NULL
+         WHERE id = 'primary' AND locked_by = $2`,
+        [runId, lockOwner]
+      ).catch(() => undefined);
     }
     return true;
   } catch {
@@ -5327,6 +5585,13 @@ export async function recordWorkerSyncOutcome(
     finishedAt: string;
     durationMs: number;
     ok: boolean;
+    cancelled?: boolean;
+    runId?: string;
+    apiResponseMs?: number;
+    dbProcessingMs?: number;
+    failedCount?: number;
+    retryCount?: number;
+    remainingCount?: number;
     importedCount?: number;
     updatedCount?: number;
     extensionsCount?: number;
@@ -5338,14 +5603,15 @@ export async function recordWorkerSyncOutcome(
       readNormalizedSyncSettings(executor),
       readWorkerStateRow(executor)
     ]);
+    const isCancelled = Boolean(params.cancelled);
     const prevConsec = num(prevRow?.consecutive_errors, 0);
-    const nextConsec = params.ok ? 0 : prevConsec + 1;
+    const nextConsec = params.ok ? 0 : (isCancelled ? prevConsec : prevConsec + 1);
     const nextErrMsg = params.ok ? '' : str(params.errorMessage).slice(0, 500);
     const nextStatus = deriveWorkerStatus({
       enabled: cfg.enabled,
       isSyncing: false,
       consecutiveErrors: nextConsec,
-      lastError: nextErrMsg
+      lastError: isCancelled ? '' : nextErrMsg
     });
     const nextRunAt = computeNextScheduledRunAt({
       enabled: cfg.enabled,
@@ -5357,10 +5623,16 @@ export async function recordWorkerSyncOutcome(
       reason:
         params.triggerType === 'manual'
           ? 'manual_completed'
-          : params.ok
+          : params.ok || isCancelled
             ? 'auto_completed'
             : 'auto_error'
     });
+
+    const durMs = Math.max(0, Math.round(params.durationMs));
+    const prevAvg = num(prevRow?.avg_duration_ms, 0);
+    const nextAvgDurationMs = params.ok && durMs > 0
+      ? (prevAvg > 0 ? Math.round(prevAvg * 0.7 + durMs * 0.3) : durMs)
+      : prevAvg;
 
     await executor.query(
       `UPDATE sync_worker_state
@@ -5394,17 +5666,40 @@ export async function recordWorkerSyncOutcome(
         params.startedAt,
         params.ok ? params.finishedAt : null,
         nextRunAt,
-        Math.max(0, Math.round(params.durationMs)),
+        durMs,
         params.ok,
         num(params.importedCount, 0),
         num(params.updatedCount, 0),
         num(params.extensionsCount, 0),
-        params.ok ? 0 : 1,
+        params.ok || isCancelled ? 0 : 1,
         nextConsec,
         nextErrMsg,
         params.triggerType
       ]
     );
+
+    await executor.query(
+      `UPDATE sync_worker_state
+       SET current_run_id = '',
+           last_successful_run_id = COALESCE(NULLIF($1, ''), last_successful_run_id),
+           api_response_ms = $2,
+           db_processing_ms = $3,
+           avg_duration_ms = $4,
+           failed_count = $5,
+           retry_count = $6,
+           remaining_count = $7,
+           stop_requested_at = NULL
+       WHERE id = 'primary'`,
+      [
+        params.ok ? str(params.runId) : '',
+        Math.max(0, Math.round(num(params.apiResponseMs, 0))),
+        Math.max(0, Math.round(num(params.dbProcessingMs, 0))),
+        Math.max(0, Math.round(nextAvgDurationMs)),
+        Math.max(0, Math.round(num(params.failedCount, 0))),
+        Math.max(0, Math.round(num(params.retryCount, 0))),
+        Math.max(0, Math.round(num(params.remainingCount, 0)))
+      ]
+    ).catch(() => undefined);
   } catch {
     // Non-fatal on mock executors
   }
@@ -5417,14 +5712,41 @@ export async function pullFromRentalGateDirect(
   fetchFn: typeof fetch = fetch
 ): Promise<SyncIngestResult> {
   const triggerType: 'auto' | 'manual' = payload?.triggerType === 'auto' ? 'auto' : 'manual';
+  const runId = str(payload?.runId) || generateId('RUN');
   const lockOwner = `${triggerType}_${actor?.id || 'system'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const acquired = await acquireSyncDistributedLock(executor, lockOwner, 300);
+  const acquired = await acquireSyncDistributedLock(executor, lockOwner, 300, runId);
   if (!acquired) {
     throw new Error('SYNC_IN_PROGRESS: عملية المزامنة قيد التنفيذ بالفعل، يرجى الانتظار حتى اكتمال السحب الحالي.');
   }
   activePullInFlight = true;
   const pullStartedMs = Date.now();
   const pullStartedIso = new Date(pullStartedMs).toISOString();
+  const runAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  activeSyncRunState = {
+    runId,
+    triggerType,
+    actorId: str(actor?.id || 'SYSTEM_AUTO_SYNC'),
+    lockOwner,
+    startedAt: pullStartedIso,
+    startedMs: pullStartedMs,
+    phase: 'starting',
+    cancelRequested: false,
+    stopRequestedAt: '',
+    processedCount: 0,
+    remainingCount: 0,
+    failedCount: 0,
+    retryCount: 0,
+    apiResponseMs: 0,
+    dbProcessingMs: 0,
+    abortController: runAbortController
+  };
+  const throwIfSyncCancelled = () => {
+    if (activeSyncRunState?.runId === runId && activeSyncRunState.cancelRequested) {
+      const cancelErr: any = new Error('SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان.');
+      cancelErr.isSyncCancelled = true;
+      throw cancelErr;
+    }
+  };
   void emitSyncWorkerStatusRealtime(executor, 'syncWorkerStarted', actor?.id || 'SYSTEM_AUTO_SYNC').catch(() => undefined);
   try {
     const serverCfg = await resolveServerConfig(executor);
@@ -5451,14 +5773,22 @@ export async function pullFromRentalGateDirect(
     const retryBaseDelayMs = Math.max(0, Math.min(2000, num(payload?.retryDelayMs, 150)));
     const maxRetries = Math.max(1, Math.min(4, num(payload?.maxRetries, 3)));
 
-    const fetchWithRetry = (targetUrl: string): Promise<Response> =>
-      rgFetchWithRetry(targetUrl, {
+    const fetchWithRetry = (targetUrl: string): Promise<Response> => {
+      throwIfSyncCancelled();
+      return rgFetchWithRetry(targetUrl, {
         fetchFn,
         headers: authHeaders,
         maxRetries,
         retryBaseDelayMs,
-        timeoutMs: 25000
+        timeoutMs: 25000,
+        signal: runAbortController?.signal,
+        onRetry: () => {
+          if (activeSyncRunState?.runId === runId) {
+            activeSyncRunState.retryCount++;
+          }
+        }
       });
+    };
 
     const resolveSafeNextUrl = (rawNext: string): string => {
       const cleaned = str(rawNext);
@@ -5506,6 +5836,7 @@ export async function pullFromRentalGateDirect(
       let duplicateRowsSkipped = 0;
 
       for (let step = 0; step < maxPages; step++) {
+        throwIfSyncCancelled();
         const targetUrl =
           explicitNextUrl ||
           nextCursorUrl ||
@@ -5531,6 +5862,7 @@ export async function pullFromRentalGateDirect(
         try {
           resp = await fetchWithRetry(targetUrl);
         } catch (netErr: any) {
+          if (netErr?.isSyncCancelled) throw netErr;
           errorMsg = String(netErr?.message || 'NETWORK_ERROR').slice(0, 200);
           if (optional) {
             complete = false;
@@ -5702,6 +6034,10 @@ export async function pullFromRentalGateDirect(
       };
     };
 
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState.phase = 'fetching_api';
+    }
+    const apiFetchStartedMs = Date.now();
     const [resPaged, extPaged, canPaged, rccPaged] = await Promise.all([
       fetchPaged('reservations/filter', false),
       fetchPaged('reservation-extends/filter', true),
@@ -5809,8 +6145,13 @@ export async function pullFromRentalGateDirect(
 
     const backfillFailedIds: string[] = [];
     if (missingAuthoritativeIds.length > 0) {
+      throwIfSyncCancelled();
+      if (activeSyncRunState?.runId === runId) {
+        activeSyncRunState.phase = 'backfilling';
+      }
       let pendingRetryIds: string[] = [];
       for (const idChunk of chunkList(missingAuthoritativeIds, 10)) {
+        throwIfSyncCancelled();
         const missingFetched = await Promise.all(
           idChunk.map(async (sid) => {
             const detail = await fetchReservationDetailById(sid);
@@ -6056,6 +6397,13 @@ export async function pullFromRentalGateDirect(
       .map((item: any) => str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item)))
       .filter(Boolean);
 
+    throwIfSyncCancelled();
+    const apiResponseMs = Math.max(1, Date.now() - apiFetchStartedMs);
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState.apiResponseMs = apiResponseMs;
+      activeSyncRunState.phase = 'processing_db';
+    }
+    const dbProcessStartedMs = Date.now();
     let syncResult = await ingestIncrementalSyncBatch(executor, {
       source: 'rental_gate_direct',
       actor,
@@ -6079,8 +6427,12 @@ export async function pullFromRentalGateDirect(
       duplicateSourceRowsSkipped:
         resPaged.duplicateRowsSkipped + extPaged.duplicateRowsSkipped + canPaged.duplicateRowsSkipped + rccPaged.duplicateRowsSkipped,
       reservations: filteredRes,
-      extensions: dedupedExt
-    });
+      extensions: dedupedExt,
+      runId,
+      apiResponseMs,
+      retryCount: activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
+      remainingCount: 0
+    } as any);
 
     // Automatic targeted recovery pass if any source or eligible booking IDs are missing/mismatched
     const recoveryTargetIds = (!appliedRange?.hasCustomRange)
@@ -6291,64 +6643,148 @@ export async function pullFromRentalGateDirect(
     }
 
     if (serverCfg.gasWebAppUrl && Array.isArray(syncResult.mutatedReservations) && syncResult.mutatedReservations.length > 0) {
-      const toMirror = syncResult.mutatedReservations.slice(0, 100);
-      for (const r of toMirror) {
-        await enqueueSheetsMirror(executor, 'Reservation', r.id, 'upsertReservation', r);
+      try {
+        if (activeSyncRunState?.runId === runId) {
+          activeSyncRunState.phase = 'mirroring';
+        }
+        const toMirror = syncResult.mutatedReservations.slice(0, 100);
+        await enqueueSheetsMirrorBatch(
+          executor,
+          toMirror.map((r) => ({
+            entityType: 'Reservation',
+            entityId: r.id,
+            action: 'upsertReservation',
+            payload: r
+          }))
+        );
+        const mirrorPausedRes = await executor.query<{ value: string }>(
+          `SELECT value FROM settings WHERE key = 'sheets_mirror_paused' LIMIT 1`
+        ).catch(() => ({ rows: [] as Array<{ value: string }> }));
+        const isMirrorPaused = String(mirrorPausedRes?.rows?.[0]?.value || '').toLowerCase() === 'true';
+        if (!isMirrorPaused && payload?.deferMirrorFlush !== false) {
+          const bgFlushTimer = setTimeout(() => {
+            void flushSheetsMirrorOutbox(executor, fetchFn).catch(() => undefined);
+          }, 150);
+          if (typeof bgFlushTimer.unref === 'function') bgFlushTimer.unref();
+        }
+      } catch (mirrorErr: any) {
+        // Google Sheets mirroring is strictly non-blocking and must never fail or delay Neon sync
+        console.warn('[Sheets Mirror Non-Blocking Warning]', String(mirrorErr?.message || mirrorErr).slice(0, 200));
       }
-      void flushSheetsMirrorOutbox(executor, fetchFn).catch(() => undefined);
     }
 
+    const dbProcessingMs = Math.max(1, Date.now() - dbProcessStartedMs);
+    const totalDurationMs = Math.max(1, Date.now() - pullStartedMs);
+    const retryCountOut = activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0;
     const finishedIso = new Date().toISOString();
     await recordWorkerSyncOutcome(executor, {
       triggerType,
       startedAt: pullStartedIso,
       finishedAt: finishedIso,
-      durationMs: Date.now() - pullStartedMs,
+      durationMs: totalDurationMs,
       ok: true,
+      runId,
+      apiResponseMs,
+      dbProcessingMs,
+      failedCount: num(syncResult.failedCount, 0),
+      retryCount: retryCountOut,
+      remainingCount: num(syncResult.missingLocalCount, 0),
       importedCount: syncResult.importedCount,
       updatedCount: syncResult.updatedCount,
       extensionsCount: syncResult.extensionsCount
     });
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState.phase = 'completed';
+    }
     await emitSyncWorkerStatusRealtime(executor, 'syncWorkerCompleted', actor?.id || 'SYSTEM_AUTO_SYNC').catch(() => undefined);
 
     return {
       ...syncResult,
+      runId,
+      apiResponseMs,
+      dbProcessingMs,
+      retryCount: retryCountOut,
+      remainingCount: num(syncResult.missingLocalCount, 0),
+      cancelled: false,
       fetchedCount: resPaged.items.length,
       excludedFilteredCount,
       rangeFilteredCount
     };
   } catch (err: any) {
     const errIso = new Date().toISOString();
-    const errMsg = String(err?.message || 'فشلت عملية السحب من Rental Gate API.');
+    const isCancelled = Boolean(err?.isSyncCancelled || (activeSyncRunState?.runId === runId && activeSyncRunState.cancelRequested));
+    const errMsg = isCancelled
+      ? 'SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان دون التأثير على البيانات المحفوظة.'
+      : String(err?.message || 'فشلت عملية السحب من Rental Gate API.');
     const durationMs = Math.max(1, Date.now() - pullStartedMs);
+    const errLogId = generateId('SYNC');
     await executor.query(
       `INSERT INTO sync_log (
         id, triggered_by_id, triggered_by_name, status, imported_count, updated_count,
         extensions_count, pages_fetched, error_message, duration_ms, started_at, finished_at
-      ) VALUES ($1,$2,$3,'error',0,0,0,0,$4,$5,$6::timestamptz,$7::timestamptz)`,
+      ) VALUES ($1,$2,$3,$4,0,0,0,0,$5,$6,$7::timestamptz,$8::timestamptz)`,
       [
-        generateId('SYNC'),
+        errLogId,
         str(actor?.id || 'SYSTEM_AUTO_SYNC'),
         str(actor?.name || 'المزامنة التلقائية'),
+        isCancelled ? 'cancelled' : 'error',
         errMsg.slice(0, 500),
         durationMs,
         pullStartedIso,
         errIso
       ]
     ).catch(() => undefined);
-    await logBackendError(executor, 'syncService', `pullFromRentalGateDirect:${triggerType}`, err).catch(() => undefined);
+    await executor.query(
+      `UPDATE sync_log
+       SET run_id = $2,
+           api_response_ms = $3,
+           db_processing_ms = $4,
+           failed_count = $5,
+           retry_count = $6,
+           cancelled = $7
+       WHERE id = $1`,
+      [
+        errLogId,
+        runId,
+        activeSyncRunState?.runId === runId ? activeSyncRunState.apiResponseMs : 0,
+        activeSyncRunState?.runId === runId ? activeSyncRunState.dbProcessingMs : 0,
+        isCancelled ? 0 : 1,
+        activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
+        isCancelled
+      ]
+    ).catch(() => undefined);
+    if (!isCancelled) {
+      await logBackendError(executor, 'syncService', `pullFromRentalGateDirect:${triggerType}`, err).catch(() => undefined);
+    }
     await recordWorkerSyncOutcome(executor, {
       triggerType,
       startedAt: pullStartedIso,
       finishedAt: errIso,
       durationMs,
       ok: false,
+      cancelled: isCancelled,
+      runId,
+      apiResponseMs: activeSyncRunState?.runId === runId ? activeSyncRunState.apiResponseMs : 0,
+      dbProcessingMs: activeSyncRunState?.runId === runId ? activeSyncRunState.dbProcessingMs : 0,
+      failedCount: isCancelled ? 0 : 1,
+      retryCount: activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
+      remainingCount: activeSyncRunState?.runId === runId ? activeSyncRunState.remainingCount : 0,
       errorMessage: errMsg
     });
-    await emitSyncWorkerStatusRealtime(executor, 'syncWorkerError', actor?.id || 'SYSTEM_AUTO_SYNC').catch(() => undefined);
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState.phase = isCancelled ? 'cancelled' : 'error';
+    }
+    await emitSyncWorkerStatusRealtime(
+      executor,
+      isCancelled ? 'syncWorkerCancelled' : 'syncWorkerError',
+      actor?.id || 'SYSTEM_AUTO_SYNC'
+    ).catch(() => undefined);
     throw err;
   } finally {
     activePullInFlight = false;
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState = null;
+    }
     await releaseSyncDistributedLock(executor, lockOwner).catch(() => undefined);
   }
 }
@@ -6404,20 +6840,65 @@ export async function retryFailedSyncRecords(
     throw new Error('NO_RG_TOKEN: يرجى إدخال توكن Rental Gate في الإعدادات (أو ضبط متغير RG_TOKEN على الخادم).');
   }
 
+  const runId = str(payload?.runId) || generateId('RUN');
+  const lockOwner = `retry_${actor?.id || 'system'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const acquired = await acquireSyncDistributedLock(executor, lockOwner, 300, runId);
+  if (!acquired) {
+    throw new Error('SYNC_IN_PROGRESS: عملية المزامنة قيد التنفيذ بالفعل، يرجى الانتظار حتى اكتمال السحب الحالي.');
+  }
+
   activePullInFlight = true;
+  const retryStartedMs = Date.now();
+  const retryStartedIso = new Date(retryStartedMs).toISOString();
+  const runAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  activeSyncRunState = {
+    runId,
+    triggerType: 'manual',
+    actorId: str(actor?.id || 'SYSTEM'),
+    lockOwner,
+    startedAt: retryStartedIso,
+    startedMs: retryStartedMs,
+    phase: 'retrying_failed',
+    cancelRequested: false,
+    stopRequestedAt: '',
+    processedCount: 0,
+    remainingCount: targetIds.length,
+    failedCount: 0,
+    retryCount: 0,
+    apiResponseMs: 0,
+    dbProcessingMs: 0,
+    abortController: runAbortController
+  };
+  const throwIfRetryCancelled = () => {
+    if (activeSyncRunState?.runId === runId && activeSyncRunState.cancelRequested) {
+      const cancelErr: any = new Error('SYNC_CANCELLED: تم إيقاف إعادة المحاولة يدوياً بأمان.');
+      cancelErr.isSyncCancelled = true;
+      throw cancelErr;
+    }
+  };
+
   try {
     const baseApi = normalizeRgApiBaseUrl(serverCfg.rgApiBaseUrl);
     const recoveredItems: any[] = [];
     const stillFailedIds: string[] = [];
 
     for (const idChunk of chunkList(targetIds, 5)) {
+      throwIfRetryCancelled();
       const batch = await Promise.all(
         idChunk.map(async (sid) => {
           try {
-            const resp = await fetchFn(buildRentalGateEndpointUrl(baseApi, `reservations/${encodeURIComponent(sid)}`), {
-              method: 'GET',
-              headers: { Authorization: `Bearer ${rgToken}`, Accept: 'application/json', lang: 'ar' }
-            });
+            const resp = await rgFetchWithRetry(
+              buildRentalGateEndpointUrl(baseApi, `reservations/${encodeURIComponent(sid)}`),
+              {
+                fetchFn,
+                headers: { Authorization: `Bearer ${rgToken}`, Accept: 'application/json', lang: 'ar' },
+                maxRetries: 2,
+                retryBaseDelayMs: 120,
+                timeoutMs: 15000,
+                signal: runAbortController?.signal,
+                endpointLabel: `reservations/${sid}`
+              }
+            );
             if (resp.status === 401 || resp.status === 403) {
               throw buildRgHttpError(resp.status);
             }
@@ -6444,7 +6925,7 @@ export async function retryFailedSyncRecords(
               }
             };
           } catch (err: any) {
-            if (err?.permanent || err?.httpStatus === 401 || err?.httpStatus === 403) {
+            if (err?.isSyncCancelled || err?.permanent || err?.httpStatus === 401 || err?.httpStatus === 403) {
               throw err;
             }
             return { sid, detail: null };
@@ -6455,9 +6936,14 @@ export async function retryFailedSyncRecords(
         if (entry.detail) recoveredItems.push(entry.detail);
         else stillFailedIds.push(entry.sid);
       }
+      if (activeSyncRunState?.runId === runId) {
+        activeSyncRunState.processedCount += idChunk.length;
+        activeSyncRunState.remainingCount = Math.max(0, targetIds.length - activeSyncRunState.processedCount);
+      }
     }
 
-    return await ingestIncrementalSyncBatch(executor, {
+    throwIfRetryCancelled();
+    const res = await ingestIncrementalSyncBatch(executor, {
       source: 'rental_gate_direct',
       actor,
       isFullSnapshot: false,
@@ -6467,10 +6953,19 @@ export async function retryFailedSyncRecords(
       backfillFailedIds: stillFailedIds,
       totalInSource: num(ckMeta?.totalInSource, targetIds.length),
       reservations: recoveredItems,
-      extensions: []
-    });
+      extensions: [],
+      runId
+    } as any);
+    return {
+      ...res,
+      runId
+    };
   } finally {
     activePullInFlight = false;
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState = null;
+    }
+    await releaseSyncDistributedLock(executor, lockOwner).catch(() => undefined);
   }
 }
 

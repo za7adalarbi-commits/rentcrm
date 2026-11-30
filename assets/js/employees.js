@@ -241,6 +241,17 @@
                 '</tr>';
               }).join('') +
             '</tbody></table></div>') +
+        (root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function'
+          ? root.RGCrmCore.renderResultsCounterHtml({
+              id: 'emp-delegations-counter',
+              total: delegations.length,
+              displayedCount: delegations.length,
+              isFiltered: false,
+              lang: ctx && ctx.lang,
+              entityLabelAr: 'تفويض',
+              entityLabelEn: 'delegations'
+            })
+          : '') +
       '</section>'
     ) : '';
 
@@ -382,6 +393,17 @@
               '</tbody>' +
             '</table>' +
           '</div>' +
+          (root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function'
+            ? root.RGCrmCore.renderResultsCounterHtml({
+                id: 'emp-results-counter',
+                total: items.length,
+                displayedCount: items.length,
+                isFiltered: false,
+                lang: ctx && ctx.lang,
+                entityLabelAr: 'موظف',
+                entityLabelEn: 'employees'
+              })
+            : '') +
         '</section>' +
         delegationsSectionHtml +
         presetsSectionHtml +

@@ -107,6 +107,8 @@ export function getPool(): pg.Pool {
     max: Number(process.env.PG_POOL_MAX || (isServerless ? 3 : 10)) || (isServerless ? 3 : 10),
     idleTimeoutMillis: isServerless ? 10000 : 20000,
     connectionTimeoutMillis: 15000,
+    statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 25000) || 25000,
+    query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 30000) || 30000,
     allowExitOnIdle: true
   });
   pool.on('error', (err) => {
@@ -514,9 +516,9 @@ const INCREMENTAL_EXISTING_DB_MIGRATIONS: string[] = [
     locked_by TEXT NOT NULL DEFAULT '',
     lock_expires_at TIMESTAMPTZ,
     auto_sync_enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    interval_seconds INTEGER NOT NULL DEFAULT 43200,
-    interval_value INTEGER NOT NULL DEFAULT 12,
-    interval_unit TEXT NOT NULL DEFAULT 'hours',
+    interval_seconds INTEGER NOT NULL DEFAULT 300,
+    interval_value INTEGER NOT NULL DEFAULT 5,
+    interval_unit TEXT NOT NULL DEFAULT 'minutes',
     last_run_at TIMESTAMPTZ,
     last_success_at TIMESTAMPTZ,
     next_run_at TIMESTAMPTZ,
@@ -529,6 +531,18 @@ const INCREMENTAL_EXISTING_DB_MIGRATIONS: string[] = [
     last_error TEXT NOT NULL DEFAULT '',
     last_trigger_type TEXT NOT NULL DEFAULT '',
     worker_heartbeat_at TIMESTAMPTZ,
+    current_run_id TEXT NOT NULL DEFAULT '',
+    last_successful_run_id TEXT NOT NULL DEFAULT '',
+    api_response_ms INTEGER NOT NULL DEFAULT 0,
+    db_processing_ms INTEGER NOT NULL DEFAULT 0,
+    avg_duration_ms INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    remaining_count INTEGER NOT NULL DEFAULT 0,
+    paused_by TEXT NOT NULL DEFAULT '',
+    paused_at TIMESTAMPTZ DEFAULT NULL,
+    stop_requested_at TIMESTAMPTZ DEFAULT NULL,
+    concurrent_detected_count INTEGER NOT NULL DEFAULT 0,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
   `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1413,6 +1427,69 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
           await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS cars_count INTEGER NOT NULL DEFAULT 0`);
           await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ DEFAULT NULL`);
           await tx.query(`CREATE INDEX IF NOT EXISTS idx_kb_companies_source_id_active ON kb_companies (source_company_id) WHERE deleted_at IS NULL AND source_company_id <> ''`);
+        },
+        undefined
+      );
+    }
+  },
+  {
+    id: '2026_11_29_014_sync_observability_and_control',
+    description: 'Add sync run telemetry, performance breakdown, pause/stop control columns to sync_worker_state and sync_log, and align safe 5m default',
+    async run(tx) {
+      await runWithSavepoint(
+        tx,
+        'mig014_sync_observability_control',
+        async () => {
+          const ddls = [
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS current_run_id TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS last_successful_run_id TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS api_response_ms INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS db_processing_ms INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS avg_duration_ms INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS failed_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS remaining_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS paused_by TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ DEFAULT NULL`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS stop_requested_at TIMESTAMPTZ DEFAULT NULL`,
+            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS concurrent_detected_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_worker_state ALTER COLUMN interval_seconds SET DEFAULT 300`,
+            `ALTER TABLE sync_worker_state ALTER COLUMN interval_value SET DEFAULT 5`,
+            `ALTER TABLE sync_worker_state ALTER COLUMN interval_unit SET DEFAULT 'minutes'`,
+            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS run_id TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS api_response_ms INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS db_processing_ms INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS failed_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS remaining_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS cancelled BOOLEAN NOT NULL DEFAULT FALSE`,
+            `CREATE INDEX IF NOT EXISTS idx_sync_log_run_id ON sync_log (run_id) WHERE COALESCE(run_id, '') <> ''`
+          ];
+          for (const ddl of ddls) {
+            await tx.query(ddl);
+          }
+        },
+        undefined
+      );
+    }
+  },
+  {
+    id: '2026_11_29_015_performance_composite_indexes',
+    description: 'Add composite indexes for paginated lists, outbox filtered preview, follow-ups, problems, and activity_log',
+    async run(tx) {
+      await runWithSavepoint(
+        tx,
+        'mig015_perf_composite_indexes',
+        async () => {
+          const ddls = [
+            `CREATE INDEX IF NOT EXISTS idx_follow_ups_status_date_created ON follow_ups (status, follow_up_date, created_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_problems_updated_desc ON problems (updated_at DESC, id)`,
+            `CREATE INDEX IF NOT EXISTS idx_activity_log_entity_date_created ON activity_log (entity_type, log_date, created_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_action_created ON sheets_mirror_outbox (status, action, created_at DESC)`
+          ];
+          for (const ddl of ddls) {
+            await tx.query(ddl);
+          }
         },
         undefined
       );

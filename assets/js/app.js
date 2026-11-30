@@ -409,7 +409,7 @@
     roleUiDefaults: {},
     previewSession: null,
     layoutPrefs: loadLayoutPrefs(null),
-    notifications: { items: [], unreadCount: 0 },
+    notifications: { items: [], unreadCount: 0, total: 0, page: 1, pageSize: 20 },
     announcements: [],
     activeLocks: [],
     handoverSettings: normalizeHandoverSettingsSafe({}),
@@ -2436,7 +2436,10 @@
   async function refreshNotifications(opts) {
     if (!root.RGAuth.getUser()) return;
     var startEpoch = getCombinedNotifEpoch();
-    var payload = {};
+    var payload = {
+      page: Number((opts && opts.page) || (state.notifications && state.notifications.page) || 1),
+      pageSize: Number((opts && opts.pageSize) || (state.notifications && state.notifications.pageSize) || 20)
+    };
     if (opts && opts.silent) payload.silentRefresh = true;
     if (opts && opts.forceRefresh) payload.forceRefresh = true;
     var res = await root.RGApi.callApi('getNotifications', payload);
@@ -2812,6 +2815,10 @@
     function renderNotifPopoverHtml() {
       var isEnNotif = state.prefs.lang === 'en';
       var curItems = (state.notifications && state.notifications.items) || [];
+      var curPage = Math.max(1, Number((state.notifications && state.notifications.page) || 1));
+      var curPageSize = Math.max(1, Number((state.notifications && state.notifications.pageSize) || 20));
+      var curTotal = Number((state.notifications && state.notifications.total != null) ? state.notifications.total : curItems.length);
+      var totalNotifPages = Math.max(1, Math.ceil(curTotal / curPageSize));
       return (
         '<div class="notif-popover-head">' +
           '<div style="display:flex;align-items:center;gap:8px;">' +
@@ -2849,7 +2856,29 @@
                 '</button>' +
                 '<button type="button" class="btn btn-sm btn-danger notif-delete-btn" data-del-nid="' + escNotif(n.id) + '" title="' + (isEnNotif ? 'Delete notification' : 'حذف الإشعار') + '" aria-label="' + (isEnNotif ? 'Delete notification' : 'حذف الإشعار') + '">✕</button>' +
               '</div>';
-            }).join(''))
+            }).join('')) +
+        ((root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function')
+          ? root.RGCrmCore.renderResultsCounterHtml({
+              id: 'notif-results-counter',
+              total: curTotal,
+              displayedCount: curItems.length,
+              page: curPage,
+              pageSize: curPageSize,
+              isFiltered: false,
+              lang: state.prefs.lang,
+              entityLabelAr: 'إشعار',
+              entityLabelEn: 'notifications'
+            })
+          : '') +
+        (totalNotifPages > 1
+          ? '<div class="pagination-bar" style="padding:8px 12px;border-top:1px solid var(--border-hairline);">' +
+              '<span class="meta-inline">' + (isEnNotif ? 'Page ' : 'صفحة ') + curPage + (isEnNotif ? ' of ' : ' من ') + totalNotifPages + '</span>' +
+              '<div style="display:flex;gap:6px;">' +
+                '<button type="button" class="btn btn-sm" id="notif-prev-page"' + (curPage <= 1 ? ' disabled' : '') + '>' + (isEnNotif ? 'Previous' : 'السابق') + '</button>' +
+                '<button type="button" class="btn btn-sm" id="notif-next-page"' + (curPage >= totalNotifPages ? ' disabled' : '') + '>' + (isEnNotif ? 'Next' : 'التالي') + '</button>' +
+              '</div>' +
+            '</div>'
+          : '')
       );
     }
 
@@ -2990,6 +3019,32 @@
           }
         });
       });
+
+      var notifPrevBtn = pop.querySelector('#notif-prev-page');
+      if (notifPrevBtn) {
+        notifPrevBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var curP = Math.max(1, Number((state.notifications && state.notifications.page) || 1));
+          if (curP > 1) {
+            state.notifications.page = curP - 1;
+            refreshNotifications({ page: state.notifications.page, pageSize: state.notifications.pageSize || 20, forceRefresh: true });
+          }
+        });
+      }
+      var notifNextBtn = pop.querySelector('#notif-next-page');
+      if (notifNextBtn) {
+        notifNextBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var curP = Math.max(1, Number((state.notifications && state.notifications.page) || 1));
+          var pSz = Math.max(1, Number((state.notifications && state.notifications.pageSize) || 20));
+          var curT = Number((state.notifications && state.notifications.total) || 0);
+          var tP = Math.max(1, Math.ceil(curT / pSz));
+          if (curP < tP) {
+            state.notifications.page = curP + 1;
+            refreshNotifications({ page: state.notifications.page, pageSize: pSz, forceRefresh: true });
+          }
+        });
+      }
     }
 
     pop._rgRerender = function () {
@@ -3002,7 +3057,16 @@
   }
 
   async function renderActivityLog(container, ctx) {
-    var res = await root.RGApi.callApi('getActivityLogs', { abortKey: 'act:logs' });
+    var actState = (ctx && ctx.state && ctx.state.activityLog) ? ctx.state.activityLog : { page: 1, pageSize: 20 };
+    actState.page = Math.max(1, Number(actState.page || 1));
+    actState.pageSize = 20;
+    if (ctx && ctx.state) ctx.state.activityLog = actState;
+    var isEn = ctx && ctx.lang === 'en';
+    var res = await root.RGApi.callApi('getActivityLogs', {
+      page: actState.page,
+      pageSize: actState.pageSize,
+      abortKey: 'act:logs'
+    });
     if (res && res.aborted) return;
     if (!res || !res.success) {
       var errMsg = (res && res.message) || 'تعذر تحميل سجل النشاطات.';
@@ -3026,6 +3090,8 @@
       return;
     }
     var items = (res.data && res.data.items) || [];
+    var totalLogs = Number((res.data && res.data.total != null) ? res.data.total : items.length);
+    var totalLogPages = Math.max(1, Math.ceil(totalLogs / actState.pageSize));
     container.innerHTML =
       '<div class="surface-card">' +
         '<div class="section-header"><div><h2 class="section-title">' + ctx.t('nav_activity') + '</h2><p class="section-subtitle">سجل غير قابل للتعديل أو الحذف لجميع عمليات النظام مع مقارنة القيم قبل وبعد التعديل.</p></div></div>' +
@@ -3058,7 +3124,48 @@
                 '</tr>';
               }).join('') +
             '</tbody></table></div>') +
+        ((root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function')
+          ? root.RGCrmCore.renderResultsCounterHtml({
+              id: 'act-results-counter',
+              total: totalLogs,
+              displayedCount: items.length,
+              page: actState.page,
+              pageSize: actState.pageSize,
+              isFiltered: false,
+              lang: ctx && ctx.lang,
+              entityLabelAr: 'سجل',
+              entityLabelEn: 'logs'
+            })
+          : '') +
+        (totalLogPages > 1
+          ? '<div class="pagination-bar" style="margin-top:8px;">' +
+              '<span class="meta-inline">' + (isEn ? 'Page ' : 'صفحة ') + actState.page + (isEn ? ' of ' : ' من ') + totalLogPages + '</span>' +
+              '<div style="display:flex;gap:8px;">' +
+                '<button type="button" class="btn btn-sm" id="act-prev-page"' + (actState.page <= 1 ? ' disabled' : '') + '>' + (isEn ? 'Previous' : 'السابق') + '</button>' +
+                '<button type="button" class="btn btn-sm" id="act-next-page"' + (actState.page >= totalLogPages ? ' disabled' : '') + '>' + (isEn ? 'Next' : 'التالي') + '</button>' +
+              '</div>' +
+            '</div>'
+          : '') +
       '</div>';
+
+    var actPrev = container.querySelector('#act-prev-page');
+    if (actPrev) {
+      actPrev.addEventListener('click', function () {
+        if (actState.page > 1) {
+          actState.page -= 1;
+          renderActivityLog(container, ctx);
+        }
+      });
+    }
+    var actNext = container.querySelector('#act-next-page');
+    if (actNext) {
+      actNext.addEventListener('click', function () {
+        if (actState.page < totalLogPages) {
+          actState.page += 1;
+          renderActivityLog(container, ctx);
+        }
+      });
+    }
   }
 
   function cleanAutoBindQueryFromAddressBar() {
@@ -4899,11 +5006,17 @@
   function applyNotificationsState(data) {
     if (!data) return;
     var cleanData = sanitizeClientNotifs(data);
-    state.notifications = cleanData;
-    lastFingerprints.notifications = computeFingerprintSafe(cleanData);
+    var prevN = state.notifications || { items: [], unreadCount: 0, total: 0, page: 1, pageSize: 20 };
+    var normalizedTotal = Number(cleanData.total != null ? cleanData.total : (Array.isArray(cleanData.items) ? cleanData.items.length : 0));
+    state.notifications = Object.assign({}, cleanData, {
+      total: normalizedTotal,
+      page: Number(cleanData.page || prevN.page || 1),
+      pageSize: Number(cleanData.pageSize || prevN.pageSize || 20)
+    });
+    lastFingerprints.notifications = computeFingerprintSafe(state.notifications);
     var badge = document.getElementById('notif-badge');
     if (badge) {
-      var count = cleanData.unreadCount || 0;
+      var count = state.notifications.unreadCount || 0;
       badge.textContent = String(count);
       badge.classList.toggle('hidden', count === 0);
     }

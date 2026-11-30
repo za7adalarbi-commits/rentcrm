@@ -5582,14 +5582,19 @@
         var myPinnedIds = Array.isArray(rawUserPins)
           ? rawUserPins.slice(0, (core && core.MAX_PINNED_CRITICAL_RESERVATIONS) || 3)
           : [];
+        var myFusList = db.followUps.filter(function (f) { return f && !f.deletedAt && f.employeeId === session.employeeId; });
+        var myAssignedList = db.reservations.filter(function (r) { return r && !r.deletedAt && (r.assignedEmployeeIds || []).indexOf(session.employeeId) !== -1; });
         return {
           success: true,
           message: '',
           data: {
-            followUps: db.followUps.filter(function (f) { return f.employeeId === session.employeeId; }),
+            followUps: myFusList,
+            followUpsTotal: myFusList.length,
             mentionFollowUps: myMentionFus,
+            mentionsTotal: myMentionFus.length,
             pinnedCriticalIds: myPinnedIds,
-            assignedReservations: db.reservations.filter(function (r) { return (r.assignedEmployeeIds || []).indexOf(session.employeeId) !== -1; })
+            assignedReservations: myAssignedList,
+            assignedTotal: myAssignedList.length
           },
           error: null
         };
@@ -5604,7 +5609,18 @@
               if (payload.date && f.followUpDate !== payload.date) return false;
               return true;
             });
-        return { success: true, message: '', data: { items: teamFus, total: teamFus.length }, error: null };
+        var tfuTotal = teamFus.length;
+        var hasTfuPage = payload && (payload.page != null || payload.pageSize != null);
+        var tfuPageSize = hasTfuPage ? Math.min(200, Math.max(1, Math.round(Number(payload.pageSize || 20)))) : tfuTotal || 20;
+        var tfuTotalPages = Math.max(1, Math.ceil(tfuTotal / tfuPageSize));
+        var tfuPage = hasTfuPage ? Math.min(tfuTotalPages, Math.max(1, Math.round(Number(payload.page || 1)))) : 1;
+        var tfuPaged = hasTfuPage ? teamFus.slice((tfuPage - 1) * tfuPageSize, tfuPage * tfuPageSize) : teamFus;
+        return {
+          success: true,
+          message: '',
+          data: { items: tfuPaged, total: tfuTotal, page: tfuPage, pageSize: tfuPageSize, totalPages: tfuTotalPages },
+          error: null
+        };
       }
 
       case 'createProblem': {
@@ -5878,7 +5894,18 @@
             updates: db.problemUpdates.filter(function (u) { return u.problemId === p.id; })
           });
         });
-        return { success: true, message: '', data: { items: prbList, total: prbList.length }, error: null };
+        var prbTotal = prbList.length;
+        var hasPrbPage = payload && (payload.page != null || payload.pageSize != null);
+        var prbPageSize = hasPrbPage ? Math.min(500, Math.max(1, Math.round(Number(payload.pageSize || 20)))) : (prbTotal || 20);
+        var prbTotalPages = Math.max(1, Math.ceil(prbTotal / prbPageSize));
+        var prbPage = hasPrbPage ? Math.min(prbTotalPages, Math.max(1, Math.round(Number(payload.page || 1)))) : 1;
+        var prbPaged = hasPrbPage ? prbList.slice((prbPage - 1) * prbPageSize, prbPage * prbPageSize) : prbList;
+        return {
+          success: true,
+          message: '',
+          data: { items: prbPaged, total: prbTotal, page: prbPage, pageSize: prbPageSize, totalPages: prbTotalPages },
+          error: null
+        };
       }
 
       case 'getProblemDetails': {
@@ -6404,7 +6431,18 @@
           if (payload.date && l.logDate !== payload.date) return false;
           return true;
         });
-        return { success: true, message: '', data: { items: logs, total: logs.length }, error: null };
+        var logTotal = logs.length;
+        var hasLogPage = payload && (payload.page != null || payload.pageSize != null);
+        var logPageSize = hasLogPage ? Math.min(200, Math.max(1, Math.round(Number(payload.pageSize || 20)))) : (logTotal || 20);
+        var logTotalPages = Math.max(1, Math.ceil(logTotal / logPageSize));
+        var logPage = hasLogPage ? Math.min(logTotalPages, Math.max(1, Math.round(Number(payload.page || 1)))) : 1;
+        var logPaged = hasLogPage ? logs.slice((logPage - 1) * logPageSize, logPage * logPageSize) : logs;
+        return {
+          success: true,
+          message: '',
+          data: { items: logPaged, total: logTotal, page: logPage, pageSize: logPageSize, totalPages: logTotalPages },
+          error: null
+        };
       }
 
       case 'getNotifications': {
@@ -6421,7 +6459,17 @@
             (!n.recipientEmployeeId && (n.recipientRole === session.role || n.recipientRole === 'all'));
         });
         var unread = myNotifs.filter(function (n) { return !n.isRead; }).length;
-        return { success: true, message: '', data: { items: myNotifs.slice(0, 60), unreadCount: unread }, error: null };
+        var nTotal = myNotifs.length;
+        var nPageSize = Math.min(100, Math.max(1, Math.round(Number((payload && payload.pageSize) || 20))));
+        var nTotalPages = Math.max(1, Math.ceil(nTotal / nPageSize));
+        var nPage = Math.min(nTotalPages, Math.max(1, Math.round(Number((payload && payload.page) || 1))));
+        var nPaged = myNotifs.slice((nPage - 1) * nPageSize, nPage * nPageSize);
+        return {
+          success: true,
+          message: '',
+          data: { items: nPaged, unreadCount: unread, total: nTotal, page: nPage, pageSize: nPageSize, totalPages: nTotalPages },
+          error: null
+        };
       }
 
       case 'markNotificationRead': {
@@ -6465,9 +6513,10 @@
           db.settings['notif_deleted_all_before_' + session.employeeId] = delNowIso;
         }
         saveSandboxDb(db);
-        var freshNotifRes = sandboxExecute('getNotifications', token, {});
+        var freshNotifRes = sandboxExecute('getNotifications', token, { page: 1, pageSize: 20 });
         var freshMyNotifs = (freshNotifRes && freshNotifRes.success && freshNotifRes.data && freshNotifRes.data.items) || [];
         var freshUnread = (freshNotifRes && freshNotifRes.success && freshNotifRes.data && Number(freshNotifRes.data.unreadCount || 0)) || 0;
+        var freshTotal = (freshNotifRes && freshNotifRes.success && freshNotifRes.data && Number(freshNotifRes.data.total || 0)) || 0;
         return {
           success: true,
           message: '',
@@ -6477,8 +6526,9 @@
             deletedIds: deletedNtfIdsSb,
             deletedAllBefore: delAllNtf ? delNowIso : '',
             deletedAllNotificationsBefore: delAllNtf ? delNowIso : '',
-            items: freshMyNotifs.slice(0, 60),
-            unreadCount: freshUnread
+            items: freshMyNotifs,
+            unreadCount: freshUnread,
+            total: freshTotal
           },
           error: null
         };
@@ -6917,8 +6967,13 @@
         var syncIv = core.normalizeAutoSyncInterval(db.settings.auto_sync_interval_hours, db.settings.auto_sync_interval_minutes);
         var syncSecCfg = core.normalizeAutoSyncIntervalSeconds
           ? core.normalizeAutoSyncIntervalSeconds(db.settings)
-          : { intervalSeconds: 43200, value: 12, unit: 'hours' };
+          : { intervalSeconds: 300, value: 5, unit: 'minutes' };
         var lastLog = db.syncLog[0] || null;
+        var sbSuccessLogs = (db.syncLog || []).filter(function (l) { return l && l.status === 'success'; });
+        var sbLastSuccess = sbSuccessLogs[0] || null;
+        var sbAvgDur = sbSuccessLogs.length
+          ? Math.round(sbSuccessLogs.reduce(function (a, l) { return a + Number(l.durationMs || 0); }, 0) / sbSuccessLogs.length)
+          : 0;
         var sbWorker = Object.assign({
           status: db.settings.auto_sync_enabled !== false ? 'running' : 'stopped',
           isSyncing: false,
@@ -6930,19 +6985,36 @@
           lastSuccessAt: (lastLog && lastLog.finishedAt) || '',
           nextRunAt: db.settings.auto_sync_enabled !== false ? new Date(Date.now() + syncSecCfg.intervalSeconds * 1000).toISOString() : null,
           lastDurationMs: (lastLog && lastLog.durationMs) || 0,
+          avgDurationMs: sbAvgDur,
+          apiResponseMs: (lastLog && lastLog.apiResponseMs) || 0,
+          dbProcessingMs: (lastLog && lastLog.dbProcessingMs) || 0,
+          currentRunId: '',
+          lastSuccessfulRunId: (sbLastSuccess && (sbLastSuccess.runId || sbLastSuccess.id)) || '',
           importedCount: (lastLog && lastLog.importedCount) || 0,
           updatedCount: (lastLog && lastLog.updatedCount) || 0,
           extensionsCount: (lastLog && lastLog.extensionsCount) || 0,
           errorCount: 0,
+          failedCount: (lastLog && lastLog.failedCount) || 0,
+          retryCount: (lastLog && lastLog.retryCount) || 0,
+          remainingCount: (lastLog && lastLog.remainingCount) || 0,
+          concurrentDetectedCount: 0,
           consecutiveErrors: 0,
           lastError: '',
-          lastTriggerType: 'auto'
+          lastTriggerType: 'auto',
+          activePhase: 'idle',
+          pausedBy: '',
+          pausedAt: '',
+          stopRequestedAt: '',
+          dbConnected: false,
+          hasDirectToken: Boolean(db.settings.sandbox_has_rg_token)
         }, db.syncWorkerState || {});
         return {
           success: true,
           message: '',
           data: {
             hasToken: Boolean(db.settings.sandbox_has_rg_token),
+            hasDirectToken: Boolean(db.settings.sandbox_has_rg_token),
+            dbConnected: false,
             mode: 'sandbox',
             autoSyncEnabled: db.settings.auto_sync_enabled !== false,
             autoSyncIntervalSeconds: syncSecCfg.intervalSeconds,
@@ -6956,6 +7028,17 @@
             lastSuccessAt: sbWorker.lastSuccessAt,
             nextRunAt: db.settings.auto_sync_enabled !== false ? sbWorker.nextRunAt : null,
             lastDurationMs: sbWorker.lastDurationMs,
+            avgDurationMs: sbWorker.avgDurationMs,
+            apiResponseMs: sbWorker.apiResponseMs,
+            dbProcessingMs: sbWorker.dbProcessingMs,
+            currentRunId: sbWorker.currentRunId || '',
+            lastSuccessfulRunId: sbWorker.lastSuccessfulRunId || '',
+            failedCount: Number(sbWorker.failedCount || 0),
+            retryCount: Number(sbWorker.retryCount || 0),
+            remainingCount: Number(sbWorker.remainingCount || 0),
+            concurrentDetectedCount: Number(sbWorker.concurrentDetectedCount || 0),
+            pausedBy: sbWorker.pausedBy || '',
+            pausedAt: sbWorker.pausedAt || '',
             errorCount: sbWorker.errorCount,
             consecutiveErrors: sbWorker.consecutiveErrors,
             lastError: sbWorker.lastError,
@@ -6976,6 +7059,136 @@
               backfillFailedIds: []
             },
             logs: db.syncLog
+          },
+          error: null
+        };
+      }
+
+      case 'pauseAutoSync': {
+        if (!core.canAccessApi(session.user) || !core.canUserPerform(session.user, 'sync_data')) {
+          return { success: false, message: 'FORBIDDEN: غير مصرح لك بإيقاف السحب التلقائي.', data: null, error: 'FORBIDDEN' };
+        }
+        db.settings.auto_sync_enabled = false;
+        var pausedIso = new Date().toISOString();
+        db.syncWorkerState = Object.assign(db.syncWorkerState || {}, {
+          autoSyncEnabled: false,
+          status: 'stopped',
+          nextRunAt: null,
+          pausedBy: session.user.name || session.user.username || 'المشرف',
+          pausedAt: pausedIso
+        });
+        saveSandboxDb(db);
+        return {
+          success: true,
+          message: 'تم إيقاف السحب التلقائي مؤقتاً.',
+          data: {
+            autoSyncEnabled: false,
+            syncWorkerState: db.syncWorkerState
+          },
+          error: null
+        };
+      }
+
+      case 'resumeAutoSync': {
+        if (!core.canAccessApi(session.user) || !core.canUserPerform(session.user, 'sync_data')) {
+          return { success: false, message: 'FORBIDDEN: غير مصرح لك باستئناف السحب التلقائي.', data: null, error: 'FORBIDDEN' };
+        }
+        db.settings.auto_sync_enabled = true;
+        var resSecCfg = core.normalizeAutoSyncIntervalSeconds
+          ? core.normalizeAutoSyncIntervalSeconds(db.settings)
+          : { intervalSeconds: 300, value: 5, unit: 'minutes' };
+        db.syncWorkerState = Object.assign(db.syncWorkerState || {}, {
+          autoSyncEnabled: true,
+          status: 'running',
+          intervalSeconds: resSecCfg.intervalSeconds,
+          nextRunAt: new Date(Date.now() + resSecCfg.intervalSeconds * 1000).toISOString(),
+          pausedBy: '',
+          pausedAt: ''
+        });
+        saveSandboxDb(db);
+        return {
+          success: true,
+          message: 'تم استئناف السحب التلقائي بنجاح.',
+          data: {
+            autoSyncEnabled: true,
+            syncWorkerState: db.syncWorkerState
+          },
+          error: null
+        };
+      }
+
+      case 'stopCurrentSync': {
+        if (!core.canAccessApi(session.user) || !core.canUserPerform(session.user, 'sync_data')) {
+          return { success: false, message: 'FORBIDDEN: غير مصرح لك بإيقاف السحب الحالي.', data: null, error: 'FORBIDDEN' };
+        }
+        var stopIso = new Date().toISOString();
+        db.syncWorkerState = Object.assign(db.syncWorkerState || {}, {
+          isSyncing: false,
+          stopRequestedAt: stopIso,
+          activePhase: 'cancelled'
+        });
+        saveSandboxDb(db);
+        return {
+          success: true,
+          message: 'لا توجد عملية سحب قيد التنفيذ حالياً (تم تأكيد حالة الإيقاف الآمن).',
+          data: {
+            wasRunning: false,
+            stoppedAt: stopIso,
+            syncWorkerState: db.syncWorkerState
+          },
+          error: null
+        };
+      }
+
+      case 'getDeveloperSyncDiagnostics': {
+        if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
+          return { success: false, message: 'FORBIDDEN: تشخيصات المزامنة مخصصة للمبرمج (Developer) فقط.', data: null, error: 'FORBIDDEN' };
+        }
+        var filterRunId = String(payload.runId || '').trim().toLowerCase();
+        var sbLogsAll = Array.isArray(db.syncLog) ? db.syncLog : [];
+        var sbFilteredLogs = filterRunId
+          ? sbLogsAll.filter(function (l) {
+              return String(l.runId || l.id || '').toLowerCase().indexOf(filterRunId) !== -1;
+            })
+          : sbLogsAll.slice(0, 30);
+        return {
+          success: true,
+          message: '',
+          data: {
+            generatedAt: new Date().toISOString(),
+            worker: db.syncWorkerState || {},
+            activeRun: { isRunning: false, runId: '', phase: 'idle' },
+            locks: { isSyncing: false, lockStale: false, concurrentDetectedCount: 0 },
+            logs: sbFilteredLogs,
+            failedRuns: sbFilteredLogs.filter(function (l) { return l.status !== 'success'; }),
+            slowQueries: [],
+            sandboxMode: true
+          },
+          error: null
+        };
+      }
+
+      case 'getShiftHandoverDataset': {
+        var visibleRes = (db.reservations || []).filter(function (r) { return r && !r.deletedAt; }).map(function (r) {
+          var rowExts = (db.extensions || []).filter(function (e) { return e.reservationId === r.id; });
+          return Object.assign({}, r, { extensions: rowExts });
+        });
+        var visiblePrb = (db.problems || []).filter(function (p) { return p && !p.deletedAt; });
+        var visibleFu = (db.followUps || []).filter(function (f) { return f && !f.deletedAt; });
+        return {
+          success: true,
+          message: '',
+          data: {
+            reservations: visibleRes,
+            problems: visiblePrb,
+            followUps: visibleFu,
+            employees: db.employees || [],
+            baselineStats: {
+              totalActiveAndArchivedInDb: visibleRes.length,
+              totalActiveInDb: visibleRes.filter(function (r) { return !core.isInactiveReservation(r); }).length,
+              totalReturnedCount: visibleRes.length,
+              truncated: false
+            }
           },
           error: null
         };
@@ -9770,6 +9983,10 @@
             estimatedPayloadBytes: pStr.length
           });
         });
+        var sbDateFrom = String(payload.dateFrom || '').trim();
+        var sbDateTo = String(payload.dateTo || '').trim();
+        var sbOlderDays = Math.max(0, Math.round(Number(payload.olderThanDays || 0)));
+        var sbOlderCutoffMs = sbOlderDays > 0 ? (Date.now() - sbOlderDays * 86400000) : 0;
         var sbFiltered = sbClassified.filter(function (r) {
           if (sbStatusFilter && sbStatusFilter !== 'all' && r.canonicalStatus !== sbStatusFilter && r.rawStatus !== sbStatusFilter) return false;
           if (sbClassFilter && sbClassFilter !== 'all') {
@@ -9777,6 +9994,13 @@
             else if (r.classification !== sbClassFilter) return false;
           }
           if (sbActionFilter && sbActionFilter !== 'all' && r.action !== sbActionFilter) return false;
+          var rDateOnly = String(r.createdAt || '').slice(0, 10);
+          if (sbDateFrom && (!rDateOnly || rDateOnly < sbDateFrom)) return false;
+          if (sbDateTo && (!rDateOnly || rDateOnly > sbDateTo)) return false;
+          if (sbOlderCutoffMs > 0) {
+            var rMs = Date.parse(String(r.completionTimestamp || r.createdAt || ''));
+            if (!Number.isFinite(rMs) || rMs > sbOlderCutoffMs) return false;
+          }
           if (sbSearch) {
             var hay = [r.id, r.entityId, r.action, r.lastError, r.correlationId].join(' ').toLowerCase();
             if (hay.indexOf(sbSearch) === -1) return false;
@@ -9830,6 +10054,12 @@
             previewOnly: true,
             isSandboxMode: true,
             databaseConnected: false,
+            runId: String(payload.runId || ('PRV_' + Date.now())),
+            state: 'completed',
+            durationMs: 12,
+            recordsRead: sbClassified.length,
+            processedCount: sbClassified.length,
+            remainingCount: 0,
             mutationsDisabledReason: 'المرحلة 1 و2 مخصصة للتدقيق والمعاينة غير التعديلية فقط — لا يتم حذف أو أرشفة أي سجل حتى موافقة المبرمج على المرحلة 3.',
             sandboxNotice: 'التطبيق يعمل محلياً بوضع المعاينة (Sandbox) لعدم ضبط DATABASE_URL — أرقام Neon الفعلية ستُقرأ تلقائياً فور الاتصال بقاعدة البيانات السحابية.',
             spaceEstimationNote: 'الحجم المعروض هو الحجم المقدّر لبيانات JSON القابلة للأرشفة (Payload Size)، ولا يساوي مساحة القرص الفعلية المستردة من PostgreSQL إلا بعد الحذف الفعلي وتشغيل VACUUM.',
@@ -9922,7 +10152,31 @@
                 statusAr: 'سليم ومتطابق'
               }
             ],
-            queryErrors: []
+            queryErrors: [],
+            diagnostics: {
+              runId: String(payload.runId || ('PRV_' + Date.now())),
+              endpoint: 'getOutboxCleanupPreview',
+              httpStatus: 200,
+              tableName: 'sheets_mirror_outbox',
+              durationMs: 12,
+              recordsRead: sbClassified.length
+            }
+          },
+          error: null
+        };
+      }
+
+      case 'cancelOutboxPreview': {
+        if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
+          return { success: false, message: 'FORBIDDEN: إيقاف المعاينة متاح للمبرمج (Developer) فقط.', data: null, error: 'FORBIDDEN' };
+        }
+        return {
+          success: true,
+          message: 'تم إيقاف معاينة Outbox بأمان.',
+          data: {
+            runId: String(payload.runId || ''),
+            state: 'stopped',
+            cancelled: true
           },
           error: null
         };
@@ -12609,6 +12863,21 @@
     });
   }
 
+  function abortRequest(abortKey) {
+    var key = String(abortKey || '').trim();
+    if (!key) return false;
+    var entry = activeAbortControllers[key];
+    if (!entry) return false;
+    delete activeAbortControllers[key];
+    try {
+      if (entry.controller && typeof entry.controller.abort === 'function') {
+        entry.controller.abort();
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
   root.RGApi = {
     ready: ready,
     getGasUrl: getGasUrl,
@@ -12653,6 +12922,7 @@
     getOfflineQueueStatus: getOfflineQueueStatus,
     syncOfflineQueue: syncOfflineQueue,
     applyDeltaSyncToCache: applyDeltaSyncToCache,
+    abortRequest: abortRequest,
     callApi: callApi,
     pingGasUrl: pingGasUrl
   };

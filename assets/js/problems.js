@@ -89,7 +89,9 @@
 
   async function render(container, ctx) {
     var t = ctx.t;
-    var state = ctx.state.problems || { status: '', priority: '', employeeId: '', search: '' };
+    var state = ctx.state.problems || { status: '', priority: '', employeeId: '', search: '', page: 1 };
+    state.page = Math.max(1, Number(state.page || 1));
+    var prbPageSize = 20;
     ctx.state.problems = state;
     if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
 
@@ -117,16 +119,17 @@
     var hasPrbFilter = Boolean(state.status || state.priority || state.employeeId || state.search);
 
     var [prbRes, empRes, resListRes, allPrbRes] = await Promise.all([
-      root.RGApi.callApi('getProblems', Object.assign({}, state, { abortKey: 'prb:list' })),
+      root.RGApi.callApi('getProblems', Object.assign({}, state, { page: state.page, pageSize: prbPageSize, abortKey: 'prb:list' })),
       hasPreloadedEmps ? Promise.resolve({ success: true, data: { items: empState.items } }) : root.RGApi.callApi('getEmployees', {}),
       (canViewPrbRates && isRatesVisible) ? root.RGApi.callApi('getReservations', { page: 1, pageSize: 200, silentRefresh: true }) : Promise.resolve(null),
-      (canViewPrbRates && isRatesVisible && hasPrbFilter)
-        ? root.RGApi.callApi('getProblems', { silentRefresh: true })
+      (canViewPrbRates && isRatesVisible)
+        ? root.RGApi.callApi('getProblems', { page: 1, pageSize: 500, silentRefresh: true })
         : Promise.resolve(null)
     ]);
     if (prbRes && prbRes.aborted) return;
     var prbLoadError = (!prbRes || !prbRes.success) ? ((prbRes && prbRes.message) || 'تعذر تحميل المشكلات.') : '';
     var items = (prbRes && prbRes.success && prbRes.data && prbRes.data.items) || [];
+    var totalItems = Number((prbRes && prbRes.success && prbRes.data && prbRes.data.total != null) ? prbRes.data.total : items.length);
     var employees = (empRes.success && empRes.data && empRes.data.items) || [];
     var resItems = (resListRes && resListRes.success && resListRes.data && Array.isArray(resListRes.data.items)) ? resListRes.data.items : [];
     var allProblemsForRate = (allPrbRes && allPrbRes.success && allPrbRes.data && Array.isArray(allPrbRes.data.items)) ? allPrbRes.data.items : items;
@@ -210,9 +213,7 @@
       }
       var [rRes, pAllRes] = await Promise.all([
         root.RGApi.callApi('getReservations', { page: 1, pageSize: 200, silentRefresh: true }),
-        (state.status || state.priority || state.employeeId || state.search)
-          ? root.RGApi.callApi('getProblems', { silentRefresh: true })
-          : Promise.resolve(null)
+        root.RGApi.callApi('getProblems', { page: 1, pageSize: 500, silentRefresh: true })
       ]);
       if (!container.isConnected) return;
       resItems = (rRes && rRes.success && rRes.data && Array.isArray(rRes.data.items)) ? rRes.data.items : [];
@@ -369,15 +370,18 @@
     function paintProblemsRegion(list, paintOpts) {
       var pOpts = paintOpts || {};
       items = list || [];
+      var effectiveTotal = Number(pOpts.total != null ? pOpts.total : Math.max(totalItems, items.length));
+      totalItems = effectiveTotal;
       if (!pOpts.keepPaintedSearch) {
         lastPaintedPrbSearch = String(state.search || '');
       }
       var countEl = container.querySelector('#prb-total-count');
-      if (countEl) countEl.textContent = String(items.length);
+      if (countEl) countEl.textContent = String(effectiveTotal);
       var region = container.querySelector('#prb-table-region');
       if (!region) return;
       var activeSearchTrim = String(state.search || '').trim();
-      region.innerHTML = items.length === 0
+      var totalPages = Math.max(1, Math.ceil(effectiveTotal / prbPageSize));
+      region.innerHTML = (items.length === 0
         ? (activeSearchTrim
             ? '<div class="empty-state">لا توجد مشكلات مطابقة للبحث "<span class="mono" dir="auto">' + esc(activeSearchTrim) + '</span>". <button type="button" class="btn btn-sm" id="prb-empty-clear-search" style="margin-inline-start:8px;">مسح البحث</button></div>'
             : '<div class="empty-state">لا توجد مشكلات مطابقة للفلاتر الحالية.</div>')
@@ -403,12 +407,56 @@
                 '</div></td>' +
               '</tr>';
             }).join('') +
-          '</tbody></table></div>';
+          '</tbody></table></div>') +
+        (core && typeof core.renderResultsCounterHtml === 'function'
+          ? core.renderResultsCounterHtml({
+              id: 'prb-results-counter',
+              total: effectiveTotal,
+              displayedCount: items.length,
+              page: state.page,
+              pageSize: prbPageSize,
+              isFiltered: Boolean(state.status || state.priority || state.employeeId || state.search),
+              lang: ctx && ctx.lang,
+              entityLabelAr: 'مشكلة',
+              entityLabelEn: 'problems'
+            })
+          : '') +
+        (totalPages > 1
+          ? '<div class="pagination-bar" style="margin-top:8px;">' +
+              '<span class="meta-inline">' + (isEn ? 'Page ' : 'صفحة ') + state.page + (isEn ? ' of ' : ' من ') + totalPages + '</span>' +
+              '<div style="display:flex;gap:8px;">' +
+                '<button type="button" class="btn btn-sm" id="prb-prev-page"' + (state.page <= 1 ? ' disabled' : '') + '>' + (isEn ? 'Previous' : 'السابق') + '</button>' +
+                '<button type="button" class="btn btn-sm" id="prb-next-page"' + (state.page >= totalPages ? ' disabled' : '') + '>' + (isEn ? 'Next' : 'التالي') + '</button>' +
+              '</div>' +
+            '</div>'
+          : '');
+
+      var prbPrevBtn = region.querySelector('#prb-prev-page');
+      if (prbPrevBtn) {
+        prbPrevBtn.addEventListener('click', function () {
+          if (state.page > 1) {
+            state.page -= 1;
+            if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+            refreshProblemsRegion({ forceRefresh: true });
+          }
+        });
+      }
+      var prbNextBtn = region.querySelector('#prb-next-page');
+      if (prbNextBtn) {
+        prbNextBtn.addEventListener('click', function () {
+          if (state.page < totalPages) {
+            state.page += 1;
+            if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+            refreshProblemsRegion({ forceRefresh: true });
+          }
+        });
+      }
 
       var clearEmptySearchBtn = region.querySelector('#prb-empty-clear-search');
       if (clearEmptySearchBtn) {
         clearEmptySearchBtn.addEventListener('click', function () {
           state.search = '';
+          state.page = 1;
           var searchInp = document.getElementById('prb-search');
           if (searchInp) searchInp.value = '';
           if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
@@ -533,6 +581,8 @@
         region.innerHTML = '<div class="rg-skeleton-table"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div>';
       }
       var resp = await root.RGApi.callApi('getProblems', Object.assign({}, state, {
+        page: state.page,
+        pageSize: prbPageSize,
         forceRefresh: Boolean((opts && opts.forceRefresh) || searchChanged),
         silentRefresh: Boolean(opts && opts.silentRefresh),
         abortKey: 'prb:list'
@@ -540,8 +590,9 @@
       if (seq !== activePrbSeq || !container.isConnected) return;
       if (resp && resp.aborted) return;
       if (resp && resp.success && resp.data) {
-        paintProblemsRegion(resp.data.items || []);
-        if (!state.status && !state.priority && !state.employeeId && !state.search) {
+        var nextTotal = Number(resp.data.total != null ? resp.data.total : (resp.data.items || []).length);
+        paintProblemsRegion(resp.data.items || [], { total: nextTotal });
+        if (!state.status && !state.priority && !state.employeeId && !state.search && nextTotal <= prbPageSize) {
           allProblemsForRate = resp.data.items || [];
           if (isRatesVisible) paintProblemRatesCard(allProblemsForRate);
         }
@@ -559,7 +610,7 @@
     if (prbLoadError) {
       paintProblemsError(prbLoadError);
     } else {
-      paintProblemsRegion(items);
+      paintProblemsRegion(items, { total: totalItems });
     }
 
     var searchTimer = null;
@@ -567,6 +618,7 @@
     if (prbSearchInput) {
       var triggerPrbSearch = function (immediate) {
         state.search = prbSearchInput.value;
+        state.page = 1;
         if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
         clearTimeout(searchTimer);
         preFilterVisibleProblemsForSearch(state.search);
@@ -597,13 +649,14 @@
         state.status = document.getElementById('prb-status').value;
         state.priority = document.getElementById('prb-prio').value;
         state.employeeId = document.getElementById('prb-emp').value;
+        state.page = 1;
         if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
         refreshProblemsRegion();
       });
     });
 
     document.getElementById('prb-reset').addEventListener('click', function () {
-      state.status = ''; state.priority = ''; state.employeeId = ''; state.search = '';
+      state.status = ''; state.priority = ''; state.employeeId = ''; state.search = ''; state.page = 1;
       document.getElementById('prb-search').value = '';
       document.getElementById('prb-status').value = '';
       document.getElementById('prb-prio').value = '';

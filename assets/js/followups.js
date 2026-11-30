@@ -91,6 +91,14 @@
     var pinnedReservations = [];
     var activeMyFuSeq = 0;
 
+    var assignedTotal = 0;
+    var followUpsTotal = 0;
+    var mentionsTotal = 0;
+    var myFuPageSize = 20;
+    fuState.assignedPage = Math.max(1, Number(fuState.assignedPage || 1));
+    fuState.mentionsPage = Math.max(1, Number(fuState.mentionsPage || 1));
+    fuState.historyPage = Math.max(1, Number(fuState.historyPage || 1));
+
     function syncMyFuData(data) {
       var d = data || {};
       assigned = d.assignedReservations || [];
@@ -100,12 +108,27 @@
           ? d.mentionFollowUps
           : (core.filterMentionFollowUps ? core.filterMentionFollowUps(followUps, currentUser, employees) : []))
         : [];
+      assignedTotal = Number(d.assignedTotal != null ? d.assignedTotal : assigned.length);
+      followUpsTotal = Number(d.followUpsTotal != null ? d.followUpsTotal : followUps.length);
+      mentionsTotal = Number(d.mentionsTotal != null ? d.mentionsTotal : mentionFollowUps.length);
       pinnedIds = Array.isArray(d.pinnedCriticalIds) ? d.pinnedCriticalIds.slice(0, maxPins) : [];
       assignedById = {};
       assigned.forEach(function (r) {
         if (r && r.id) assignedById[r.id] = r;
       });
       pinnedReservations = pinnedIds.map(function (id) { return assignedById[id]; }).filter(Boolean);
+    }
+
+    function renderSimplePaginationHtml(targetKey, curPage, totalCount, pageSize) {
+      var tp = Math.max(1, Math.ceil(totalCount / pageSize));
+      if (tp <= 1) return '';
+      return '<div class="pagination-bar" style="margin-top:8px;">' +
+        '<span class="meta-inline">' + (isEn ? 'Page ' : 'صفحة ') + curPage + (isEn ? ' of ' : ' من ') + tp + '</span>' +
+        '<div style="display:flex;gap:8px;">' +
+          '<button type="button" class="btn btn-sm" data-myfu-page-target="' + esc(targetKey) + '" data-myfu-page-dir="prev"' + (curPage <= 1 ? ' disabled' : '') + '>' + (isEn ? 'Previous' : 'السابق') + '</button>' +
+          '<button type="button" class="btn btn-sm" data-myfu-page-target="' + esc(targetKey) + '" data-myfu-page-dir="next"' + (curPage >= tp ? ' disabled' : '') + '>' + (isEn ? 'Next' : 'التالي') + '</button>' +
+        '</div>' +
+      '</div>';
     }
 
     syncMyFuData(res.data);
@@ -174,13 +197,17 @@
     }
 
     function renderAssignedTabHtml() {
+      var aTotalPages = Math.max(1, Math.ceil(assigned.length / myFuPageSize));
+      fuState.assignedPage = Math.min(aTotalPages, Math.max(1, fuState.assignedPage));
+      var aStart = (fuState.assignedPage - 1) * myFuPageSize;
+      var assignedPageItems = assigned.slice(aStart, aStart + myFuPageSize);
       return renderPinnedStripHtml() +
         (assigned.length === 0
           ? '<div class="empty-state">لا توجد حجوزات مستلمة في قائمتك حاليًا — يمكنك استلام أي حجز من صفحة الحجوزات مباشرة.</div>'
           : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
               '<th>رقم الحجز</th><th>العميل والمشاركة</th><th>الجوال والاتصال</th><th>الشركة والسيارة</th><th>الحالة الداخلية</th><th>آخر تحديث</th><th>إجراءات</th>' +
             '</tr></thead><tbody>' +
-              assigned.map(function (r) {
+              assignedPageItems.map(function (r) {
                 var isPinned = pinnedIds.indexOf(r.id) !== -1;
                 var noAnsCount = Number(r.noAnswerCount || 0);
                 var atPinCap = !isPinned && pinnedIds.length >= maxPins;
@@ -225,7 +252,21 @@
                   '</div></td>' +
                 '</tr>';
               }).join('') +
-            '</tbody></table></div>');
+            '</tbody></table></div>') +
+        (core && typeof core.renderResultsCounterHtml === 'function'
+          ? core.renderResultsCounterHtml({
+              id: 'myfu-assigned-counter',
+              total: assignedTotal || assigned.length,
+              displayedCount: assignedPageItems.length,
+              page: fuState.assignedPage,
+              pageSize: myFuPageSize,
+              isFiltered: false,
+              lang: ctx && ctx.lang,
+              entityLabelAr: 'حجز',
+              entityLabelEn: 'bookings'
+            })
+          : '') +
+        renderSimplePaginationHtml('assigned', fuState.assignedPage, assigned.length, myFuPageSize);
     }
 
     function renderMentionsTabHtml() {
@@ -234,7 +275,11 @@
           (isEn ? 'No follow-ups mentioning you via @mention yet.' : 'لا توجد متابعات تحتوي على إشارة @mention موجهة إليك حاليًا.') +
         '</div>';
       }
-      return '<div class="timeline-list" id="myfu-mentions-list">' + mentionFollowUps.map(function (f) {
+      var mTotalPages = Math.max(1, Math.ceil(mentionFollowUps.length / myFuPageSize));
+      fuState.mentionsPage = Math.min(mTotalPages, Math.max(1, fuState.mentionsPage));
+      var mStart = (fuState.mentionsPage - 1) * myFuPageSize;
+      var mentionsPageItems = mentionFollowUps.slice(mStart, mStart + myFuPageSize);
+      return '<div class="timeline-list" id="myfu-mentions-list">' + mentionsPageItems.map(function (f) {
         var canDeleteThisFu = Boolean(canEditAnyFollowUp || (f.employeeId && f.employeeId === currentEmpId));
         return '<div class="timeline-item rg-mention-fu-item">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
@@ -255,16 +300,34 @@
             '</div>' +
           '</div>' +
         '</div>';
-      }).join('') + '</div>';
+      }).join('') + '</div>' +
+      (core && typeof core.renderResultsCounterHtml === 'function'
+        ? core.renderResultsCounterHtml({
+            id: 'myfu-mentions-counter',
+            total: mentionsTotal || mentionFollowUps.length,
+            displayedCount: mentionsPageItems.length,
+            page: fuState.mentionsPage,
+            pageSize: myFuPageSize,
+            isFiltered: false,
+            lang: ctx && ctx.lang,
+            entityLabelAr: 'إشارة',
+            entityLabelEn: 'mentions'
+          })
+        : '') +
+      renderSimplePaginationHtml('mentions', fuState.mentionsPage, mentionFollowUps.length, myFuPageSize);
     }
 
     function renderHistoryCardHtml() {
       if (fuState.tab === 'mentions' || !canViewFuHistory) return '';
+      var hTotalPages = Math.max(1, Math.ceil(followUps.length / myFuPageSize));
+      fuState.historyPage = Math.min(hTotalPages, Math.max(1, fuState.historyPage));
+      var hStart = (fuState.historyPage - 1) * myFuPageSize;
+      var historyPageItems = followUps.slice(hStart, hStart + myFuPageSize);
       return '<div class="surface-card" id="myfu-history-card">' +
         '<div class="section-header"><h3 class="section-title">سجل متابعاتي السابقة</h3></div>' +
         (followUps.length === 0
           ? '<div class="empty-state">لم تقم بتسجيل أي متابعات بعد.</div>'
-          : '<div class="timeline-list">' + followUps.map(function (f) {
+          : '<div class="timeline-list">' + historyPageItems.map(function (f) {
               var canDeleteThisFu = Boolean(canEditAnyFollowUp || (f.employeeId && f.employeeId === currentEmpId));
               return '<div class="timeline-item">' +
                 '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
@@ -282,6 +345,20 @@
                 '</div>' +
               '</div>';
             }).join('') + '</div>') +
+        (core && typeof core.renderResultsCounterHtml === 'function'
+          ? core.renderResultsCounterHtml({
+              id: 'myfu-history-counter',
+              total: followUpsTotal || followUps.length,
+              displayedCount: historyPageItems.length,
+              page: fuState.historyPage,
+              pageSize: myFuPageSize,
+              isFiltered: false,
+              lang: ctx && ctx.lang,
+              entityLabelAr: 'متابعة',
+              entityLabelEn: 'follow-ups'
+            })
+          : '') +
+        renderSimplePaginationHtml('history', fuState.historyPage, followUps.length, myFuPageSize) +
       '</div>';
     }
 
@@ -555,6 +632,18 @@
               refreshMyFollowUpsData({ silentRefresh: true, forceRefresh: true });
             });
           }, { spamAction: 'unclaimReservation', spamSig: rid });
+        });
+      });
+
+      container.querySelectorAll('[data-myfu-page-target]').forEach(function (pgBtn) {
+        pgBtn.addEventListener('click', function () {
+          var key = pgBtn.getAttribute('data-myfu-page-target');
+          var dir = pgBtn.getAttribute('data-myfu-page-dir');
+          var prop = key === 'mentions' ? 'mentionsPage' : (key === 'history' ? 'historyPage' : 'assignedPage');
+          var cur = Number(fuState[prop] || 1);
+          fuState[prop] = dir === 'prev' ? Math.max(1, cur - 1) : (cur + 1);
+          if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+          paintMyFollowUpsContent();
         });
       });
 
@@ -860,7 +949,9 @@
     var t = ctx.t;
     var isEn = ctx.lang === 'en';
     var core = root.RGCrmCore || {};
-    var state = ctx.state.teamFollowUps || { employeeId: '', status: '', date: '' };
+    var state = ctx.state.teamFollowUps || { employeeId: '', status: '', date: '', page: 1 };
+    state.page = Math.max(1, Number(state.page || 1));
+    var teamPageSize = 20;
     ctx.state.teamFollowUps = state;
     if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
 
@@ -868,13 +959,14 @@
     var hasPreloadedEmps2 = Boolean(empState2 && empState2.loaded && Array.isArray(empState2.items) && empState2.items.length > 0);
     var [empRes, fuRes, empDetailRes] = await Promise.all([
       hasPreloadedEmps2 ? Promise.resolve({ success: true, data: { items: empState2.items } }) : root.RGApi.callApi('getEmployees', {}),
-      root.RGApi.callApi('getTeamFollowUps', Object.assign({}, state, { abortKey: 'fu:team' })),
+      root.RGApi.callApi('getTeamFollowUps', Object.assign({}, state, { page: state.page, pageSize: teamPageSize, abortKey: 'fu:team' })),
       state.employeeId ? root.RGApi.callApi('getEmployeeDetails', { employeeId: state.employeeId, abortKey: 'fu:empDet' }) : Promise.resolve(null)
     ]);
     if (fuRes && fuRes.aborted) return;
     var employees = (empRes.success && empRes.data && empRes.data.items) || [];
     var fuLoadErr = (!fuRes || !fuRes.success) ? ((fuRes && fuRes.message) || 'تعذر تحميل متابعات الفريق.') : '';
     var items = (fuRes && fuRes.success && fuRes.data && fuRes.data.items) || [];
+    var totalItems = Number((fuRes && fuRes.success && fuRes.data && fuRes.data.total != null) ? fuRes.data.total : items.length);
     var empDetails = (empDetailRes && empDetailRes.success) ? empDetailRes.data : null;
 
     var currentUser = (root.RGAuth && root.RGAuth.getUser) ? root.RGAuth.getUser() : null;
@@ -970,7 +1062,54 @@
                   '</div></td>' +
                 '</tr>';
               }).join('') +
-            '</tbody></table></div>'));
+            '</tbody></table></div>') +
+          (core && typeof core.renderResultsCounterHtml === 'function'
+            ? core.renderResultsCounterHtml({
+                id: 'tfu-results-counter',
+                total: totalItems,
+                displayedCount: items.length,
+                page: state.page,
+                pageSize: teamPageSize,
+                isFiltered: Boolean(state.employeeId || state.status || state.date),
+                lang: ctx && ctx.lang,
+                entityLabelAr: 'متابعة',
+                entityLabelEn: 'follow-ups'
+              })
+            : '') +
+          (function () {
+            var tp = Math.max(1, Math.ceil(totalItems / teamPageSize));
+            if (tp <= 1) return '';
+            return '<div class="pagination-bar" style="margin-top:8px;">' +
+              '<span class="meta-inline">' + (isEn ? 'Page ' : 'صفحة ') + state.page + (isEn ? ' of ' : ' من ') + tp + '</span>' +
+              '<div style="display:flex;gap:8px;">' +
+                '<button type="button" class="btn btn-sm" id="tfu-prev-page"' + (state.page <= 1 ? ' disabled' : '') + '>' + (isEn ? 'Previous' : 'السابق') + '</button>' +
+                '<button type="button" class="btn btn-sm" id="tfu-next-page"' + (state.page >= tp ? ' disabled' : '') + '>' + (isEn ? 'Next' : 'التالي') + '</button>' +
+              '</div>' +
+            '</div>';
+          })()
+        );
+
+      var tfuPrevBtn = resultsRegion.querySelector('#tfu-prev-page');
+      if (tfuPrevBtn) {
+        tfuPrevBtn.addEventListener('click', function () {
+          if (state.page > 1) {
+            state.page -= 1;
+            if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+            refreshTeamFollowUpsRegion({ forceRefresh: true });
+          }
+        });
+      }
+      var tfuNextBtn = resultsRegion.querySelector('#tfu-next-page');
+      if (tfuNextBtn) {
+        tfuNextBtn.addEventListener('click', function () {
+          var tp = Math.max(1, Math.ceil(totalItems / teamPageSize));
+          if (state.page < tp) {
+            state.page += 1;
+            if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+            refreshTeamFollowUpsRegion({ forceRefresh: true });
+          }
+        });
+      }
 
       var tfuRetryBtn = resultsRegion.querySelector('#tfu-retry-btn');
       if (tfuRetryBtn) {
@@ -1091,6 +1230,7 @@
       if (nextFuRes && nextFuRes.success && nextFuRes.data) {
         fuLoadErr = '';
         items = nextFuRes.data.items || [];
+        totalItems = Number(nextFuRes.data.total != null ? nextFuRes.data.total : items.length);
       } else if (!rOpts.silentRefresh || items.length === 0) {
         fuLoadErr = (nextFuRes && nextFuRes.message) || 'تعذر تحميل متابعات الفريق.';
       }
@@ -1105,6 +1245,7 @@
         state.employeeId = document.getElementById('tfu-emp').value;
         state.status = document.getElementById('tfu-status').value;
         state.date = document.getElementById('tfu-date').value;
+        state.page = 1;
         if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
         refreshTeamFollowUpsRegion();
       });
@@ -1114,6 +1255,7 @@
       state.employeeId = '';
       state.status = '';
       state.date = '';
+      state.page = 1;
       document.getElementById('tfu-emp').value = '';
       document.getElementById('tfu-status').value = '';
       document.getElementById('tfu-date').value = '';

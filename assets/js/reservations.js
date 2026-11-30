@@ -976,6 +976,19 @@
               '</tr>';
             }).join('') +
           '</tbody></table></div>') +
+        (root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function'
+          ? root.RGCrmCore.renderResultsCounterHtml({
+              id: 'res-results-counter',
+              total: Number(data.total || 0),
+              displayedCount: list.length,
+              page: Number(data.page || 1),
+              pageSize: Number(state.pageSize || 20),
+              isFiltered: checkHasActiveResFilters(),
+              lang: ctx.lang,
+              entityLabelAr: 'حجز',
+              entityLabelEn: 'bookings'
+            })
+          : '') +
         '<div class="pagination-bar">' +
           '<span>صفحة <strong class="tabular-nums">' + (data.page || 1) + '</strong> من <strong class="tabular-nums">' + (data.totalPages || 1) + '</strong></span>' +
           '<div class="toolbar-row" style="margin-bottom:0;">' +
@@ -3059,7 +3072,19 @@
           '</tbody></table></div>';
       }
 
-      resultsHost.innerHTML = rowsHtml;
+      var radarCounterHtml = (core && typeof core.renderResultsCounterHtml === 'function')
+        ? core.renderResultsCounterHtml({
+            id: 'radar-results-counter',
+            total: summary.items.length,
+            displayedCount: summary.items.length,
+            isFiltered: Boolean((state.radarFilter && state.radarFilter !== 'all') || String(state.radarSearch || '').trim()),
+            lang: ctx.lang,
+            entityLabelAr: 'حجز',
+            entityLabelEn: 'bookings'
+          })
+        : '';
+
+      resultsHost.innerHTML = rowsHtml + radarCounterHtml;
 
       resultsHost.querySelectorAll('.radar-open-res').forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -3543,7 +3568,19 @@
           '<div class="today-mobile-cards">' + mobileCards.join('') + '</div>';
       }
 
-      listBodyHost.innerHTML = rowsHtml;
+      var todayCounterHtml = (core && typeof core.renderResultsCounterHtml === 'function')
+        ? core.renderResultsCounterHtml({
+            id: 'today-results-counter',
+            total: summary.items.length,
+            displayedCount: summary.items.length,
+            isFiltered: Boolean((state.todayFilter && state.todayFilter !== 'all') || String(state.todaySearch || '').trim() || state.todayTimeFrom || state.todayTimeTo),
+            lang: ctx.lang,
+            entityLabelAr: 'حركة',
+            entityLabelEn: 'movements'
+          })
+        : '';
+
+      listBodyHost.innerHTML = rowsHtml + todayCounterHtml;
       bindTodayListBodyEvents(listBodyHost);
     }
 
@@ -4099,6 +4136,19 @@
                 '</div>';
               }).join('') +
             '</div>') +
+        ((root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function')
+          ? root.RGCrmCore.renderResultsCounterHtml({
+              id: 'drawer-ext-results-counter',
+              total: items.length,
+              displayedCount: items.length,
+              page: 1,
+              pageSize: Math.max(items.length, 1),
+              isFiltered: false,
+              lang: isEn ? 'en' : 'ar',
+              entityLabelAr: 'تمديد',
+              entityLabelEn: 'extensions'
+            })
+          : '') +
       '</div>';
     }
 

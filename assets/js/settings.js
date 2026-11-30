@@ -213,7 +213,7 @@
           auto_sync_interval_hours: settings.auto_sync_interval_hours !== undefined ? settings.auto_sync_interval_hours : syncData.autoSyncIntervalHours,
           auto_sync_interval_minutes: settings.auto_sync_interval_minutes !== undefined ? settings.auto_sync_interval_minutes : syncData.autoSyncIntervalMinutes
         })
-      : { intervalSeconds: 43200, value: 12, unit: 'hours', hours: 12, minutes: 0 };
+      : { intervalSeconds: 300, value: 5, unit: 'minutes', hours: 0, minutes: 5 };
     var formatIntervalSecondsAr = function (secOrObj) {
       if (root.RGCrmCore && root.RGCrmCore.formatAutoSyncIntervalSecondsAr) {
         return root.RGCrmCore.formatAutoSyncIntervalSecondsAr(secOrObj);
@@ -237,13 +237,28 @@
           lastSuccessAt: syncData.lastSuccessAt || '',
           nextRunAt: autoSyncEnabled ? (syncData.nextRunAt || '') : null,
           lastDurationMs: Number(syncData.lastDurationMs || (lastSync && lastSync.durationMs) || 0),
+          avgDurationMs: Number(syncData.avgDurationMs || 0),
+          apiResponseMs: Number(syncData.apiResponseMs || (lastSync && lastSync.apiResponseMs) || 0),
+          dbProcessingMs: Number(syncData.dbProcessingMs || (lastSync && lastSync.dbProcessingMs) || 0),
+          currentRunId: String(syncData.currentRunId || ''),
+          lastSuccessfulRunId: String(syncData.lastSuccessfulRunId || ''),
           importedCount: Number(lastSync ? lastSync.importedCount : 0),
           updatedCount: Number(lastSync ? lastSync.updatedCount : 0),
           extensionsCount: Number(lastSync ? lastSync.extensionsCount : 0),
           errorCount: Number(syncData.errorCount || 0),
+          failedCount: Number(syncData.failedCount || (lastSync && lastSync.failedCount) || 0),
+          retryCount: Number(syncData.retryCount || (lastSync && lastSync.retryCount) || 0),
+          remainingCount: Number(syncData.remainingCount || (lastSync && lastSync.remainingCount) || 0),
+          concurrentDetectedCount: Number(syncData.concurrentDetectedCount || 0),
           consecutiveErrors: Number(syncData.consecutiveErrors || 0),
           lastError: String(syncData.lastError || ''),
-          lastTriggerType: ''
+          lastTriggerType: '',
+          activePhase: String(syncData.activePhase || 'idle'),
+          pausedBy: String(syncData.pausedBy || ''),
+          pausedAt: String(syncData.pausedAt || ''),
+          stopRequestedAt: String(syncData.stopRequestedAt || ''),
+          dbConnected: Boolean(syncData.dbConnected),
+          hasDirectToken: Boolean(syncData.hasDirectToken)
         };
     var autoSyncQuickPresets = [
       { value: 1, unit: 'seconds', label: 'كل ثانية' },
@@ -525,9 +540,12 @@
               '<h2 class="section-title">السحب التلقائي ومراقبة المزامنة — Rental Gate API</h2>' +
               '<p class="section-subtitle">يعمل السحب التلقائي في الخلفية عبر الخادم وقاعدة بيانات Neon PostgreSQL بشكل مستقل تماماً عن فتح المتصفح · الكاش المحلي: <strong class="tabular-nums">' + cacheStats.reservationsCount + '</strong> حجز · <strong class="tabular-nums">' + cacheStats.customersCount + '</strong> عميل</p>' +
             '</div>' +
-            '<div class="toolbar-row" style="margin-bottom:0;">' +
+            '<div class="toolbar-row" style="margin-bottom:0;flex-wrap:wrap;gap:6px;">' +
               '<button type="button" class="btn" id="btn-test-rg">اختبار الاتصال بـ Rental Gate</button>' +
               (canSync ? '<button type="button" class="btn btn-primary" id="btn-sync-now">سحب فوري الآن</button>' : '') +
+              (canSync ? '<button type="button" class="btn' + (autoSyncEnabled ? '' : ' hidden') + '" id="btn-pause-auto-sync">إيقاف التلقائي مؤقتاً</button>' : '') +
+              (canSync ? '<button type="button" class="btn btn-primary' + (autoSyncEnabled ? ' hidden' : '') + '" id="btn-resume-auto-sync">استئناف التلقائي</button>' : '') +
+              (canSync ? '<button type="button" class="btn btn-danger" id="btn-stop-current-sync"' + (workerTelemetry.isSyncing ? '' : ' disabled') + '>إيقاف السحب الحالي</button>' : '') +
             '</div>' +
           '</div>' +
 
@@ -535,11 +553,11 @@
             '<div class="rg-sync-monitor-head">' +
               '<div class="rg-sync-monitor-title-wrap">' +
                 '<h3 class="rg-sync-monitor-title">لوحة مراقبة المزامنة</h3>' +
-                '<span class="rg-sync-monitor-sub">تحديث لحظي تلقائي لحالة السحب في الخلفية دون إعادة تحميل الصفحة</span>' +
+                '<span class="rg-sync-monitor-sub">تحديث لحظي لحالة السحب وزمن API مقابل معالجة Neon DB · <span class="mono" dir="ltr">' + (hasDatabaseUrl || isBackendConnected ? 'Neon DB: Connected' : 'Sandbox') + '</span> · <span class="mono" dir="ltr">' + (hasRgToken ? 'RG API: Token Ready' : 'RG API: Missing Token') + '</span></span>' +
               '</div>' +
               '<div class="rg-sync-monitor-badges">' +
                 '<span class="status-tag ' + (workerTelemetry.status === 'stopped' ? 'status-warning' : (workerTelemetry.status === 'error' ? 'status-danger' : 'status-success')) + '" id="sync-monitor-status-badge">' +
-                  (workerTelemetry.status === 'stopped' ? 'متوقف' : (workerTelemetry.status === 'error' ? 'خطأ' : 'يعمل')) +
+                  (workerTelemetry.status === 'stopped' ? 'متوقف مؤقتاً' : (workerTelemetry.status === 'error' ? 'خطأ' : 'يعمل')) +
                 '</span>' +
                 '<span class="status-tag status-info rg-sync-pulling-pill' + (workerTelemetry.isSyncing ? '' : ' hidden') + '" id="sync-monitor-active-pill">جاري السحب الآن...</span>' +
               '</div>' +
@@ -547,18 +565,20 @@
 
             '<div class="rg-sync-monitor-grid">' +
               '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">حالة السحب التلقائي</span>' +
+                '<span class="rg-sync-metric-k">حالة السحب / التشغيل الحالي</span>' +
                 '<strong class="rg-sync-metric-v" id="sync-monitor-state-text">' +
-                  (workerTelemetry.status === 'stopped' ? 'متوقف' : (workerTelemetry.status === 'error' ? 'خطأ — إعادة محاولة مجدولة' : 'يعمل تلقائياً')) +
+                  (workerTelemetry.isSyncing ? 'جاري التنفيذ' : (workerTelemetry.status === 'stopped' ? 'متوقف مؤقتاً' : (workerTelemetry.status === 'error' ? 'خطأ — إعادة محاولة مجدولة' : 'يعمل تلقائياً'))) +
                 '</strong>' +
+                '<span class="rg-sync-next-ts mono" dir="ltr" id="sync-monitor-run-id">' + escapeHtml(workerTelemetry.currentRunId || (lastSync && lastSync.runId) || '-') + '</span>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
                 '<span class="rg-sync-metric-k">الفترة الزمنية المحددة</span>' +
                 '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-interval">' + escapeHtml(formatIntervalSecondsAr(workerTelemetry.intervalSeconds || autoSyncNorm.intervalSeconds)) + '</strong>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">وقت آخر مزامنة</span>' +
+                '<span class="rg-sync-metric-k">وقت آخر مزامنة / آخر Run ID ناجح</span>' +
                 '<strong class="rg-sync-metric-v mono tabular-nums" dir="ltr" id="sync-monitor-last-run">' + (workerTelemetry.lastRunAt ? escapeHtml(formatSettingDateTime(workerTelemetry.lastRunAt, ctx)) : 'لم يتم السحب بعد') + '</strong>' +
+                '<span class="rg-sync-next-ts mono" dir="ltr" id="sync-monitor-last-ok-run">' + escapeHtml(workerTelemetry.lastSuccessfulRunId || '-') + '</span>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
                 '<span class="rg-sync-metric-k">المزامنة القادمة / العد التنازلي</span>' +
@@ -569,26 +589,39 @@
                 '</strong>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">الحجوزات الجديدة</span>' +
-                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-imported">' + Number(workerTelemetry.importedCount || 0) + '</strong>' +
+                '<span class="rg-sync-metric-k">الحجوزات (جديد / محدث / تمديد)</span>' +
+                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-imported">' + Number(workerTelemetry.importedCount || 0) + ' / ' + Number(workerTelemetry.updatedCount || 0) + ' / ' + Number(workerTelemetry.extensionsCount || 0) + '</strong>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">الحجوزات المحدثة</span>' +
-                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-updated">' + Number(workerTelemetry.updatedCount || 0) + '</strong>' +
+                '<span class="rg-sync-metric-k">زمن API مقابل معالجة Neon DB</span>' +
+                '<strong class="rg-sync-metric-v mono tabular-nums" dir="ltr" id="sync-monitor-api-db-ms">' +
+                  (Number(workerTelemetry.apiResponseMs || 0) > 0 ? (Math.round(Number(workerTelemetry.apiResponseMs)) + 'ms') : '-') +
+                  ' / ' +
+                  (Number(workerTelemetry.dbProcessingMs || 0) > 0 ? (Math.round(Number(workerTelemetry.dbProcessingMs)) + 'ms') : '-') +
+                '</strong>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">التمديدات الجديدة</span>' +
-                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-extensions">' + Number(workerTelemetry.extensionsCount || 0) + '</strong>' +
-              '</div>' +
-              '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">الأخطاء / مدة آخر عملية</span>' +
+                '<span class="rg-sync-metric-k">المدة الأخيرة / متوسط المدة</span>' +
                 '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-errors-duration">' +
-                  Number(workerTelemetry.errorCount || 0) + ' خطأ · ' +
-                  (Number(workerTelemetry.lastDurationMs || 0) > 0 ? ((Number(workerTelemetry.lastDurationMs) / 1000).toFixed(1) + ' ث') : '-') +
+                  (Number(workerTelemetry.lastDurationMs || 0) > 0 ? ((Number(workerTelemetry.lastDurationMs) / 1000).toFixed(2) + ' ث') : '-') +
+                  ' · متوسط: ' +
+                  (Number(workerTelemetry.avgDurationMs || 0) > 0 ? ((Number(workerTelemetry.avgDurationMs) / 1000).toFixed(2) + ' ث') : '-') +
+                '</strong>' +
+              '</div>' +
+              '<div class="rg-sync-metric-card">' +
+                '<span class="rg-sync-metric-k">فشل / إعادة / متبقي / تداخل</span>' +
+                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-retry-concurrent">' +
+                  Number(workerTelemetry.failedCount || 0) + ' · ' +
+                  Number(workerTelemetry.retryCount || 0) + ' · ' +
+                  Number(workerTelemetry.remainingCount || 0) + ' · ' +
+                  Number(workerTelemetry.concurrentDetectedCount || 0) +
                 '</strong>' +
               '</div>' +
             '</div>' +
 
+            '<div class="rg-sync-error-banner' + (workerTelemetry.pausedBy ? '' : ' hidden') + '" id="sync-monitor-paused-box" style="background:var(--status-warning-bg);border-color:var(--status-warning-border);color:var(--status-warning-text);">' +
+              '<strong>إيقاف مؤقت:</strong> <span id="sync-monitor-paused-info">' + (workerTelemetry.pausedBy ? ('أوقفه: ' + escapeHtml(workerTelemetry.pausedBy) + (workerTelemetry.pausedAt ? (' · ' + escapeHtml(formatSettingDateTime(workerTelemetry.pausedAt, ctx))) : '')) : '') + '</span>' +
+            '</div>' +
             '<div class="rg-sync-error-banner' + (workerTelemetry.lastError ? '' : ' hidden') + '" id="sync-monitor-error-box" role="alert">' +
               '<strong>آخر رسالة خطأ:</strong> <span id="sync-monitor-last-error">' + escapeHtml(workerTelemetry.lastError || '') + '</span>' +
             '</div>' +
@@ -599,7 +632,7 @@
               '<div class="rg-autosync-settings-head">' +
                 '<div>' +
                   '<h3 class="rg-autosync-title">إعدادات المزامنة التلقائية <span dir="ltr">(Automatic Sync Settings)</span></h3>' +
-                  '<p class="rg-autosync-subtitle">تحكم مرن بفترة السحب من ثانية واحدة وحتى 12 ساعة · تُحفظ في Neon PostgreSQL وتُطبَّق فوراً لجميع المستخدمين والأجهزة دون إعادة تشغيل.</p>' +
+                  '<p class="rg-autosync-subtitle">الافتراضي الآمن: <strong>5 دقائق</strong> · يدعم من ثانية واحدة وحتى 12 ساعة · تُحفظ في Neon PostgreSQL وتُطبَّق فوراً دون إعادة تشغيل.</p>' +
                 '</div>' +
                 '<label class="rg-autosync-toggle" for="set-auto-sync-enabled">' +
                   '<input type="checkbox" id="set-auto-sync-enabled"' + (autoSyncEnabled ? ' checked' : '') + '>' +
@@ -610,7 +643,7 @@
               '<div class="rg-autosync-inputs-grid">' +
                 '<div class="form-group">' +
                   '<label class="form-label" for="set-auto-sync-value">الفترة الزمنية (قيمة مخصصة)</label>' +
-                  '<input class="input tabular-nums" type="number" min="1" step="1" id="set-auto-sync-value" value="' + escapeHtml(autoSyncNorm.value) + '" placeholder="مثال: 15">' +
+                  '<input class="input tabular-nums" type="number" min="1" step="1" id="set-auto-sync-value" value="' + escapeHtml(autoSyncNorm.value) + '" placeholder="مثال: 5">' +
                 '</div>' +
                 '<div class="form-group">' +
                   '<label class="form-label" for="set-auto-sync-unit">وحدة الزمن</label>' +
@@ -627,7 +660,7 @@
               '</div>' +
 
               '<div class="rg-autosync-presets-wrap">' +
-                '<span class="form-label">اختصارات سريعة (اختياري — يمكن إدخال أي قيمة مخصصة أعلاه)</span>' +
+                '<span class="form-label">اختصارات سريعة (الافتراضي الموصى به: 5 دقائق)</span>' +
                 '<div class="rg-autosync-presets-row" id="auto-sync-presets-row">' +
                   autoSyncQuickPresets.map(function (pr) {
                     var isMatch = Number(autoSyncNorm.value) === Number(pr.value) && autoSyncNorm.unit === pr.unit;
@@ -636,10 +669,13 @@
                 '</div>' +
               '</div>' +
 
+              '<div id="auto-sync-short-warning" class="' + (autoSyncNorm.intervalSeconds > 0 && autoSyncNorm.intervalSeconds < 60 ? 'rg-sync-error-banner' : 'hidden') + '" style="margin-top:8px;background:var(--status-warning-bg);border-color:var(--status-warning-border);color:var(--status-warning-text);">' +
+                '<strong>تحذير أداء (غير مانع للحفظ):</strong> الفواصل الأقل من 60 ثانية ترفع الحمل على Rental Gate API وقاعدة بيانات Neon.' +
+              '</div>' +
               '<div id="auto-sync-validation-msg" class="hidden" role="alert" style="margin-top:8px;"></div>' +
 
               '<div class="rg-autosync-footer">' +
-                '<span class="rg-autosync-hint">الحد المسموح: من <strong>ثانية واحدة</strong> (1 ثانية) وحتى <strong>12 ساعة</strong> (43,200 ثانية).</span>' +
+                '<span class="rg-autosync-hint">الحد المسموح: من <strong>ثانية واحدة</strong> وحتى <strong>12 ساعة</strong> (الافتراضي: 5 دقائق).</span>' +
                 '<button type="submit" class="btn btn-primary" id="btn-save-auto-sync">حفظ إعدادات المزامنة التلقائية</button>' +
               '</div>' +
             '</form>'
@@ -758,25 +794,50 @@
           (syncLogs.length === 0
             ? '<div class="empty-state" style="padding:20px;">لا توجد عمليات مزامنة مسجلة بعد.</div>'
             : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-                '<th>المعرف</th><th>المنفذ</th><th>الحالة</th><th>مستورد</th><th>محدث</th><th>تمديدات</th><th>الصفحات</th><th>الرسالة</th><th>التوقيت</th>' +
+                '<th>Run ID / المعرف</th><th>المنفذ</th><th>الحالة</th><th>مستورد / محدث / تمديد</th><th>API / DB (ms)</th><th>المدة</th><th>الصفحات</th><th>الرسالة</th><th>التوقيت</th>' +
               '</tr></thead><tbody>' +
                 syncLogs.map(function (l) {
                   var stCls = l.status === 'success' ? 'status-success' : (l.status === 'partial' ? 'status-warning' : 'status-danger');
-                  var stText = l.status === 'success' ? 'ناجح' : (l.status === 'partial' ? 'غير مكتمل' : 'فشل');
+                  var stText = l.status === 'success' ? 'ناجح' : (l.status === 'partial' ? 'غير مكتمل' : (l.cancelled ? 'متوقف' : 'فشل'));
                   return '<tr>' +
-                    '<td class="mono">' + l.id + '</td>' +
+                    '<td class="mono" dir="ltr">' + escapeHtml(l.runId || l.id) + '</td>' +
                     '<td>' + escapeHtml(l.triggeredByName || '') + '</td>' +
                     '<td><span class="status-tag ' + stCls + '">' + stText + '</span></td>' +
-                    '<td class="tabular-nums">' + l.importedCount + '</td>' +
-                    '<td class="tabular-nums">' + l.updatedCount + '</td>' +
-                    '<td class="tabular-nums">' + l.extensionsCount + '</td>' +
-                    '<td class="tabular-nums">' + l.pagesFetched + '</td>' +
+                    '<td class="tabular-nums">' + Number(l.importedCount || 0) + ' / ' + Number(l.updatedCount || 0) + ' / ' + Number(l.extensionsCount || 0) + '</td>' +
+                    '<td class="mono tabular-nums" dir="ltr">' + (Number(l.apiResponseMs || 0) || '-') + ' / ' + (Number(l.dbProcessingMs || 0) || '-') + '</td>' +
+                    '<td class="mono tabular-nums" dir="ltr">' + (Number(l.durationMs || 0) > 0 ? ((Number(l.durationMs) / 1000).toFixed(2) + 's') : '-') + '</td>' +
+                    '<td class="tabular-nums">' + Number(l.pagesFetched || 0) + '</td>' +
                     '<td>' + escapeHtml(l.errorMessage || '-') + '</td>' +
                     '<td class="mono" dir="ltr">' + escapeHtml(formatSettingDateTime(l.finishedAt, ctx)) + '</td>' +
                   '</tr>';
                 }).join('') +
               '</tbody></table></div>') +
           '</div>' +
+          ((root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function')
+            ? root.RGCrmCore.renderResultsCounterHtml({
+                id: 'sync-log-results-counter',
+                total: syncLogs.length,
+                displayedCount: syncLogs.length,
+                page: 1,
+                pageSize: Math.max(syncLogs.length, 1),
+                isFiltered: false,
+                lang: (ctx && ctx.lang) || 'ar',
+                entityLabelAr: 'عملية سحب',
+                entityLabelEn: 'sync runs'
+              })
+            : '') +
+          (canViewDevIntegrity ? (
+            '<div class="rg-hc-subbox" id="dev-sync-diagnostics-panel" style="margin-top:16px;">' +
+              '<div class="rg-hc-subbox-head">' +
+                '<span>تشخيصات المزامنة المتقدمة (Developer Sync Diagnostics)</span>' +
+                '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
+                  '<input type="search" class="input mono" id="dev-sync-diag-runid" dir="ltr" placeholder="تصفية حسب Run ID..." style="max-width:200px;min-height:30px;">' +
+                  '<button type="button" class="btn btn-sm" id="dev-sync-diag-refresh-btn">فحص التشخيصات</button>' +
+                '</div>' +
+              '</div>' +
+              '<div id="dev-sync-diag-body" style="font-size:12px;color:var(--text-secondary);">اضغط «فحص التشخيصات» لتحميل حالة الأقفال المتزامنة والعمليات الفاشلة والاستعلامات البطيئة.</div>' +
+            '</div>'
+          ) : '') +
         '</div>'
       ) : '') +
 
@@ -1315,14 +1376,25 @@
       status: workerTelemetry.status || 'running',
       isSyncing: Boolean(workerTelemetry.isSyncing),
       autoSyncEnabled: Boolean(autoSyncEnabled),
-      intervalSeconds: Number(workerTelemetry.intervalSeconds || autoSyncNorm.intervalSeconds || 43200),
+      intervalSeconds: Number(workerTelemetry.intervalSeconds || autoSyncNorm.intervalSeconds || 300),
       lastRunAt: workerTelemetry.lastRunAt || '',
       nextRunAt: autoSyncEnabled ? (workerTelemetry.nextRunAt || '') : '',
       lastDurationMs: Number(workerTelemetry.lastDurationMs || 0),
+      avgDurationMs: Number(workerTelemetry.avgDurationMs || 0),
+      apiResponseMs: Number(workerTelemetry.apiResponseMs || 0),
+      dbProcessingMs: Number(workerTelemetry.dbProcessingMs || 0),
+      currentRunId: String(workerTelemetry.currentRunId || ''),
+      lastSuccessfulRunId: String(workerTelemetry.lastSuccessfulRunId || ''),
       importedCount: Number(workerTelemetry.importedCount || 0),
       updatedCount: Number(workerTelemetry.updatedCount || 0),
       extensionsCount: Number(workerTelemetry.extensionsCount || 0),
       errorCount: Number(workerTelemetry.errorCount || 0),
+      failedCount: Number(workerTelemetry.failedCount || 0),
+      retryCount: Number(workerTelemetry.retryCount || 0),
+      remainingCount: Number(workerTelemetry.remainingCount || 0),
+      concurrentDetectedCount: Number(workerTelemetry.concurrentDetectedCount || 0),
+      pausedBy: String(workerTelemetry.pausedBy || ''),
+      pausedAt: String(workerTelemetry.pausedAt || ''),
       consecutiveErrors: Number(workerTelemetry.consecutiveErrors || 0),
       lastError: String(workerTelemetry.lastError || '')
     };
@@ -1374,18 +1446,18 @@
         return '<div class="empty-state" style="padding:20px;">لا توجد عمليات مزامنة مسجلة بعد.</div>';
       }
       return '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-        '<th>المعرف</th><th>المنفذ</th><th>الحالة</th><th>مستورد</th><th>محدث</th><th>تمديدات</th><th>الصفحات</th><th>الرسالة</th><th>التوقيت</th>' +
+        '<th>Run ID / المعرف</th><th>المنفذ</th><th>الحالة</th><th>مستورد / محدث / تمديد</th><th>API / DB (ms)</th><th>المدة</th><th>الصفحات</th><th>الرسالة</th><th>التوقيت</th>' +
       '</tr></thead><tbody>' +
         list.map(function (l) {
           var stCls = l.status === 'success' ? 'status-success' : (l.status === 'partial' ? 'status-warning' : 'status-danger');
-          var stText = l.status === 'success' ? 'ناجح' : (l.status === 'partial' ? 'غير مكتمل' : 'فشل');
+          var stText = l.status === 'success' ? 'ناجح' : (l.status === 'partial' ? 'غير مكتمل' : (l.cancelled ? 'متوقف' : 'فشل'));
           return '<tr>' +
-            '<td class="mono">' + escapeHtml(l.id) + '</td>' +
+            '<td class="mono" dir="ltr">' + escapeHtml(l.runId || l.id) + '</td>' +
             '<td>' + escapeHtml(l.triggeredByName || '') + '</td>' +
             '<td><span class="status-tag ' + stCls + '">' + stText + '</span></td>' +
-            '<td class="tabular-nums">' + Number(l.importedCount || 0) + '</td>' +
-            '<td class="tabular-nums">' + Number(l.updatedCount || 0) + '</td>' +
-            '<td class="tabular-nums">' + Number(l.extensionsCount || 0) + '</td>' +
+            '<td class="tabular-nums">' + Number(l.importedCount || 0) + ' / ' + Number(l.updatedCount || 0) + ' / ' + Number(l.extensionsCount || 0) + '</td>' +
+            '<td class="mono tabular-nums" dir="ltr">' + (Number(l.apiResponseMs || 0) || '-') + ' / ' + (Number(l.dbProcessingMs || 0) || '-') + '</td>' +
+            '<td class="mono tabular-nums" dir="ltr">' + (Number(l.durationMs || 0) > 0 ? ((Number(l.durationMs) / 1000).toFixed(2) + 's') : '-') + '</td>' +
             '<td class="tabular-nums">' + Number(l.pagesFetched || 0) + '</td>' +
             '<td>' + escapeHtml(l.errorMessage || '-') + '</td>' +
             '<td class="mono" dir="ltr">' + escapeHtml(formatSettingDateTime(l.finishedAt, ctx)) + '</td>' +
@@ -1403,10 +1475,21 @@
         if (workerPatch.lastRunAt !== undefined) monitorState.lastRunAt = workerPatch.lastRunAt || '';
         if (workerPatch.nextRunAt !== undefined) monitorState.nextRunAt = workerPatch.nextRunAt || '';
         if (workerPatch.lastDurationMs !== undefined) monitorState.lastDurationMs = Number(workerPatch.lastDurationMs || 0);
+        if (workerPatch.avgDurationMs !== undefined) monitorState.avgDurationMs = Number(workerPatch.avgDurationMs || 0);
+        if (workerPatch.apiResponseMs !== undefined) monitorState.apiResponseMs = Number(workerPatch.apiResponseMs || 0);
+        if (workerPatch.dbProcessingMs !== undefined) monitorState.dbProcessingMs = Number(workerPatch.dbProcessingMs || 0);
+        if (workerPatch.currentRunId !== undefined) monitorState.currentRunId = String(workerPatch.currentRunId || '');
+        if (workerPatch.lastSuccessfulRunId !== undefined) monitorState.lastSuccessfulRunId = String(workerPatch.lastSuccessfulRunId || '');
         if (workerPatch.importedCount !== undefined) monitorState.importedCount = Number(workerPatch.importedCount || 0);
         if (workerPatch.updatedCount !== undefined) monitorState.updatedCount = Number(workerPatch.updatedCount || 0);
         if (workerPatch.extensionsCount !== undefined) monitorState.extensionsCount = Number(workerPatch.extensionsCount || 0);
         if (workerPatch.errorCount !== undefined) monitorState.errorCount = Number(workerPatch.errorCount || 0);
+        if (workerPatch.failedCount !== undefined) monitorState.failedCount = Number(workerPatch.failedCount || 0);
+        if (workerPatch.retryCount !== undefined) monitorState.retryCount = Number(workerPatch.retryCount || 0);
+        if (workerPatch.remainingCount !== undefined) monitorState.remainingCount = Number(workerPatch.remainingCount || 0);
+        if (workerPatch.concurrentDetectedCount !== undefined) monitorState.concurrentDetectedCount = Number(workerPatch.concurrentDetectedCount || 0);
+        if (workerPatch.pausedBy !== undefined) monitorState.pausedBy = String(workerPatch.pausedBy || '');
+        if (workerPatch.pausedAt !== undefined) monitorState.pausedAt = String(workerPatch.pausedAt || '');
         if (workerPatch.consecutiveErrors !== undefined) monitorState.consecutiveErrors = Number(workerPatch.consecutiveErrors || 0);
         if (workerPatch.lastError !== undefined) monitorState.lastError = String(workerPatch.lastError || '');
       }
@@ -1420,31 +1503,41 @@
       var statusBadge = document.getElementById('sync-monitor-status-badge');
       var activePill = document.getElementById('sync-monitor-active-pill');
       var stateTextEl = document.getElementById('sync-monitor-state-text');
+      var runIdEl = document.getElementById('sync-monitor-run-id');
+      var lastOkRunEl = document.getElementById('sync-monitor-last-ok-run');
       var intervalEl = document.getElementById('sync-monitor-interval');
       var lastRunEl = document.getElementById('sync-monitor-last-run');
       var nextRunWrap = document.getElementById('sync-monitor-next-run');
       var importedEl = document.getElementById('sync-monitor-imported');
-      var updatedEl = document.getElementById('sync-monitor-updated');
-      var extensionsEl = document.getElementById('sync-monitor-extensions');
+      var apiDbEl = document.getElementById('sync-monitor-api-db-ms');
       var errDurEl = document.getElementById('sync-monitor-errors-duration');
+      var retryConcEl = document.getElementById('sync-monitor-retry-concurrent');
+      var pausedBox = document.getElementById('sync-monitor-paused-box');
+      var pausedInfo = document.getElementById('sync-monitor-paused-info');
       var errBoxEl = document.getElementById('sync-monitor-error-box');
       var errTextEl = document.getElementById('sync-monitor-last-error');
       var autoBadgeEl = document.getElementById('sync-auto-badge');
       var sumLastPullEl = document.getElementById('sync-summary-last-pull');
       var sumCountsEl = document.getElementById('sync-summary-counts');
+      var pauseBtn = document.getElementById('btn-pause-auto-sync');
+      var resumeBtn = document.getElementById('btn-resume-auto-sync');
+      var stopBtn = document.getElementById('btn-stop-current-sync');
 
       if (statusBadge) {
         statusBadge.className = 'status-tag ' + (monitorState.status === 'stopped' ? 'status-warning' : (monitorState.status === 'error' ? 'status-danger' : 'status-success'));
-        statusBadge.textContent = monitorState.status === 'stopped' ? 'متوقف' : (monitorState.status === 'error' ? 'خطأ' : 'يعمل');
+        statusBadge.textContent = monitorState.status === 'stopped' ? 'متوقف مؤقتاً' : (monitorState.status === 'error' ? 'خطأ' : 'يعمل');
       }
-      if (activePill) {
-        activePill.classList.toggle('hidden', !monitorState.isSyncing);
-      }
+      if (activePill) activePill.classList.toggle('hidden', !monitorState.isSyncing);
+      if (pauseBtn) pauseBtn.classList.toggle('hidden', !monitorState.autoSyncEnabled);
+      if (resumeBtn) resumeBtn.classList.toggle('hidden', monitorState.autoSyncEnabled);
+      if (stopBtn) stopBtn.disabled = !monitorState.isSyncing;
       if (stateTextEl) {
-        stateTextEl.textContent = monitorState.status === 'stopped'
-          ? 'متوقف'
-          : (monitorState.status === 'error' ? 'خطأ — إعادة محاولة مجدولة' : 'يعمل تلقائياً');
+        stateTextEl.textContent = monitorState.isSyncing
+          ? 'جاري التنفيذ'
+          : (monitorState.status === 'stopped' ? 'متوقف مؤقتاً' : (monitorState.status === 'error' ? 'خطأ — إعادة محاولة مجدولة' : 'يعمل تلقائياً'));
       }
+      if (runIdEl) runIdEl.textContent = monitorState.currentRunId || '-';
+      if (lastOkRunEl) lastOkRunEl.textContent = monitorState.lastSuccessfulRunId || '-';
       var ivLabel = formatIntervalSecondsAr(monitorState.intervalSeconds);
       if (intervalEl) intervalEl.textContent = ivLabel;
       if (autoBadgeEl) autoBadgeEl.textContent = monitorState.autoSyncEnabled ? ('مفعل — ' + ivLabel) : 'متوقف حاليًا';
@@ -1460,12 +1553,23 @@
           nextRunWrap.textContent = 'متوقف';
         }
       }
-      if (importedEl) importedEl.textContent = String(monitorState.importedCount);
-      if (updatedEl) updatedEl.textContent = String(monitorState.updatedCount);
-      if (extensionsEl) extensionsEl.textContent = String(monitorState.extensionsCount);
+      if (importedEl) importedEl.textContent = monitorState.importedCount + ' / ' + monitorState.updatedCount + ' / ' + monitorState.extensionsCount;
+      if (apiDbEl) {
+        apiDbEl.textContent = (monitorState.apiResponseMs > 0 ? Math.round(monitorState.apiResponseMs) + 'ms' : '-') + ' / ' +
+          (monitorState.dbProcessingMs > 0 ? Math.round(monitorState.dbProcessingMs) + 'ms' : '-');
+      }
       if (errDurEl) {
-        errDurEl.textContent = monitorState.errorCount + ' خطأ · ' +
-          (monitorState.lastDurationMs > 0 ? ((monitorState.lastDurationMs / 1000).toFixed(1) + ' ث') : '-');
+        errDurEl.textContent = (monitorState.lastDurationMs > 0 ? ((monitorState.lastDurationMs / 1000).toFixed(2) + ' ث') : '-') +
+          ' · متوسط: ' + (monitorState.avgDurationMs > 0 ? ((monitorState.avgDurationMs / 1000).toFixed(2) + ' ث') : '-');
+      }
+      if (retryConcEl) {
+        retryConcEl.textContent = monitorState.failedCount + ' · ' + monitorState.retryCount + ' · ' + monitorState.remainingCount + ' · ' + monitorState.concurrentDetectedCount;
+      }
+      if (pausedBox && pausedInfo) {
+        pausedBox.classList.toggle('hidden', !monitorState.pausedBy);
+        pausedInfo.textContent = monitorState.pausedBy
+          ? ('أوقفه: ' + monitorState.pausedBy + (monitorState.pausedAt ? (' · ' + formatSettingDateTime(monitorState.pausedAt, ctx)) : ''))
+          : '';
       }
       if (errBoxEl && errTextEl) {
         errTextEl.textContent = monitorState.lastError || '';
@@ -1483,6 +1587,20 @@
         var logsHost = document.getElementById('sync-log-table-host');
         if (logsHost && Array.isArray(fullSyncPayload.logs)) {
           logsHost.innerHTML = renderSyncLogsTableHtml(fullSyncPayload.logs);
+        }
+        var logsCounterEl = document.getElementById('sync-log-results-counter');
+        if (logsCounterEl && Array.isArray(fullSyncPayload.logs) && root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function') {
+          logsCounterEl.outerHTML = root.RGCrmCore.renderResultsCounterHtml({
+            id: 'sync-log-results-counter',
+            total: fullSyncPayload.logs.length,
+            displayedCount: fullSyncPayload.logs.length,
+            page: 1,
+            pageSize: Math.max(fullSyncPayload.logs.length, 1),
+            isFiltered: false,
+            lang: (ctx && ctx.lang) || 'ar',
+            entityLabelAr: 'عملية سحب',
+            entityLabelEn: 'sync runs'
+          });
         }
       }
     }
@@ -1724,21 +1842,7 @@
               ctx.toast('اكتملت المزامنة والتحقق بنجاح: ' + imported + ' جديد · ' + updated + ' محدث · ' + exts + ' تمديد' + overlapHint + diagHint);
             }
             if (syncNowBtn.isConnected !== false) syncNowBtn.textContent = prevText;
-            var autoUnsavedDirty = Boolean(
-              typeof captureAutoSyncSnapshot === 'function' &&
-              autoSyncForm &&
-              captureAutoSyncSnapshot() !== initialAutoSyncSnapshot
-            );
-            var sysUnsavedDirty = Boolean(
-              typeof captureSysSnapshot === 'function' &&
-              sysForm &&
-              captureSysSnapshot() !== initialSysSnapshot
-            );
-            if (autoUnsavedDirty || sysUnsavedDirty) {
-              await refreshSyncMonitorFromServer();
-            } else {
-              render(container, ctx);
-            }
+            await refreshSyncMonitorFromServer();
           } else {
             var msg = document.getElementById('sync-action-msg');
             if (msg) {
@@ -1748,6 +1852,108 @@
             if (syncNowBtn.isConnected !== false) syncNowBtn.textContent = prevText;
           }
         });
+      });
+    }
+
+    var pauseAutoBtn = document.getElementById('btn-pause-auto-sync');
+    if (pauseAutoBtn) {
+      pauseAutoBtn.addEventListener('click', function () {
+        runWithLock(pauseAutoBtn, 'pauseAutoSync', async function () {
+          var res = await root.RGApi.callApi('pauseAutoSync', { _spamChecked: true });
+          if (res && res.success) {
+            if (autoEnabledInput) autoEnabledInput.checked = false;
+            updateSyncMonitorDom((res.data && res.data.syncWorkerState) || { autoSyncEnabled: false, status: 'stopped' }, null);
+            initialAutoSyncSnapshot = captureAutoSyncSnapshot();
+            ctx.toast((res && res.message) || 'تم إيقاف السحب التلقائي مؤقتاً.');
+          } else {
+            ctx.toast((res && res.message) || 'تعذر إيقاف السحب التلقائي.', true);
+          }
+        });
+      });
+    }
+
+    var resumeAutoBtn = document.getElementById('btn-resume-auto-sync');
+    if (resumeAutoBtn) {
+      resumeAutoBtn.addEventListener('click', function () {
+        runWithLock(resumeAutoBtn, 'resumeAutoSync', async function () {
+          var res = await root.RGApi.callApi('resumeAutoSync', { _spamChecked: true });
+          if (res && res.success) {
+            if (autoEnabledInput) autoEnabledInput.checked = true;
+            updateSyncMonitorDom((res.data && res.data.syncWorkerState) || { autoSyncEnabled: true, status: 'running' }, null);
+            initialAutoSyncSnapshot = captureAutoSyncSnapshot();
+            ctx.toast((res && res.message) || 'تم استئناف السحب التلقائي.');
+            refreshSyncMonitorFromServer();
+          } else {
+            ctx.toast((res && res.message) || 'تعذر استئناف السحب التلقائي.', true);
+          }
+        });
+      });
+    }
+
+    var stopCurSyncBtn = document.getElementById('btn-stop-current-sync');
+    if (stopCurSyncBtn) {
+      stopCurSyncBtn.addEventListener('click', function () {
+        runWithLock(stopCurSyncBtn, 'stopCurrentSync', async function () {
+          var res = await root.RGApi.callApi('stopCurrentSync', { _spamChecked: true });
+          if (res && res.success) {
+            updateSyncMonitorDom((res.data && res.data.syncWorkerState) || { isSyncing: false }, null);
+            ctx.toast((res && res.message) || 'تم إرسال طلب إيقاف السحب الحالي.');
+            setTimeout(function () { refreshSyncMonitorFromServer(); }, 600);
+          } else {
+            ctx.toast((res && res.message) || 'تعذر إيقاف السحب الحالي.', true);
+          }
+        });
+      });
+    }
+
+    var devSyncDiagBtn = document.getElementById('dev-sync-diag-refresh-btn');
+    var devSyncDiagInput = document.getElementById('dev-sync-diag-runid');
+    var devSyncDiagBody = document.getElementById('dev-sync-diag-body');
+    async function loadDeveloperSyncDiagnostics() {
+      if (!devSyncDiagBody) return;
+      devSyncDiagBody.innerHTML = '<div class="rg-skeleton-row"></div>';
+      var qRunId = devSyncDiagInput ? String(devSyncDiagInput.value || '').trim() : '';
+      var res = await root.RGApi.callApi('getDeveloperSyncDiagnostics', { runId: qRunId, forceRefresh: true });
+      if (!res || !res.success || !res.data) {
+        devSyncDiagBody.innerHTML = '<div class="form-error">' + escapeHtml((res && res.message) || 'تعذر تحميل تشخيصات المزامنة.') + '</div>';
+        return;
+      }
+      var dd = res.data;
+      var locks = dd.locks || {};
+      var failedList = Array.isArray(dd.failedRuns) ? dd.failedRuns : [];
+      var slowList = Array.isArray(dd.slowQueries) ? dd.slowQueries : [];
+      var logsArr = Array.isArray(dd.logs) ? dd.logs : [];
+      devSyncDiagBody.innerHTML =
+        '<div class="rg-hc-kv-grid" style="margin-bottom:8px;">' +
+          '<div class="rg-hc-kv"><span class="rg-hc-kv-k">قفل التنفيذ المتزامن</span><span class="rg-hc-kv-v">' + (locks.isSyncing ? (locks.lockStale ? 'قفل متعطل (Stale)' : 'مقفل (يعمل الآن)') : 'متاح (Idle)') + '</span></div>' +
+          '<div class="rg-hc-kv"><span class="rg-hc-kv-k">محاولات التداخل المرصودة</span><span class="rg-hc-kv-v tabular-nums">' + Number(locks.concurrentDetectedCount || 0) + '</span></div>' +
+          '<div class="rg-hc-kv"><span class="rg-hc-kv-k">سجلات مطابقة للبحث</span><span class="rg-hc-kv-v tabular-nums">' + logsArr.length + '</span></div>' +
+          '<div class="rg-hc-kv"><span class="rg-hc-kv-k">سجلات فاشلة/متوقفة</span><span class="rg-hc-kv-v ' + (failedList.length ? 'is-danger' : 'is-success') + ' tabular-nums">' + failedList.length + '</span></div>' +
+        '</div>' +
+        (slowList.length
+          ? '<div style="margin-bottom:8px;"><strong>استعلامات بطيئة (>2ث):</strong> ' +
+              slowList.slice(0, 5).map(function (sq) { return '<div class="mono" dir="ltr" style="font-size:11px;">PID ' + escapeHtml(sq.pid) + ' · ' + Math.round(Number(sq.durationMs || 0)) + 'ms · ' + escapeHtml(sq.queryPreview || '') + '</div>'; }).join('') +
+            '</div>'
+          : '<div>لا توجد استعلامات بطيئة نشطة حالياً على قاعدة البيانات.</div>') +
+        (failedList.length
+          ? '<div style="margin-top:6px;"><strong>آخر العمليات غير المكتملة/الفاشلة:</strong>' +
+              failedList.slice(0, 5).map(function (fl) {
+                return '<div class="mono" dir="ltr" style="font-size:11px;margin-top:2px;">' + escapeHtml((fl.runId || fl.id) + ' [' + fl.status + '] API ' + Number(fl.apiResponseMs || 0) + 'ms / DB ' + Number(fl.dbProcessingMs || 0) + 'ms — ' + (fl.errorMessage || '')) + '</div>';
+              }).join('') +
+            '</div>'
+          : '');
+    }
+    if (devSyncDiagBtn) {
+      devSyncDiagBtn.addEventListener('click', function () {
+        runWithLock(devSyncDiagBtn, 'devSyncDiag', loadDeveloperSyncDiagnostics);
+      });
+    }
+    if (devSyncDiagInput) {
+      devSyncDiagInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          loadDeveloperSyncDiagnostics();
+        }
       });
     }
 
@@ -1766,7 +1972,8 @@
             } else {
               ctx.toast('تمت إعادة معالجة السجلات الناقصة بنجاح واكتمل التطابق (' + Number(d.dbTotalReservations || 0) + ' حجز).');
             }
-            render(container, ctx);
+            if (retryFailedBtn.isConnected !== false) retryFailedBtn.textContent = prevText;
+            await refreshSyncMonitorFromServer();
           } else {
             ctx.toast((res && res.message) || 'تعذر إعادة معالجة السجلات الفاشلة.', true);
             if (retryFailedBtn.isConnected !== false) retryFailedBtn.textContent = prevText;
@@ -1780,7 +1987,9 @@
     var autoValueInput = document.getElementById('set-auto-sync-value');
     var autoUnitSelect = document.getElementById('set-auto-sync-unit');
     var autoPreviewEl = document.getElementById('auto-sync-live-preview');
+    var autoShortWarnEl = document.getElementById('auto-sync-short-warning');
     var autoValidationMsgEl = document.getElementById('auto-sync-validation-msg');
+    var autoPreviewDebounceTimer = null;
 
     function validateAutoSyncFormInputs(showErrorMsg) {
       var isEn = autoEnabledInput ? Boolean(autoEnabledInput.checked) : true;
@@ -1800,7 +2009,7 @@
             }
             var rSec = Math.round(sec);
             var tMin = Math.max(1, Math.round(rSec / 60));
-            return { valid: true, error: '', intervalSeconds: rSec, value: n, unit: rawUnit, hours: Math.floor(tMin / 60), minutes: tMin % 60 };
+            return { valid: true, isShortInterval: rSec < 60, error: '', intervalSeconds: rSec, value: n, unit: rawUnit, hours: Math.floor(tMin / 60), minutes: tMin % 60 };
           })();
 
       container.querySelectorAll('.auto-sync-preset').forEach(function (b) {
@@ -1819,6 +2028,11 @@
         }
       }
 
+      if (autoShortWarnEl) {
+        var isShort = Boolean(check.valid && isEn && check.intervalSeconds < 60);
+        autoShortWarnEl.classList.toggle('hidden', !isShort);
+      }
+
       if (autoValidationMsgEl) {
         if (!check.valid && showErrorMsg) {
           autoValidationMsgEl.className = 'form-error';
@@ -1834,8 +2048,8 @@
 
     container.querySelectorAll('.auto-sync-preset').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        var pVal = btn.getAttribute('data-value') || '1';
-        var pUnit = btn.getAttribute('data-unit') || 'seconds';
+        var pVal = btn.getAttribute('data-value') || '5';
+        var pUnit = btn.getAttribute('data-unit') || 'minutes';
         if (autoValueInput) autoValueInput.value = pVal;
         if (autoUnitSelect) autoUnitSelect.value = pUnit;
         if (autoEnabledInput) autoEnabledInput.checked = true;
@@ -1850,11 +2064,14 @@
     }
     if (autoValueInput) {
       autoValueInput.addEventListener('input', function () {
-        var v = validateAutoSyncFormInputs(false);
-        if (!v.valid && autoValidationMsgEl) {
-          autoValidationMsgEl.className = 'form-error';
-          autoValidationMsgEl.textContent = v.error;
-        }
+        if (autoPreviewDebounceTimer) clearTimeout(autoPreviewDebounceTimer);
+        autoPreviewDebounceTimer = setTimeout(function () {
+          var v = validateAutoSyncFormInputs(false);
+          if (!v.valid && autoValidationMsgEl) {
+            autoValidationMsgEl.className = 'form-error';
+            autoValidationMsgEl.textContent = v.error;
+          }
+        }, 90);
       });
     }
     if (autoUnitSelect) {
@@ -4946,10 +5163,17 @@
   function mountDeveloperOutboxPreviewPanel(hostEl, ctx) {
     if (!hostEl) return;
     var state = {
+      status: 'ready', // 'ready' | 'running' | 'stopping' | 'stopped' | 'completed' | 'failed'
       loading: true,
+      runId: '',
+      processedCount: 0,
+      remainingCount: 0,
+      durationMs: 0,
+      recordsRead: 0,
       outboxData: null,
       syncData: null,
       loadError: '',
+      errorDetails: null,
       activeTab: 'outbox',
       filters: {
         status: 'all',
@@ -5007,6 +5231,7 @@
         var exportObj = {
           exportedAt: new Date().toISOString(),
           phase: 'Phase 1-2 Read-Only Preview',
+          runId: state.runId || '',
           outboxCleanupPreview: state.outboxData,
           sheetsSyncControlStatus: state.syncData
         };
@@ -5025,13 +5250,54 @@
       }
     }
 
-    async function loadPreviewData(showToast) {
+    async function stopPreviewRun() {
+      if (state.status !== 'running' && !state.loading) return;
+      var targetRunId = state.runId || '';
+      state.status = 'stopping';
+      renderPreviewPanel();
+      try {
+        if (root.RGApi && typeof root.RGApi.abortRequest === 'function') {
+          root.RGApi.abortRequest('dev-outbox-preview');
+          root.RGApi.abortRequest('dev-sheets-sync-status');
+        }
+        if (targetRunId) {
+          await root.RGApi.callApi('cancelOutboxPreview', { runId: targetRunId, _spamChecked: true }).catch(function () {});
+        }
+      } finally {
+        state.loading = false;
+        state.status = 'stopped';
+        renderPreviewPanel();
+        if (ctx && ctx.toast) ctx.toast('تم إيقاف المعاينة بأمان (لم يتم تعديل أي بيانات).');
+      }
+    }
+
+    function formatQueryErrorList(errArr) {
+      return (Array.isArray(errArr) ? errArr : []).map(function (e) {
+        if (!e) return '';
+        if (typeof e === 'string') return e;
+        if (e.message || e.error) return (e.step ? (e.step + ': ') : '') + (e.message || e.error);
+        try { return JSON.stringify(e); } catch (_err) { return String(e); }
+      }).filter(Boolean).join(' | ');
+    }
+
+    async function loadPreviewData(showToast, loadOpts) {
       if (!hostEl.isConnected) return;
+      var lOpts = loadOpts || {};
+      if (state.loading && state.status === 'running' && !lOpts.forceRestart) {
+        return;
+      }
+      var runId = 'PRV_' + Date.now().toString(36).toUpperCase();
+      var startTs = Date.now();
+      state.runId = runId;
+      state.status = 'running';
       state.loading = true;
       state.loadError = '';
+      state.errorDetails = null;
       renderPreviewPanel();
       try {
         var filterPayload = {
+          runId: runId,
+          forceRestart: Boolean(lOpts.forceRestart),
           status: state.filters.status,
           classification: state.filters.classification,
           actionType: state.filters.actionType === 'all' ? '' : state.filters.actionType,
@@ -5047,23 +5313,80 @@
           root.RGApi.callApi('getOutboxCleanupPreview', filterPayload),
           root.RGApi.callApi('getSheetsSyncControlStatus', { abortKey: 'dev-sheets-sync-status' })
         ]);
+        if (state.runId !== runId || state.status === 'stopped' || state.status === 'stopping') {
+          return;
+        }
         var obRes = results[0];
         var syRes = results[1];
+        if ((obRes && obRes.aborted) || (syRes && syRes.aborted)) {
+          state.status = 'stopped';
+          state.loading = false;
+          renderPreviewPanel();
+          return;
+        }
         if (obRes && obRes.success && obRes.data) {
           state.outboxData = obRes.data;
+          state.processedCount = Number(obRes.data.processedCount || (obRes.data.summary && obRes.data.summary.total) || 0);
+          state.remainingCount = Number(obRes.data.remainingCount || 0);
+          state.durationMs = Number(obRes.data.durationMs || (Date.now() - startTs));
+          state.recordsRead = Number(obRes.data.recordsRead || state.processedCount);
+          if (Array.isArray(obRes.data.queryErrors) && obRes.data.queryErrors.length > 0) {
+            state.errorDetails = obRes.data.diagnostics || {
+              runId: runId,
+              endpoint: 'getOutboxCleanupPreview',
+              httpStatus: 200,
+              dbError: formatQueryErrorList(obRes.data.queryErrors),
+              tableName: 'sheets_mirror_outbox',
+              durationMs: state.durationMs,
+              recordsRead: state.recordsRead
+            };
+          }
         } else {
           state.loadError = (obRes && obRes.message) || 'تعذر تحميل معاينة Outbox.';
+          state.durationMs = Date.now() - startTs;
+          state.errorDetails = (obRes && obRes.data && obRes.data.diagnostics) || {
+            runId: runId,
+            endpoint: 'getOutboxCleanupPreview',
+            httpStatus: (obRes && obRes.error && /^HTTP_(\d+)/.test(String(obRes.error))) ? Number(RegExp.$1) : 500,
+            dbError: (obRes && (obRes.message || obRes.error)) || 'PREVIEW_FAILED',
+            tableName: 'sheets_mirror_outbox',
+            durationMs: state.durationMs,
+            recordsRead: 0
+          };
         }
         if (syRes && syRes.success && syRes.data) {
           state.syncData = syRes.data;
         } else if (!state.loadError && syRes && !syRes.success) {
           state.loadError = syRes.message || 'تعذر تحميل حالة المزامنة.';
+          state.errorDetails = {
+            runId: runId,
+            endpoint: 'getSheetsSyncControlStatus',
+            httpStatus: 500,
+            dbError: syRes.message || syRes.error || 'SYNC_STATUS_FAILED',
+            tableName: 'sync_log / sync_worker_state',
+            durationMs: Date.now() - startTs,
+            recordsRead: 0
+          };
         }
+        state.status = state.loadError ? 'failed' : 'completed';
         if (showToast && !state.loadError) {
           ctx.toast('تم تحديث بيانات المعاينة بنجاح (قراءة فقط).');
         }
       } catch (err) {
-        state.loadError = (err && err.message) || 'حدث خطأ أثناء تحميل بيانات المعاينة.';
+        if (state.status !== 'stopped' && state.status !== 'stopping') {
+          state.status = 'failed';
+          state.loadError = (err && err.message) || 'حدث خطأ أثناء تحميل بيانات المعاينة.';
+          state.durationMs = Date.now() - startTs;
+          state.errorDetails = {
+            runId: runId,
+            endpoint: 'getOutboxCleanupPreview',
+            httpStatus: 500,
+            dbError: state.loadError,
+            tableName: 'sheets_mirror_outbox',
+            durationMs: state.durationMs,
+            recordsRead: 0
+          };
+        }
       } finally {
         state.loading = false;
         renderPreviewPanel();
@@ -5072,8 +5395,41 @@
 
     function renderPreviewPanel() {
       if (!hostEl.isConnected) return;
+      var stateLabelsAr = {
+        ready: 'جاهز (Ready)',
+        running: 'قيد التشغيل (Running)',
+        stopping: 'جاري الإيقاف (Stopping)...',
+        stopped: 'تم الإيقاف (Stopped)',
+        completed: 'مكتملة (Completed)',
+        failed: 'فشلت (Failed)'
+      };
+      var statusBadgeClsMap = {
+        ready: 'is-unknown',
+        running: 'is-warning',
+        stopping: 'is-warning',
+        stopped: 'is-warning',
+        completed: 'is-healthy',
+        failed: 'is-critical'
+      };
       if (state.loading && !state.outboxData && !state.syncData) {
-        hostEl.innerHTML = '<div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div>';
+        hostEl.innerHTML =
+          '<div class="rg-hc-shell">' +
+            '<div class="rg-hc-banner is-warning">' +
+              '<div class="rg-hc-banner-main">' +
+                '<div class="rg-hc-banner-title-row">' +
+                  '<h3 class="rg-hc-banner-title">جاري تحميل معاينة Outbox — Phase 1–2 Read-Only</h3>' +
+                  '<span class="rg-hc-status-badge is-warning">' + escapeHtml(stateLabelsAr[state.status] || state.status) + '</span>' +
+                '</div>' +
+                '<div class="rg-hc-banner-meta"><span class="mono" dir="ltr">' + escapeHtml(state.runId || '-') + '</span></div>' +
+              '</div>' +
+              '<div class="rg-hc-controls-group">' +
+                '<button type="button" class="btn btn-sm btn-danger" id="obp-stop-btn"' + (state.status === 'stopping' ? ' disabled' : '') + '>' + (state.status === 'stopping' ? 'جاري الإيقاف...' : 'إيقاف المعاينة | Stop Preview') + '</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div>' +
+          '</div>';
+        var earlyStopBtn = hostEl.querySelector('#obp-stop-btn');
+        if (earlyStopBtn) earlyStopBtn.addEventListener('click', stopPreviewRun);
         return;
       }
 
@@ -5091,6 +5447,7 @@
       var rgSync = sy.rentalGateSync || {};
       var gsSync = sy.googleSheetsSync || {};
       var isSandbox = Boolean(ob.isSandboxMode || sy.isSandboxMode);
+      var diag = state.errorDetails || (ob && ob.diagnostics) || null;
 
       var syncStatusBadgeCls = gsSync.state === 'paused'
         ? 'is-warning'
@@ -5104,24 +5461,33 @@
         '</div>';
 
       var bannerHtml =
-        '<div class="rg-hc-banner ' + (isSandbox ? 'is-warning' : 'is-healthy') + '">' +
+        '<div class="rg-hc-banner ' + (state.status === 'failed' ? 'is-critical' : (isSandbox || state.status === 'running' || state.status === 'stopped' ? 'is-warning' : 'is-healthy')) + '">' +
           '<div class="rg-hc-banner-main">' +
             '<div class="rg-hc-banner-title-row">' +
               '<h3 class="rg-hc-banner-title">وضع المعاينة غير التعديلية — Phase 1–2 Read-Only</h3>' +
+              '<span class="rg-hc-status-badge ' + (statusBadgeClsMap[state.status] || 'is-unknown') + '" id="obp-state-badge">' + escapeHtml(stateLabelsAr[state.status] || state.status) + '</span>' +
               '<span class="rg-hc-status-badge ' + (isSandbox ? 'is-warning' : 'is-healthy') + '">' + (isSandbox ? 'SANDBOX PREVIEW' : 'NEON LIVE READ-ONLY') + '</span>' +
             '</div>' +
             '<div class="rg-hc-banner-meta">' +
+              '<span class="mono" dir="ltr">Run ID: ' + escapeHtml(state.runId || ob.runId || '-') + '</span> · ' +
+              '<span class="tabular-nums">المقروء/المعالج: ' + Number(state.processedCount || 0) + ' · المتبقي: ' + Number(state.remainingCount || 0) + ' · المدة: ' + Number(state.durationMs || 0) + 'ms</span> · ' +
               '<span>' + escapeHtml(ob.sandboxNotice || ob.mutationsDisabledReason || 'لا يتم تنفيذ أي حذف أو أرشفة أو إيقاف مزامنة إلا بعد موافقتك على المرحلة 3.') + '</span>' +
             '</div>' +
           '</div>' +
           '<div class="rg-hc-controls-group">' +
-            '<button type="button" class="btn btn-sm btn-primary" id="obp-refresh-btn"' + (state.loading ? ' disabled' : '') + '>' + (state.loading ? 'جاري التحديث...' : 'تحديث المعاينة') + '</button>' +
-            '<button type="button" class="btn btn-sm" id="obp-export-btn">تصدير تقرير المعاينة (JSON)</button>' +
+            (state.loading
+              ? '<button type="button" class="btn btn-sm btn-danger" id="obp-stop-btn"' + (state.status === 'stopping' ? ' disabled' : '') + '>' + (state.status === 'stopping' ? 'جاري الإيقاف...' : 'إيقاف المعاينة | Stop Preview') + '</button>'
+              : '<button type="button" class="btn btn-sm btn-primary" id="obp-refresh-btn">' + ((state.status === 'failed' || state.status === 'stopped') ? 'إعادة المحاولة | Retry Preview' : 'تحديث المعاينة') + '</button>') +
+            '<button type="button" class="btn btn-sm" id="obp-export-btn"' + ((!state.outboxData && !state.syncData) ? ' disabled' : '') + '>تصدير تقرير المعاينة (JSON)</button>' +
           '</div>' +
         '</div>';
 
-      var errHtml = state.loadError
-        ? '<div class="rg-hc-alert-box"><div><strong>تنبيه تحميل المعاينة:</strong> ' + escapeHtml(state.loadError) + '</div></div>'
+      var errHtml = (state.loadError || (diag && Array.isArray(ob.queryErrors) && ob.queryErrors.length > 0))
+        ? '<div class="rg-hc-alert-box" role="alert" style="display:grid;gap:6px;">' +
+            '<div><strong>تنبيه تحميل المعاينة:</strong> ' + escapeHtml(state.loadError || formatQueryErrorList(ob.queryErrors)) + '</div>' +
+            (diag ? '<div class="mono" dir="ltr" style="font-size:11.5px;">Run ID: ' + escapeHtml(diag.runId || state.runId || '-') + ' · Endpoint: ' + escapeHtml(diag.endpoint || 'getOutboxCleanupPreview') + ' · HTTP: ' + escapeHtml(diag.httpStatus || '-') + ' · Table: ' + escapeHtml(diag.tableName || 'sheets_mirror_outbox') + ' · Duration: ' + Number(diag.durationMs || state.durationMs || 0) + 'ms · Read: ' + Number(diag.recordsRead || state.recordsRead || 0) + (diag.dbError ? (' · Error: ' + escapeHtml(diag.dbError)) : '') + '</div>' : '') +
+            '<div><button type="button" class="btn btn-sm btn-primary" id="obp-retry-btn">إعادة المحاولة | Retry Preview</button></div>' +
+          '</div>'
         : '';
 
       var bodyHtml = '';
@@ -5234,7 +5600,19 @@
           )) +
 
           '<div class="rg-obp-pagination">' +
-            '<span style="font-size:12px;color:var(--text-secondary);">عرض صفحة <strong class="tabular-nums">' + Number(pg.page || 1) + '</strong> من <strong class="tabular-nums">' + Number(pg.totalPages || 1) + '</strong> · إجمالي النتائج المصفّاة: <strong class="tabular-nums">' + Number(pg.totalFiltered || 0) + '</strong></span>' +
+            ((root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function')
+              ? root.RGCrmCore.renderResultsCounterHtml({
+                  id: 'obp-results-counter',
+                  total: Number(pg.totalFiltered || 0),
+                  displayedCount: items.length,
+                  page: Number(pg.page || 1),
+                  pageSize: Number(pg.pageSize || 25),
+                  isFiltered: Boolean(state.filters.search || state.filters.status !== 'all' || state.filters.classification !== 'all' || state.filters.actionType !== 'all' || state.filters.olderThanDays || state.filters.dateFrom || state.filters.dateTo),
+                  lang: (ctx && ctx.lang) || 'ar',
+                  entityLabelAr: 'عملية',
+                  entityLabelEn: 'records'
+                })
+              : '<span style="font-size:12px;color:var(--text-secondary);">صفحة <strong class="tabular-nums">' + Number(pg.page || 1) + '</strong> من <strong class="tabular-nums">' + Number(pg.totalPages || 1) + '</strong></span>') +
             '<div class="rg-hc-controls-group">' +
               '<button type="button" class="btn btn-sm" id="obp-prev-page"' + (Number(pg.page || 1) <= 1 ? ' disabled' : '') + '>السابق</button>' +
               '<button type="button" class="btn btn-sm" id="obp-next-page"' + (Number(pg.page || 1) >= Number(pg.totalPages || 1) ? ' disabled' : '') + '>التالي</button>' +
@@ -5327,10 +5705,20 @@
         });
       });
 
+      var stopBtn = hostEl.querySelector('#obp-stop-btn');
+      if (stopBtn) {
+        stopBtn.addEventListener('click', stopPreviewRun);
+      }
       var refBtn = hostEl.querySelector('#obp-refresh-btn');
       if (refBtn) {
         refBtn.addEventListener('click', function () {
-          runWithLock(refBtn, 'obp:refresh', function () { return loadPreviewData(true); });
+          runWithLock(refBtn, 'obp:refresh', function () { return loadPreviewData(true, { forceRestart: true }); });
+        });
+      }
+      var retryBtn = hostEl.querySelector('#obp-retry-btn');
+      if (retryBtn) {
+        retryBtn.addEventListener('click', function () {
+          runWithLock(retryBtn, 'obp:retry', function () { return loadPreviewData(true, { forceRestart: true }); });
         });
       }
       var expBtn = hostEl.querySelector('#obp-export-btn');
@@ -5355,7 +5743,7 @@
         state.filters.dateFrom = dfInp ? String(dfInp.value || '') : '';
         state.filters.dateTo = dtInp ? String(dtInp.value || '') : '';
         state.filters.page = 1;
-        loadPreviewData(false);
+        loadPreviewData(false, { forceRestart: true });
       }
       if (applyBtn) applyBtn.addEventListener('click', applyFiltersAndReload);
       var searchInp = hostEl.querySelector('#obp-search-input');
@@ -5377,7 +5765,7 @@
         prevBtn.addEventListener('click', function () {
           if (state.filters.page > 1) {
             state.filters.page -= 1;
-            loadPreviewData(false);
+            loadPreviewData(false, { forceRestart: true });
           }
         });
       }
@@ -5385,7 +5773,7 @@
       if (nextBtn) {
         nextBtn.addEventListener('click', function () {
           state.filters.page += 1;
-          loadPreviewData(false);
+          loadPreviewData(false, { forceRestart: true });
         });
       }
 
@@ -5401,7 +5789,7 @@
       }
     }
 
-    loadPreviewData(false);
+    loadPreviewData(false, { forceRestart: true });
   }
 
   root.RGSettings = {

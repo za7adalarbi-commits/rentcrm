@@ -9985,6 +9985,113 @@ html[data-theme="dark"] .rg-hc-banner {
   }
 }
 
+/* --- Results Counter (All Lists & Tables) --- */
+.rg-results-counter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 14px;
+  margin-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  font-size: 0.81rem;
+  line-height: 1.4;
+}
+
+.rg-results-counter-text strong {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.notif-popover .rg-results-counter {
+  margin-top: 4px;
+  padding: 8px 12px;
+  font-size: 0.76rem;
+}
+
+/* --- Shift Handover Baseline & Developer Exclusion Diagnostics --- */
+.rg-ho-baseline-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-subtle);
+  color: var(--text-secondary);
+  font-size: 0.79rem;
+}
+
+.rg-ho-baseline-strip strong {
+  color: var(--text-primary);
+}
+
+.rg-ho-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rg-ho-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.rg-ho-diag-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-subtle);
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.rg-ho-diag-stat strong {
+  font-size: 1.05rem;
+  color: var(--text-primary);
+}
+
+.rg-ho-diag-stat.is-ok strong {
+  color: var(--status-ok-text, #16a34a);
+}
+
+.rg-ho-diag-stat.is-warn strong {
+  color: var(--status-warn-text, #d97706);
+}
+
+.rg-ho-diag-filters {
+  display: grid;
+  grid-template-columns: minmax(200px, 1fr) minmax(200px, 1fr);
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .rg-ho-diag-filters {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* --- Auto-Sync Warning & Diagnostics --- */
+.rg-autosync-short-warn {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--status-warn-border, rgba(217, 119, 6, 0.35));
+  background: var(--status-warn-bg, rgba(245, 158, 11, 0.09));
+  color: var(--status-warn-text, #b45309);
+  border-radius: var(--radius-xs);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+
 
 
 
