@@ -17,21 +17,58 @@ export interface CrmRealtimeEvent {
 }
 
 const PG_CHANNEL = 'crm_sync_events';
-const PROCESS_INSTANCE_ID = `INST_${crypto.randomBytes(4).toString('hex')}`;
+const REALTIME_SINGLETON_SYMBOL = Symbol.for('rental_gate.realtime_singleton_v1');
 
-const emitter = new EventEmitter();
-emitter.setMaxListeners(500);
+interface GlobalRealtimeState {
+  instanceId: string;
+  emitter: EventEmitter;
+  pgListenClient: pg.Client | null;
+  pgListenActive: boolean;
+  pgListenRetryTimer: ReturnType<typeof setTimeout> | null;
+  lastListenConnStr: string;
+  gwListenActive: boolean;
+  gwListenAbort: AbortController | null;
+  gwListenRetryTimer: ReturnType<typeof setTimeout> | null;
+  gwLastSeq: number;
+  gwRetryAttempt: number;
+}
 
-let pgListenClient: pg.Client | null = null;
-let pgListenActive = false;
-let pgListenRetryTimer: ReturnType<typeof setTimeout> | null = null;
-let lastListenConnStr = '';
+function getRealtimeState(): GlobalRealtimeState {
+  const g = globalThis as Record<PropertyKey, any>;
+  if (!g[REALTIME_SINGLETON_SYMBOL]) {
+    const ev = new EventEmitter();
+    ev.setMaxListeners(500);
+    g[REALTIME_SINGLETON_SYMBOL] = {
+      instanceId: `INST_${crypto.randomBytes(4).toString('hex')}`,
+      emitter: ev,
+      pgListenClient: null,
+      pgListenActive: false,
+      pgListenRetryTimer: null,
+      lastListenConnStr: '',
+      gwListenActive: false,
+      gwListenAbort: null,
+      gwListenRetryTimer: null,
+      gwLastSeq: 0,
+      gwRetryAttempt: 0
+    } satisfies GlobalRealtimeState;
+  }
+  return g[REALTIME_SINGLETON_SYMBOL] as GlobalRealtimeState;
+}
 
-let gwListenActive = false;
-let gwListenAbort: AbortController | null = null;
-let gwListenRetryTimer: ReturnType<typeof setTimeout> | null = null;
-let gwLastSeq = 0;
-let gwRetryAttempt = 0;
+export function isDirectPgListenAllowed(connectionString?: string): boolean {
+  if (process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME)) {
+    return false;
+  }
+  const clean = sanitizePostgresConnectionString(connectionString || '');
+  if (!clean || !/^postgres(ql)?:\/\//i.test(clean)) {
+    return false;
+  }
+  if (/(?:-pooler\.|pgbouncer=true|pooler\.)/i.test(clean) && process.env.PG_LISTEN_FORCE !== '1') {
+    // PgBouncer / Neon transaction poolers do not support persistent LISTEN/NOTIFY and pin pooler connections
+    return false;
+  }
+  return true;
+}
 
 function shouldUseSsl(connectionString: string): boolean {
   const lower = connectionString.toLowerCase();
@@ -45,10 +82,11 @@ function shouldUseSsl(connectionString: string): boolean {
 }
 
 export function broadcastCrmEvent(event: CrmRealtimeEvent): void {
+  const state = getRealtimeState();
   try {
-    emitter.emit('crm_event', {
+    state.emitter.emit('crm_event', {
       ...event,
-      instanceId: event.instanceId || PROCESS_INSTANCE_ID
+      instanceId: event.instanceId || state.instanceId
     });
   } catch {
     // Non-fatal
@@ -56,14 +94,16 @@ export function broadcastCrmEvent(event: CrmRealtimeEvent): void {
 }
 
 export function subscribeCrmEvents(listener: (event: CrmRealtimeEvent) => void): () => void {
-  emitter.on('crm_event', listener);
+  const state = getRealtimeState();
+  state.emitter.on('crm_event', listener);
   return () => {
-    emitter.off('crm_event', listener);
+    state.emitter.off('crm_event', listener);
   };
 }
 
 export async function publishPgNotify(executor: DbExecutor | null | undefined, event: CrmRealtimeEvent): Promise<void> {
   if (!executor || typeof executor.query !== 'function') return;
+  const state = getRealtimeState();
   try {
     const payloadStr = JSON.stringify({
       type: event.type,
@@ -74,7 +114,7 @@ export async function publishPgNotify(executor: DbExecutor | null | undefined, e
       scopes: Array.isArray(event.scopes) ? event.scopes : [],
       entityIds: Array.isArray(event.entityIds) ? event.entityIds : [],
       version: event.version || 0,
-      instanceId: PROCESS_INSTANCE_ID
+      instanceId: state.instanceId
     });
     if (payloadStr.length > 7500) {
       const compact = JSON.stringify({
@@ -85,7 +125,7 @@ export async function publishPgNotify(executor: DbExecutor | null | undefined, e
         originTabId: event.originTabId || '',
         scopes: Array.isArray(event.scopes) ? event.scopes : [],
         version: event.version || 0,
-        instanceId: PROCESS_INSTANCE_ID
+        instanceId: state.instanceId
       });
       await executor.query(`SELECT pg_notify($1, $2)`, [PG_CHANNEL, compact]);
       return;
@@ -97,51 +137,52 @@ export async function publishPgNotify(executor: DbExecutor | null | undefined, e
 }
 
 function startGatewayRealtimeListener(): void {
+  const state = getRealtimeState();
   const cfg = getGatewayConfig();
   if (!cfg.url || !cfg.token) return;
-  if (gwListenActive) return;
+  if (state.gwListenActive) return;
 
-  if (gwListenRetryTimer) {
-    clearTimeout(gwListenRetryTimer);
-    gwListenRetryTimer = null;
+  if (state.gwListenRetryTimer) {
+    clearTimeout(state.gwListenRetryTimer);
+    state.gwListenRetryTimer = null;
   }
-  if (gwListenAbort) {
-    try { gwListenAbort.abort(); } catch {}
-    gwListenAbort = null;
+  if (state.gwListenAbort) {
+    try { state.gwListenAbort.abort(); } catch {}
+    state.gwListenAbort = null;
   }
 
-  gwListenActive = true;
+  state.gwListenActive = true;
   const controller = new AbortController();
-  gwListenAbort = controller;
+  state.gwListenAbort = controller;
 
   const scheduleGwRetry = () => {
-    gwListenActive = false;
-    if (gwListenAbort === controller) {
-      gwListenAbort = null;
+    state.gwListenActive = false;
+    if (state.gwListenAbort === controller) {
+      state.gwListenAbort = null;
     }
-    if (!gwListenRetryTimer) {
-      gwRetryAttempt = Math.min(gwRetryAttempt + 1, 5);
-      const delayMs = Math.min(15000, 1500 * Math.pow(2, gwRetryAttempt - 1));
-      gwListenRetryTimer = setTimeout(() => {
-        gwListenRetryTimer = null;
+    if (!state.gwListenRetryTimer) {
+      state.gwRetryAttempt = Math.min(state.gwRetryAttempt + 1, 5);
+      const delayMs = Math.min(15000, 1500 * Math.pow(2, state.gwRetryAttempt - 1));
+      state.gwListenRetryTimer = setTimeout(() => {
+        state.gwListenRetryTimer = null;
         if (getDatabaseTransportMode() === 'gateway') {
           startGatewayRealtimeListener();
         }
       }, delayMs);
-      if (typeof gwListenRetryTimer.unref === 'function') {
-        gwListenRetryTimer.unref();
+      if (typeof state.gwListenRetryTimer.unref === 'function') {
+        state.gwListenRetryTimer.unref();
       }
     }
   };
 
   (async () => {
     try {
-      const resp = await openGatewayRealtimeStream(gwLastSeq, controller.signal);
+      const resp = await openGatewayRealtimeStream(state.gwLastSeq, controller.signal);
       if (!resp.ok || !resp.body) {
         scheduleGwRetry();
         return;
       }
-      gwRetryAttempt = 0;
+      state.gwRetryAttempt = 0;
       const reader = resp.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buf = '';
@@ -164,18 +205,18 @@ function startGatewayRealtimeListener(): void {
             else if (rawLine.startsWith('id:')) evId = rawLine.slice(3).trim();
             else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim());
           }
-          if (evId && Number(evId) > gwLastSeq) {
-            gwLastSeq = Number(evId);
+          if (evId && Number(evId) > state.gwLastSeq) {
+            state.gwLastSeq = Number(evId);
           }
           if (evName === 'crm' && dataLines.length > 0) {
             try {
               const parsed = JSON.parse(dataLines.join('\n')) as CrmRealtimeEvent & { seq?: number };
               if (parsed && typeof parsed === 'object') {
-                if (typeof parsed.seq === 'number' && parsed.seq > gwLastSeq) {
-                  gwLastSeq = parsed.seq;
+                if (typeof parsed.seq === 'number' && parsed.seq > state.gwLastSeq) {
+                  state.gwLastSeq = parsed.seq;
                 }
-                if (parsed.instanceId !== PROCESS_INSTANCE_ID) {
-                  emitter.emit('crm_event', parsed);
+                if (parsed.instanceId !== state.instanceId) {
+                  state.emitter.emit('crm_event', parsed);
                 }
               }
             } catch {
@@ -184,8 +225,8 @@ function startGatewayRealtimeListener(): void {
           } else if (evName === 'ready' && dataLines.length > 0) {
             try {
               const readyObj = JSON.parse(dataLines.join('\n'));
-              if (typeof readyObj?.latestSeq === 'number' && readyObj.latestSeq > gwLastSeq) {
-                gwLastSeq = readyObj.latestSeq;
+              if (typeof readyObj?.latestSeq === 'number' && readyObj.latestSeq > state.gwLastSeq) {
+                state.gwLastSeq = readyObj.latestSeq;
               }
             } catch {
               // Ignore
@@ -200,29 +241,34 @@ function startGatewayRealtimeListener(): void {
   })();
 }
 
-export function stopPgRealtimeListener(): void {
-  gwListenActive = false;
-  if (gwListenRetryTimer) {
-    clearTimeout(gwListenRetryTimer);
-    gwListenRetryTimer = null;
+function stopDirectPgListenerOnly(state: GlobalRealtimeState): void {
+  state.pgListenActive = false;
+  state.lastListenConnStr = '';
+  if (state.pgListenRetryTimer) {
+    clearTimeout(state.pgListenRetryTimer);
+    state.pgListenRetryTimer = null;
   }
-  if (gwListenAbort) {
-    try { gwListenAbort.abort(); } catch {}
-    gwListenAbort = null;
+  if (state.pgListenClient) {
+    try { void state.pgListenClient.end().catch(() => undefined); } catch {}
+    state.pgListenClient = null;
   }
-  gwLastSeq = 0;
-  gwRetryAttempt = 0;
+}
 
-  pgListenActive = false;
-  lastListenConnStr = '';
-  if (pgListenRetryTimer) {
-    clearTimeout(pgListenRetryTimer);
-    pgListenRetryTimer = null;
+export function stopPgRealtimeListener(): void {
+  const state = getRealtimeState();
+  state.gwListenActive = false;
+  if (state.gwListenRetryTimer) {
+    clearTimeout(state.gwListenRetryTimer);
+    state.gwListenRetryTimer = null;
   }
-  if (pgListenClient) {
-    try { void pgListenClient.end().catch(() => undefined); } catch {}
-    pgListenClient = null;
+  if (state.gwListenAbort) {
+    try { state.gwListenAbort.abort(); } catch {}
+    state.gwListenAbort = null;
   }
+  state.gwLastSeq = 0;
+  state.gwRetryAttempt = 0;
+
+  stopDirectPgListenerOnly(state);
 }
 
 export function ensurePgRealtimeListener(connectionString?: string): void {
@@ -231,49 +277,55 @@ export function ensurePgRealtimeListener(connectionString?: string): void {
     return;
   }
 
+  const state = getRealtimeState();
+  if (!isDirectPgListenAllowed(connectionString)) {
+    stopDirectPgListenerOnly(state);
+    return;
+  }
+
   const clean = sanitizePostgresConnectionString(connectionString || '');
   if (!clean || !/^postgres(ql)?:\/\//i.test(clean)) return;
-  if (pgListenActive && lastListenConnStr === clean) return;
+  if (state.pgListenActive && state.lastListenConnStr === clean) return;
 
-  lastListenConnStr = clean;
-  if (pgListenRetryTimer) {
-    clearTimeout(pgListenRetryTimer);
-    pgListenRetryTimer = null;
+  state.lastListenConnStr = clean;
+  if (state.pgListenRetryTimer) {
+    clearTimeout(state.pgListenRetryTimer);
+    state.pgListenRetryTimer = null;
   }
-  if (pgListenClient) {
+  if (state.pgListenClient) {
     try {
-      void pgListenClient.end().catch(() => undefined);
+      void state.pgListenClient.end().catch(() => undefined);
     } catch {
       // ignore
     }
-    pgListenClient = null;
+    state.pgListenClient = null;
   }
 
-  pgListenActive = true;
+  state.pgListenActive = true;
   const client = new pg.Client({
     connectionString: clean,
     ssl: shouldUseSsl(clean) ? { rejectUnauthorized: false } : undefined,
     connectionTimeoutMillis: 15000
   });
-  pgListenClient = client;
+  state.pgListenClient = client;
 
   const scheduleRetry = () => {
-    pgListenActive = false;
-    if (pgListenClient === client) {
-      pgListenClient = null;
+    state.pgListenActive = false;
+    if (state.pgListenClient === client) {
+      state.pgListenClient = null;
     }
     try {
       void client.end().catch(() => undefined);
     } catch {
       // ignore
     }
-    if (!pgListenRetryTimer && lastListenConnStr) {
-      pgListenRetryTimer = setTimeout(() => {
-        pgListenRetryTimer = null;
-        ensurePgRealtimeListener(lastListenConnStr);
+    if (!state.pgListenRetryTimer && state.lastListenConnStr && isDirectPgListenAllowed(state.lastListenConnStr)) {
+      state.pgListenRetryTimer = setTimeout(() => {
+        state.pgListenRetryTimer = null;
+        ensurePgRealtimeListener(state.lastListenConnStr);
       }, 5000);
-      if (typeof pgListenRetryTimer.unref === 'function') {
-        pgListenRetryTimer.unref();
+      if (typeof state.pgListenRetryTimer.unref === 'function') {
+        state.pgListenRetryTimer.unref();
       }
     }
   };
@@ -283,8 +335,8 @@ export function ensurePgRealtimeListener(connectionString?: string): void {
     try {
       const parsed = JSON.parse(msg.payload) as CrmRealtimeEvent;
       if (!parsed || typeof parsed !== 'object') return;
-      if (parsed.instanceId === PROCESS_INSTANCE_ID) return;
-      emitter.emit('crm_event', parsed);
+      if (parsed.instanceId === state.instanceId) return;
+      state.emitter.emit('crm_event', parsed);
     } catch {
       // Ignore malformed payload
     }

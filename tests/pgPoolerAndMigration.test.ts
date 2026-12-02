@@ -3,14 +3,20 @@ import assert from 'node:assert/strict';
 import {
   AUDIT_AND_HEALTH_MIGRATIONS,
   buildPgPoolConfig,
+  closePool,
   createPgExecutor,
+  getPool,
+  getPoolMetrics,
   type DbClient,
   type DbExecutor,
   type QueryResult,
   type QueryResultRow,
+  resetPoolForReconfig,
   sanitizePostgresConnectionString,
   shouldUseSsl
 } from '../backend/db';
+import { ensurePgRealtimeListener, isDirectPgListenAllowed } from '../backend/realtime';
+import eventsHandler from '../api/events';
 import {
   EXPECTED_MIGRATION_IDS,
   parseSchemaManifestFromSql
@@ -48,7 +54,7 @@ test('buildPgPoolConfig never emits unsupported startup parameter statement_time
     assert.equal(cfg.lock_timeout, undefined);
     assert.equal(cfg.idle_in_transaction_session_timeout, undefined);
     assert.equal(cfg.query_timeout, 22000);
-    assert.equal(cfg.max, 2);
+    assert.equal(cfg.max, 3);
     assert.equal(cfg.idleTimeoutMillis, 5000);
     assert.equal(cfg.allowExitOnIdle, true);
     assert.deepEqual(cfg.ssl, { rejectUnauthorized: false });
@@ -390,4 +396,84 @@ test('RG_ENCRYPTION_KEY fallback decryption and reencryptStoredSecrets preserve 
     else process.env.DATABASE_URL = prevDbUrl;
   }
 });
+
+test('Singleton globalThis pool reuses one Pool across repeated calls and exposes secret-free diagnostics', async () => {
+  const prevDbUrl = process.env.DATABASE_URL;
+  const prevVercel = process.env.VERCEL;
+  const prevPoolMax = process.env.PG_POOL_MAX;
+  const prevQueryTimeout = process.env.PG_QUERY_TIMEOUT_MS;
+  try {
+    await resetPoolForReconfig('postgresql://user:supersecretpass@ep-demo-pooler.us-east-1.aws.neon.tech/rentcrm?sslmode=require');
+    process.env.VERCEL = '1';
+    delete process.env.PG_POOL_MAX;
+    delete process.env.PG_QUERY_TIMEOUT_MS;
+
+    const p1 = getPool();
+    const p2 = getPool();
+    assert.equal(p1, p2, 'Repeated getPool() calls in same runtime must return the exact same globalThis singleton Pool');
+
+    const exec1 = createPgExecutor();
+    const exec2 = createPgExecutor();
+    assert.equal(exec1, exec2, 'Repeated createPgExecutor() calls must return the shared singleton executor');
+
+    const metrics = getPoolMetrics();
+    assert.equal(metrics.initialized, true);
+    assert.equal(metrics.maxPoolSize, 3);
+    assert.equal(metrics.queryTimeoutMs, 30000);
+    assert.equal(metrics.poolerDetected, true);
+    assert.equal(metrics.serverlessMode, true);
+    assert.ok(metrics.poolCreatedCount >= 1);
+    const serialized = JSON.stringify(metrics);
+    assert.equal(serialized.includes('supersecretpass'), false, 'Pool metrics must never expose passwords or DATABASE_URL');
+    assert.equal(serialized.includes('ep-demo-pooler'), false, 'Pool metrics must never expose raw DB host');
+
+    await closePool();
+  } finally {
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDbUrl;
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevPoolMax === undefined) delete process.env.PG_POOL_MAX;
+    else process.env.PG_POOL_MAX = prevPoolMax;
+    if (prevQueryTimeout === undefined) delete process.env.PG_QUERY_TIMEOUT_MS;
+    else process.env.PG_QUERY_TIMEOUT_MS = prevQueryTimeout;
+    await resetPoolForReconfig();
+  }
+});
+
+test('isDirectPgListenAllowed blocks dedicated pg.Client LISTEN in Vercel Serverless and PgBouncer Pooler URLs', () => {
+  const prevVercel = process.env.VERCEL;
+  const prevForce = process.env.PG_LISTEN_FORCE;
+  try {
+    delete process.env.PG_LISTEN_FORCE;
+    process.env.VERCEL = '1';
+    assert.equal(
+      isDirectPgListenAllowed('postgresql://u:p@db.example.com:5432/rentcrm?sslmode=require'),
+      false,
+      'Must block dedicated pg.Client LISTEN in Vercel Serverless'
+    );
+
+    delete process.env.VERCEL;
+    assert.equal(
+      isDirectPgListenAllowed('postgresql://u:p@ep-demo-pooler.us-east-1.aws.neon.tech/rentcrm?sslmode=require'),
+      false,
+      'Must block dedicated pg.Client LISTEN on PgBouncer/Neon -pooler endpoints'
+    );
+    assert.equal(
+      isDirectPgListenAllowed('postgresql://u:p@ep-demo.us-east-1.aws.neon.tech/rentcrm?sslmode=require'),
+      true,
+      'Direct persistent Node runtime without pooler may use LISTEN'
+    );
+    // Calling ensurePgRealtimeListener in Serverless must be a safe no-op without allocating a Client
+    process.env.VERCEL = '1';
+    ensurePgRealtimeListener('postgresql://u:p@ep-demo-pooler.us-east-1.aws.neon.tech/rentcrm?sslmode=require');
+    assert.equal(typeof eventsHandler, 'function');
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevForce === undefined) delete process.env.PG_LISTEN_FORCE;
+    else process.env.PG_LISTEN_FORCE = prevForce;
+  }
+});
+
 

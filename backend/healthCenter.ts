@@ -756,7 +756,19 @@ async function collectDatabaseHealth(executor: DbExecutor) {
         };
       });
 
-      lastConnectionError = recentErrors.find((e) => /connect|timeout|pool|DATABASE|25P02|sql/i.test(`${e.context} ${e.message}`)) || null;
+      lastConnectionError =
+        recentErrors.find((e) => /connect|timeout|pool|max_client_conn|DATABASE|25P02|sql/i.test(`${e.context} ${e.message}`)) ||
+        (poolMetrics.lastPoolError
+          ? {
+              id: 'POOL_LAST_ERR',
+              context: 'pg_pool',
+              action: 'pool_connection',
+              category: 'connection',
+              message: poolMetrics.lastPoolError,
+              stack: '',
+              createdAt: poolMetrics.lastPoolErrorAt || ''
+            }
+          : null);
       const prevCleanRaw = prevOkQ.rows?.[0]?.finished_at;
       const prevCleanMs = prevCleanRaw ? new Date(prevCleanRaw).getTime() : 0;
       if (!lastSuccessAt && prevCleanRaw) {
@@ -834,13 +846,15 @@ async function collectDatabaseHealth(executor: DbExecutor) {
   } else if (
     activityStats.idleInTransaction > 2 ||
     poolMetrics.waitingCount > 0 ||
+    poolMetrics.connectionAcquisitionTimeouts > 0 ||
     dbStats.deadlocks > 0 ||
     activeTxErrors > 0 ||
     latencyMs > 2500
   ) {
-    status = latencyMs > 5000 || dbStats.deadlocks > 0 ? 'critical' : 'warning';
+    status = latencyMs > 5000 || dbStats.deadlocks > 0 || poolMetrics.connectionAcquisitionTimeouts > 0 ? 'critical' : 'warning';
   } else if (
     active24hCount > 0 ||
+    poolMetrics.poolErrorsCount > 0 ||
     latencyMs > 800 ||
     dbStats.cacheHitRatioPct < 90 ||
     queryErrors.length > 0 ||
@@ -855,16 +869,20 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     : (recentUnresolvedErrors[0] || null);
   const errorCategory = !connected
     ? 'connection'
-    : (activeTxErrors > 0
-      ? 'transaction'
-      : (queryErrors.length > 0 ? 'query' : (active24hCount > 0 ? 'runtime' : 'none')));
+    : (poolMetrics.connectionAcquisitionTimeouts > 0
+      ? 'connection'
+      : (activeTxErrors > 0
+        ? 'transaction'
+        : (queryErrors.length > 0 ? 'query' : (active24hCount > 0 || poolMetrics.poolErrorsCount > 0 ? 'runtime' : 'none'))));
   const recommendedAction = !connected
     ? 'تحقق من متغير DATABASE_URL واتصال خادم Neon PostgreSQL.'
-    : (activeTxErrors > 0
-      ? 'راجع سجل أخطاء المعاملات (25P02 / Deadlock) وأعد تشغيل الاستعلام المتأثر.'
-      : (active24hCount > 0
-        ? 'تم رصد أخطاء حديثة في الخادم بعد آخر فحص؛ راجع أحدث السجلات أسفل البطاقة.'
-        : ''));
+    : (poolMetrics.connectionAcquisitionTimeouts > 0
+      ? 'تم رصد انتهاء مهلة الحصول على اتصال من Pool (أو max_client_conn)؛ تحقق من PG_POOL_MAX وتفادي الاتصالات المعلقة.'
+      : (activeTxErrors > 0
+        ? 'راجع سجل أخطاء المعاملات (25P02 / Deadlock) وأعد تشغيل الاستعلام المتأثر.'
+        : (active24hCount > 0
+          ? 'تم رصد أخطاء حديثة في الخادم بعد آخر فحص؛ راجع أحدث السجلات أسفل البطاقة.'
+          : '')));
 
   return {
     status,
@@ -892,7 +910,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     latestFailure,
     errorCategory,
     affectedComponent: 'neon_postgresql',
-    errorCount: active24hCount + queryErrors.length + (probeError ? 1 : 0),
+    errorCount: active24hCount + queryErrors.length + poolMetrics.connectionAcquisitionTimeouts + (probeError ? 1 : 0),
     recommendedAction,
     repairHistory: []
   };

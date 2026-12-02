@@ -9766,7 +9766,7 @@
               dbName: 'localStorage',
               probeError: 'المتصفح يعمل حالياً في وضع المعاينة المحلية؛ قم بضبط DATABASE_URL على الخادم لفحص Neon PostgreSQL الفعلي.',
               queryErrors: [],
-              pool: { initialized: false, configured: false, totalCount: 0, idleCount: 0, waitingCount: 0, maxPoolSize: 0 },
+              pool: { initialized: false, configured: false, totalCount: 0, idleCount: 0, waitingCount: 0, activeQueries: 0, activeTransactions: 0, totalQueriesExecuted: 0, maxPoolSize: 0, queryTimeoutMs: 30000, poolCreatedCount: 0, poolErrorsCount: 0, lastPoolError: '', connectionAcquisitionTimeouts: 0, poolerDetected: false, serverlessMode: false },
               connections: { maxConnections: 0, total: 0, active: 0, idle: 0, idleInTransaction: 0, waiting: 0, longestQueryMs: 0 },
               databaseStats: { commits: 0, rollbacks: 0, deadlocks: 0, cacheHitRatioPct: 0, dbSizeBytes: 0, dbSizeMb: 0 },
               pgStatStatementsAvailable: false,
@@ -9930,7 +9930,7 @@
             sections: hcSections,
             errorDigest: { active: [], historical: [], resolved: [], counts: { active: 0, historical: 0, resolved: 0 } },
             settings: normHcSet,
-            poolSnapshot: { initialized: false, configured: false, totalCount: 0, idleCount: 0, waitingCount: 0, maxPoolSize: 0 }
+            poolSnapshot: { initialized: false, configured: false, totalCount: 0, idleCount: 0, waitingCount: 0, activeQueries: 0, activeTransactions: 0, totalQueriesExecuted: 0, maxPoolSize: 0, queryTimeoutMs: 30000, poolCreatedCount: 0, poolErrorsCount: 0, lastPoolError: '', connectionAcquisitionTimeouts: 0, poolerDetected: false, serverlessMode: false }
           },
           error: null
         };

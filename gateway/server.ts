@@ -260,7 +260,7 @@ export function createGatewayServer(options: GatewayServerOptions = {}) {
     }
 
     const client = new Client({
-      connectionString: pgConnStr,
+      connectionString: sanitizePostgresConnectionString(pgConnStr),
       ssl: pgSsl,
       connectionTimeoutMillis: 10_000
     });

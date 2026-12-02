@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -35,9 +36,79 @@ export interface DbExecutor extends DbClient {
   withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T>;
 }
 
-let cachedPool: pg.Pool | null = null;
-let schemaInitialized = false;
-let schemaInitPromise: Promise<void> | null = null;
+interface GlobalPgPoolState {
+  pool: pg.Pool | null;
+  poolConnKey: string;
+  executor: DbExecutor | null;
+  schemaInitialized: boolean;
+  schemaInitPromise: Promise<void> | null;
+  poolCreatedCount: number;
+  activeQueries: number;
+  activeTransactions: number;
+  totalQueriesExecuted: number;
+  poolErrorsCount: number;
+  lastPoolError: string;
+  lastPoolErrorAt: string;
+  connectionAcquisitionTimeouts: number;
+  lastAcquisitionTimeoutAt: string;
+  lastQueryAt: string;
+}
+
+const PG_POOL_SINGLETON_SYMBOL = Symbol.for('rental_gate.pg_pool_singleton_v1');
+
+function getPgSingletonState(): GlobalPgPoolState {
+  const g = globalThis as Record<PropertyKey, any>;
+  if (!g[PG_POOL_SINGLETON_SYMBOL]) {
+    g[PG_POOL_SINGLETON_SYMBOL] = {
+      pool: null,
+      poolConnKey: '',
+      executor: null,
+      schemaInitialized: false,
+      schemaInitPromise: null,
+      poolCreatedCount: 0,
+      activeQueries: 0,
+      activeTransactions: 0,
+      totalQueriesExecuted: 0,
+      poolErrorsCount: 0,
+      lastPoolError: '',
+      lastPoolErrorAt: '',
+      connectionAcquisitionTimeouts: 0,
+      lastAcquisitionTimeoutAt: '',
+      lastQueryAt: ''
+    } satisfies GlobalPgPoolState;
+  }
+  return g[PG_POOL_SINGLETON_SYMBOL] as GlobalPgPoolState;
+}
+
+function hashConnectionKey(connectionString: string): string {
+  if (!connectionString) return '';
+  return crypto.createHash('sha256').update(connectionString, 'utf8').digest('hex').slice(0, 16);
+}
+
+function redactPgErrorMessage(raw: unknown): string {
+  return String(raw instanceof Error ? raw.message : raw || 'UNKNOWN_PG_ERROR')
+    .replace(/postgres(?:ql)?:\/\/[^\s'"`]+/gi, 'postgresql://***REDACTED***')
+    .slice(0, 220);
+}
+
+function recordPgPoolError(state: GlobalPgPoolState, err: any, phase: 'idle' | 'connect' | 'query'): void {
+  const msg = redactPgErrorMessage(err);
+  const code = String(err?.code || '');
+  const nowIso = new Date().toISOString();
+  state.poolErrorsCount += 1;
+  state.lastPoolError = msg;
+  state.lastPoolErrorAt = nowIso;
+
+  const isAcqTimeout =
+    phase === 'connect' ||
+    /max_client_conn|too many clients|connection timeout|timeout exceeded when trying to connect|ETIMEDOUT|53300/i.test(
+      `${msg} ${code}`
+    );
+  if (isAcqTimeout) {
+    state.connectionAcquisitionTimeouts += 1;
+    state.lastAcquisitionTimeoutAt = nowIso;
+  }
+}
 
 export type DatabaseTransportMode = 'pg' | 'gateway' | 'none';
 
@@ -128,28 +199,45 @@ export interface BuildPoolConfigOptions {
   queryTimeoutMs?: number;
 }
 
+function parsePositiveIntEnv(...keys: string[]): number | undefined {
+  for (const k of keys) {
+    const raw = process.env[k];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const n = Math.floor(Number(raw));
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return undefined;
+}
+
+function isServerlessRuntime(): boolean {
+  return process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+}
+
+function isPoolerConnectionString(connectionString: string): boolean {
+  return /(?:-pooler\.|pgbouncer=true|pooler\.)/i.test(String(connectionString || ''));
+}
+
 export function buildPgPoolConfig(
   connectionString: string,
   opts: BuildPoolConfigOptions = {}
 ): pg.PoolConfig {
   const sanitized = sanitizePostgresConnectionString(connectionString);
-  const isServerless =
-    opts.isServerless ??
-    (process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME));
+  const isServerless = opts.isServerless ?? isServerlessRuntime();
 
-  const defaultMax = isServerless ? 2 : 10;
+  const defaultMax = isServerless ? 3 : 10;
+  const envMax = parsePositiveIntEnv('PG_POOL_MAX');
   const max =
     opts.maxPoolSize ??
-    (Number(process.env.PG_POOL_MAX || defaultMax) || defaultMax);
+    Math.max(1, Math.min(25, envMax ?? defaultMax));
+  const defaultIdle = isServerless ? 5000 : 20000;
   const idleTimeoutMillis =
-    opts.idleTimeoutMillis ?? (isServerless ? 5000 : 20000);
+    opts.idleTimeoutMillis ?? (parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? defaultIdle);
   const connectionTimeoutMillis =
-    opts.connectionTimeoutMillis ?? 10000;
+    opts.connectionTimeoutMillis ?? (parsePositiveIntEnv('PG_CONN_TIMEOUT_MS') ?? 10000);
   // Use client-side query_timeout (never startup parameter statement_timeout) for pooler compatibility (Neon, Supabase, PgBouncer)
   const query_timeout =
     opts.queryTimeoutMs ??
-    (Number(process.env.PG_QUERY_TIMEOUT_MS || process.env.PG_STATEMENT_TIMEOUT_MS || (isServerless ? 25000 : 30000)) ||
-      (isServerless ? 25000 : 30000));
+    (parsePositiveIntEnv('PG_QUERY_TIMEOUT_MS', 'PG_STATEMENT_TIMEOUT_MS') ?? 30000);
 
   return {
     connectionString: sanitized,
@@ -167,6 +255,17 @@ export async function testDatabaseConnection(connectionString: string): Promise<
   if (!clean || !/^postgres(ql)?:\/\//i.test(clean)) {
     throw new Error('VALIDATION_ERROR: صيغة رابط قاعدة بيانات PostgreSQL/Neon غير صالحة (يجب أن يبدأ بـ postgresql://).');
   }
+  const state = getPgSingletonState();
+  const cleanKey = hashConnectionKey(clean);
+  if (state.pool && state.poolConnKey === cleanKey) {
+    try {
+      await state.pool.query('SELECT 1 AS ok');
+      return { ok: true };
+    } catch (err: any) {
+      recordPgPoolError(state, err, 'query');
+      throw new Error(`DATABASE_CONNECTION_ERROR: تعذر الاتصال بقاعدة بيانات PostgreSQL (${redactPgErrorMessage(err).slice(0, 180)}).`);
+    }
+  }
   const testPool = new Pool(
     buildPgPoolConfig(clean, {
       maxPoolSize: 1,
@@ -175,24 +274,35 @@ export async function testDatabaseConnection(connectionString: string): Promise<
       queryTimeoutMs: 8000
     })
   );
+  testPool.on('error', () => {
+    // Prevent unhandled EventEmitter errors on temporary probe pools
+  });
   try {
     await testPool.query('SELECT 1 AS ok');
     return { ok: true };
   } catch (err: any) {
-    throw new Error(`DATABASE_CONNECTION_ERROR: تعذر الاتصال بقاعدة بيانات PostgreSQL (${String(err?.message || 'CONNECTION_FAILED').slice(0, 180)}).`);
+    throw new Error(`DATABASE_CONNECTION_ERROR: تعذر الاتصال بقاعدة بيانات PostgreSQL (${redactPgErrorMessage(err).slice(0, 180)}).`);
   } finally {
     await testPool.end().catch(() => undefined);
   }
 }
 
-export async function resetPoolForReconfig(nextDatabaseUrl?: string): Promise<void> {
-  if (cachedPool) {
-    const oldPool = cachedPool;
-    cachedPool = null;
+export async function closePool(): Promise<void> {
+  const state = getPgSingletonState();
+  if (state.pool) {
+    const oldPool = state.pool;
+    state.pool = null;
+    state.poolConnKey = '';
+    state.executor = null;
     await oldPool.end().catch(() => undefined);
   }
-  schemaInitialized = false;
-  schemaInitPromise = null;
+}
+
+export async function resetPoolForReconfig(nextDatabaseUrl?: string): Promise<void> {
+  const state = getPgSingletonState();
+  await closePool();
+  state.schemaInitialized = false;
+  state.schemaInitPromise = null;
   if (nextDatabaseUrl !== undefined) {
     const clean = sanitizePostgresConnectionString(nextDatabaseUrl);
     FIXED_SERVER_CONFIG.databaseUrl = clean;
@@ -202,53 +312,109 @@ export async function resetPoolForReconfig(nextDatabaseUrl?: string): Promise<vo
 }
 
 export function getPool(): pg.Pool {
-  if (cachedPool) return cachedPool;
+  const state = getPgSingletonState();
   const connectionString = getDatabaseUrl();
   if (!connectionString) {
     throw new Error('DATABASE_UNCONFIGURED: متغير DATABASE_URL غير مضبوط في بيئة الخادم.');
   }
+  const nextKey = hashConnectionKey(connectionString);
+  if (state.pool && state.poolConnKey === nextKey && !(state.pool as any).ending) {
+    return state.pool;
+  }
+  if (state.pool) {
+    const stalePool = state.pool;
+    state.pool = null;
+    state.poolConnKey = '';
+    void stalePool.end().catch(() => undefined);
+  }
   const pool = new Pool(buildPgPoolConfig(connectionString));
+  state.poolCreatedCount += 1;
   pool.on('error', (err) => {
-    console.error('PostgreSQL pool idle error:', err?.message || err);
-    if (cachedPool === pool) {
-      cachedPool = null;
-      void pool.end().catch(() => undefined);
+    recordPgPoolError(state, err, 'idle');
+    console.error('PostgreSQL pool idle error:', redactPgErrorMessage(err));
+    // pg.Pool automatically evicts the failed idle client; only clear singleton if pool is ending
+    if (state.pool === pool && (pool as any).ending) {
+      state.pool = null;
+      state.poolConnKey = '';
     }
   });
-  cachedPool = pool;
-  return cachedPool;
+  state.pool = pool;
+  state.poolConnKey = nextKey;
+  return state.pool;
 }
 
-export function getPoolMetrics(): {
+export interface PoolMetricsSnapshot {
   initialized: boolean;
   configured: boolean;
   totalCount: number;
   idleCount: number;
   waitingCount: number;
+  activeQueries: number;
+  activeTransactions: number;
+  totalQueriesExecuted: number;
   maxPoolSize: number;
-} {
+  queryTimeoutMs: number;
+  poolCreatedCount: number;
+  poolErrorsCount: number;
+  lastPoolError: string;
+  lastPoolErrorAt: string;
+  connectionAcquisitionTimeouts: number;
+  lastAcquisitionTimeoutAt: string;
+  poolerDetected: boolean;
+  serverlessMode: boolean;
+  concurrencyFormulaNote: string;
+}
+
+export function getPoolMetrics(): PoolMetricsSnapshot {
+  const state = getPgSingletonState();
+  const serverlessMode = isServerlessRuntime();
+  const defaultMax = serverlessMode ? 3 : 10;
+  const maxPoolSize = Math.max(1, Math.min(25, parsePositiveIntEnv('PG_POOL_MAX') ?? defaultMax));
+  const queryTimeoutMs = parsePositiveIntEnv('PG_QUERY_TIMEOUT_MS', 'PG_STATEMENT_TIMEOUT_MS') ?? 30000;
+  const poolerDetected = isPoolerConnectionString(getDatabaseUrl());
+  const concurrencyFormulaNote =
+    `PG_POOL_MAX=${maxPoolSize} لكل مثيل Runtime؛ الحد الفعلي للاتصالات المتزامنة يساوي (عدد مثيلات Vercel النشطة × PG_POOL_MAX) + هامش للعمليات الخلفية والإدارية.`;
+
   if (getDatabaseTransportMode() === 'gateway') {
-    return getGatewayPoolMetricsSnapshot();
-  }
-  const isServerless = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
-  const maxPoolSize = Number(process.env.PG_POOL_MAX || (isServerless ? 2 : 10)) || (isServerless ? 2 : 10);
-  if (!cachedPool) {
+    const gw = getGatewayPoolMetricsSnapshot();
     return {
-      initialized: false,
-      configured: isDatabaseConfigured(),
-      totalCount: 0,
-      idleCount: 0,
-      waitingCount: 0,
-      maxPoolSize
+      ...gw,
+      activeQueries: 0,
+      activeTransactions: 0,
+      totalQueriesExecuted: 0,
+      queryTimeoutMs,
+      poolCreatedCount: gw.initialized ? 1 : 0,
+      poolErrorsCount: 0,
+      lastPoolError: '',
+      lastPoolErrorAt: '',
+      connectionAcquisitionTimeouts: 0,
+      lastAcquisitionTimeoutAt: '',
+      poolerDetected: false,
+      serverlessMode,
+      concurrencyFormulaNote
     };
   }
+  const pool = state.pool;
   return {
-    initialized: true,
+    initialized: Boolean(pool),
     configured: isDatabaseConfigured(),
-    totalCount: Number((cachedPool as any).totalCount ?? 0),
-    idleCount: Number((cachedPool as any).idleCount ?? 0),
-    waitingCount: Number((cachedPool as any).waitingCount ?? 0),
-    maxPoolSize
+    totalCount: pool ? Number((pool as any).totalCount ?? 0) : 0,
+    idleCount: pool ? Number((pool as any).idleCount ?? 0) : 0,
+    waitingCount: pool ? Number((pool as any).waitingCount ?? 0) : 0,
+    activeQueries: state.activeQueries,
+    activeTransactions: state.activeTransactions,
+    totalQueriesExecuted: state.totalQueriesExecuted,
+    maxPoolSize,
+    queryTimeoutMs,
+    poolCreatedCount: state.poolCreatedCount,
+    poolErrorsCount: state.poolErrorsCount,
+    lastPoolError: state.lastPoolError,
+    lastPoolErrorAt: state.lastPoolErrorAt,
+    connectionAcquisitionTimeouts: state.connectionAcquisitionTimeouts,
+    lastAcquisitionTimeoutAt: state.lastAcquisitionTimeoutAt,
+    poolerDetected,
+    serverlessMode,
+    concurrencyFormulaNote
   };
 }
 
@@ -294,18 +460,46 @@ export async function runWithSavepoint<T>(
   }
 }
 
-export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
-  if (!poolInstance && getDatabaseTransportMode() === 'gateway') {
-    return createGatewayExecutor();
-  }
-  const pool = poolInstance || getPool();
+function createExecutorFromPoolResolver(
+  resolvePool: () => pg.Pool,
+  telemetryState: GlobalPgPoolState | null
+): DbExecutor {
   return {
     async query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
-      const res = await pool.query<T>(text, params);
-      return { rows: res.rows, rowCount: res.rowCount };
+      const pool = resolvePool();
+      if (telemetryState) {
+        telemetryState.activeQueries += 1;
+        telemetryState.totalQueriesExecuted += 1;
+        telemetryState.lastQueryAt = new Date().toISOString();
+      }
+      try {
+        const res = await pool.query<T>(text, params);
+        return { rows: res.rows, rowCount: res.rowCount };
+      } catch (err: any) {
+        if (telemetryState) {
+          recordPgPoolError(telemetryState, err, 'query');
+        }
+        throw err;
+      } finally {
+        if (telemetryState) {
+          telemetryState.activeQueries = Math.max(0, telemetryState.activeQueries - 1);
+        }
+      }
     },
     async withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T> {
-      const client = await pool.connect();
+      const pool = resolvePool();
+      let client: pg.PoolClient;
+      try {
+        client = await pool.connect();
+      } catch (connErr: any) {
+        if (telemetryState) {
+          recordPgPoolError(telemetryState, connErr, 'connect');
+        }
+        throw connErr;
+      }
+      if (telemetryState) {
+        telemetryState.activeTransactions += 1;
+      }
       let inTx = false;
       let txAborted = false;
       let releaseErr: Error | undefined;
@@ -318,6 +512,11 @@ export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
             if (txAborted && !control) {
               throw new Error('TRANSACTION_ABORTED: لا يمكن تنفيذ استعلام بعد فشل استعلام سابق داخل نفس المعاملة؛ تم إيقاف المعاملة لتنفيذ ROLLBACK.');
             }
+            if (telemetryState) {
+              telemetryState.activeQueries += 1;
+              telemetryState.totalQueriesExecuted += 1;
+              telemetryState.lastQueryAt = new Date().toISOString();
+            }
             try {
               const res = await client.query<R>(text, params);
               if (/^\s*ROLLBACK\s+TO\s+SAVEPOINT\b/i.test(String(text || ''))) {
@@ -328,8 +527,15 @@ export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
               const isSpAttemptOutsideTx = /^\s*SAVEPOINT\b/i.test(String(text || '')) && String(qErr?.code || '') === '25P01';
               if (!isSpAttemptOutsideTx && !/^\s*(SAVEPOINT|RELEASE\s+SAVEPOINT)\b/i.test(String(text || ''))) {
                 txAborted = true;
+                if (telemetryState) {
+                  recordPgPoolError(telemetryState, qErr, 'query');
+                }
               }
               throw qErr;
+            } finally {
+              if (telemetryState) {
+                telemetryState.activeQueries = Math.max(0, telemetryState.activeQueries - 1);
+              }
             }
           }
         };
@@ -353,10 +559,29 @@ export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
         }
         throw err;
       } finally {
+        if (telemetryState) {
+          telemetryState.activeTransactions = Math.max(0, telemetryState.activeTransactions - 1);
+        }
         client.release(releaseErr);
       }
     }
   };
+}
+
+export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
+  if (!poolInstance && getDatabaseTransportMode() === 'gateway') {
+    return createGatewayExecutor();
+  }
+  if (poolInstance) {
+    return createExecutorFromPoolResolver(() => poolInstance, null);
+  }
+  const state = getPgSingletonState();
+  // Ensure the singleton pool is initialized lazily/shared across the runtime
+  getPool();
+  if (!state.executor) {
+    state.executor = createExecutorFromPoolResolver(() => getPool(), state);
+  }
+  return state.executor;
 }
 
 export function ensureDbExecutor(executor: DbClient | DbExecutor | null | undefined): DbExecutor {
@@ -2058,10 +2283,11 @@ export async function ensureSchemaInitialized(executor: DbExecutor): Promise<voi
     return;
   }
 
-  if (schemaInitialized) return;
-  if (schemaInitPromise) return schemaInitPromise;
+  const state = getPgSingletonState();
+  if (state.schemaInitialized) return;
+  if (state.schemaInitPromise) return state.schemaInitPromise;
 
-  schemaInitPromise = (async () => {
+  state.schemaInitPromise = (async () => {
     try {
       const check = await safeExec.query<{ reg: string | null; all_ok?: boolean }>(
         `SELECT
@@ -2090,13 +2316,13 @@ export async function ensureSchemaInitialized(executor: DbExecutor): Promise<voi
       await runAuditAndHealthMigrations(safeExec);
       await ensureNotificationsSchemaAndIndexes(safeExec);
       await runLifecycleAndNationalIdMaintenance(safeExec);
-      schemaInitialized = true;
+      state.schemaInitialized = true;
     } finally {
-      schemaInitPromise = null;
+      state.schemaInitPromise = null;
     }
   })();
 
-  return schemaInitPromise;
+  return state.schemaInitPromise;
 }
 
 const NEVER_EXCLUDED_LIFECYCLE = new Set([
@@ -2702,8 +2928,9 @@ export async function recalculateReservationExtensionCounts(
 }
 
 export function resetSchemaInitFlagForTesting(): void {
-  schemaInitialized = false;
-  schemaInitPromise = null;
+  const state = getPgSingletonState();
+  state.schemaInitialized = false;
+  state.schemaInitPromise = null;
   resetGatewayClientStateForTesting();
 }
 

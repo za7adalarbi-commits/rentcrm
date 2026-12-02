@@ -46,11 +46,12 @@ export default async function handler(req: any, res: any) {
   }
 
   let userId = 'sandbox';
+  let sharedPgExec: ReturnType<typeof createPgExecutor> | null = null;
   if (isDatabaseConfigured()) {
     try {
-      const exec = createPgExecutor();
-      await ensureSchemaInitialized(exec);
-      const session = await requireAuth(exec, rawToken);
+      sharedPgExec = createPgExecutor();
+      await ensureSchemaInitialized(sharedPgExec);
+      const session = await requireAuth(sharedPgExec, rawToken);
       userId = session.user.id;
     } catch (err: any) {
       res.status(401).json({
@@ -197,8 +198,53 @@ export default async function handler(req: any, res: any) {
     return;
   }
 
-  if (transport === 'pg') {
+  const isServerless = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+  if (transport === 'pg' && !isServerless) {
     ensurePgRealtimeListener(getDatabaseUrl());
+  }
+
+  if (transport === 'pg' && sharedPgExec) {
+    try {
+      if (sinceSeq > 0) {
+        const missed = await sharedPgExec.query<{
+          seq: string | number;
+          event_type: string;
+          operation: string;
+          actor_id: string;
+          payload: any;
+          created_at: any;
+        }>(
+          `SELECT seq, event_type, operation, actor_id, payload, created_at
+           FROM realtime_events
+           WHERE seq > $1
+           ORDER BY seq ASC
+           LIMIT 20`,
+          [sinceSeq]
+        );
+        for (const r of missed.rows || []) {
+          const seqNum = Number(r.seq || 0) || 0;
+          if (seqNum > lastSeq) lastSeq = seqNum;
+          const payloadObj = r.payload && typeof r.payload === 'object' ? r.payload : {};
+          const evData = {
+            type: (r.event_type || payloadObj.type || 'delta') as any,
+            action: String(payloadObj.action || r.operation || 'delta'),
+            at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || new Date().toISOString()),
+            actorId: String(r.actor_id || payloadObj.actorId || ''),
+            scopes: Array.isArray(payloadObj.scopes) ? payloadObj.scopes : [],
+            version: seqNum
+          };
+          writeSse(`id: ${seqNum}\nevent: crm\ndata: ${JSON.stringify(evData)}\n\n`);
+        }
+      } else {
+        const latestQ = await sharedPgExec.query<{ max_seq: string | number }>(
+          `SELECT COALESCE(MAX(seq), 0) AS max_seq FROM realtime_events`
+        );
+        const maxSeq = Number(latestQ.rows?.[0]?.max_seq || 0) || 0;
+        if (maxSeq > lastSeq) lastSeq = maxSeq;
+      }
+    } catch {
+      // Non-fatal if realtime_events lookup is unavailable
+    }
   }
 
   writeSse(
@@ -214,14 +260,4 @@ export default async function handler(req: any, res: any) {
     writeSse(`${frameId}event: crm\ndata: ${JSON.stringify(ev)}\n\n`);
   });
   cleanupFns.push(unsubscribe);
-
-  const keepAlive = setInterval(() => {
-    if (!closed && !res.writableEnded) {
-      writeSse(`: ping ${Date.now()}\n\n`);
-    }
-  }, 4000);
-  if (typeof keepAlive.unref === 'function') {
-    keepAlive.unref();
-  }
-  cleanupFns.push(() => clearInterval(keepAlive));
 }

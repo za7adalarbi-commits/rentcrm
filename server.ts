@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,9 +9,20 @@ import syncHandler from './api/sync.js';
 import versionHandler from './api/version.js';
 import { requireAuth } from './backend/auth.js';
 import { startAutoSyncWorker, stopAutoSyncWorker } from './backend/autoSyncWorker.js';
-import { createPgExecutor, ensureSchemaInitialized, getDatabaseUrl, isDatabaseConfigured } from './backend/db.js';
-import { ensurePgRealtimeListener, subscribeCrmEvents } from './backend/realtime.js';
+import { closePool, createPgExecutor, ensureSchemaInitialized, getDatabaseUrl, isDatabaseConfigured } from './backend/db.js';
+import { ensurePgRealtimeListener, stopPgRealtimeListener, subscribeCrmEvents } from './backend/realtime.js';
 import { attachAppVersionHeaders } from './backend/versionManifest.js';
+
+if (
+  process.env.VERCEL !== '1' &&
+  !process.env.AWS_LAMBDA_FUNCTION_NAME &&
+  process.env.NODE_ENV !== 'production' &&
+  fs.existsSync(path.resolve(process.cwd(), '.env'))
+) {
+  dotenv.config({ override: true });
+} else {
+  dotenv.config();
+}
 
 const STATIC_GZIP_EXT_MAP: Record<string, string> = {
   '.js': 'application/javascript; charset=utf-8',
@@ -374,7 +385,10 @@ async function startServer() {
 
   const shutdown = () => {
     stopAutoSyncWorker();
-    server.close(() => process.exit(0));
+    stopPgRealtimeListener();
+    void closePool().finally(() => {
+      server.close(() => process.exit(0));
+    });
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
