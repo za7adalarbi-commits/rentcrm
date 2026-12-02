@@ -710,10 +710,169 @@ const INCREMENTAL_EXISTING_DB_MIGRATIONS: string[] = [
     rolled_back_by_name TEXT NOT NULL DEFAULT '',
     actor_id TEXT NOT NULL DEFAULT '',
     actor_name TEXT NOT NULL DEFAULT '',
+    rollback_supported BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
   `ALTER TABLE data_integrity_runs ADD COLUMN IF NOT EXISTS run_mode TEXT NOT NULL DEFAULT 'manual';`,
+  `ALTER TABLE data_integrity_actions ADD COLUMN IF NOT EXISTS rollback_supported BOOLEAN NOT NULL DEFAULT FALSE;`,
   `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS customer_id TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE problems ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE problems ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE problems ADD COLUMN IF NOT EXISTS customer_id TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE problems ADD COLUMN IF NOT EXISTS ticket_type TEXT NOT NULL DEFAULT 'problem';`,
+  `CREATE TABLE IF NOT EXISTS issues (
+    id TEXT PRIMARY KEY,
+    problem_number TEXT NOT NULL UNIQUE,
+    reservation_id TEXT REFERENCES reservations(id) ON DELETE SET NULL,
+    reservation_number TEXT NOT NULL DEFAULT '',
+    customer_name TEXT NOT NULL DEFAULT '',
+    created_by_id TEXT NOT NULL DEFAULT '',
+    created_by_name TEXT NOT NULL DEFAULT '',
+    assigned_employee_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+    assigned_employee_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+    description TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'متوسط',
+    status TEXT NOT NULL DEFAULT 'جديدة',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    customer_id TEXT NOT NULL DEFAULT '',
+    ticket_type TEXT NOT NULL DEFAULT 'problem'
+  );`,
+  `ALTER TABLE issues ADD COLUMN IF NOT EXISTS customer_id TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE issues ADD COLUMN IF NOT EXISTS ticket_type TEXT NOT NULL DEFAULT 'problem';`,
+  `CREATE TABLE IF NOT EXISTS customers (
+    id TEXT PRIMARY KEY,
+    customer_key TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL DEFAULT '',
+    phone TEXT NOT NULL DEFAULT '',
+    country_code TEXT NOT NULL DEFAULT '+966',
+    normalized_phone TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    id_number TEXT NOT NULL DEFAULT '',
+    id_type TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'جديد',
+    status_override BOOLEAN NOT NULL DEFAULT FALSE,
+    assigned_employee_id TEXT NOT NULL DEFAULT '',
+    assigned_employee_name TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source TEXT NOT NULL DEFAULT 'sync',
+    last_contact_at TEXT NOT NULL DEFAULT '',
+    last_contact_ts TIMESTAMPTZ DEFAULT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE TABLE IF NOT EXISTS customer_note_statuses (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT '#3b82f6',
+    sort_order INTEGER NOT NULL DEFAULT 100,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    allow_agent_select BOOLEAN NOT NULL DEFAULT TRUE,
+    is_closed_status BOOLEAN NOT NULL DEFAULT FALSE,
+    created_by_id TEXT NOT NULL DEFAULT '',
+    created_by_name TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE TABLE IF NOT EXISTS customer_notes (
+    id TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    reservation_id TEXT REFERENCES reservations(id) ON DELETE SET NULL,
+    reservation_number TEXT NOT NULL DEFAULT '',
+    note_type TEXT NOT NULL DEFAULT 'ملاحظة',
+    content TEXT NOT NULL DEFAULT '',
+    created_by_id TEXT NOT NULL DEFAULT '',
+    created_by_name TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    problem_id TEXT NOT NULL DEFAULT '',
+    problem_number TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    status_id TEXT NOT NULL DEFAULT '',
+    status_name TEXT NOT NULL DEFAULT 'جديدة',
+    status_color TEXT NOT NULL DEFAULT '#3b82f6',
+    assigned_employee_id TEXT NOT NULL DEFAULT '',
+    assigned_employee_name TEXT NOT NULL DEFAULT '',
+    is_internal BOOLEAN NOT NULL DEFAULT FALSE,
+    is_closed BOOLEAN NOT NULL DEFAULT FALSE,
+    closed_at TIMESTAMPTZ DEFAULT NULL,
+    closed_by_id TEXT NOT NULL DEFAULT '',
+    closed_by_name TEXT NOT NULL DEFAULT '',
+    source_section TEXT NOT NULL DEFAULT 'customers',
+    updated_by_id TEXT NOT NULL DEFAULT '',
+    updated_by_name TEXT NOT NULL DEFAULT '',
+    deleted_at TIMESTAMPTZ DEFAULT NULL,
+    deleted_by_id TEXT NOT NULL DEFAULT '',
+    deleted_by_name TEXT NOT NULL DEFAULT ''
+  );`,
+  `CREATE TABLE IF NOT EXISTS customer_note_attachments (
+    id TEXT PRIMARY KEY,
+    note_id TEXT NOT NULL REFERENCES customer_notes(id) ON DELETE CASCADE,
+    customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    file_name TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    data_url TEXT NOT NULL DEFAULT '',
+    storage_url TEXT NOT NULL DEFAULT '',
+    uploaded_by_id TEXT NOT NULL DEFAULT '',
+    uploaded_by_name TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at TIMESTAMPTZ DEFAULT NULL
+  );`,
+  `CREATE TABLE IF NOT EXISTS customer_note_history (
+    id TEXT PRIMARY KEY,
+    note_id TEXT NOT NULL REFERENCES customer_notes(id) ON DELETE RESTRICT,
+    customer_id TEXT NOT NULL DEFAULT '',
+    action_type TEXT NOT NULL DEFAULT 'update',
+    field_name TEXT NOT NULL DEFAULT '',
+    old_value TEXT NOT NULL DEFAULT '',
+    new_value TEXT NOT NULL DEFAULT '',
+    details TEXT NOT NULL DEFAULT '',
+    source_section TEXT NOT NULL DEFAULT 'customers',
+    actor_id TEXT NOT NULL DEFAULT '',
+    actor_name TEXT NOT NULL DEFAULT '',
+    actor_role TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE TABLE IF NOT EXISTS realtime_events (
+    seq BIGSERIAL PRIMARY KEY,
+    id TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL DEFAULT '',
+    entity_type TEXT NOT NULL DEFAULT '',
+    record_id TEXT NOT NULL DEFAULT '',
+    operation TEXT NOT NULL DEFAULT '',
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    actor_id TEXT NOT NULL DEFAULT '',
+    actor_name TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE TABLE IF NOT EXISTS idempotency_requests (
+    idempotency_key TEXT PRIMARY KEY,
+    action TEXT NOT NULL DEFAULT '',
+    response JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE TABLE IF NOT EXISTS health_center_runs (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'all',
+    overall_status TEXT NOT NULL DEFAULT 'unknown',
+    triggered_by_id TEXT NOT NULL DEFAULT '',
+    triggered_by_name TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    sections_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error_message TEXT NOT NULL DEFAULT '',
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ DEFAULT NULL
+  );`,
   `ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_contact_ts TIMESTAMPTZ DEFAULT NULL;`,
   `ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS source_company_id TEXT NOT NULL DEFAULT '';`,
   `ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS cars_json JSONB NOT NULL DEFAULT '[]'::jsonb;`,
@@ -722,7 +881,22 @@ const INCREMENTAL_EXISTING_DB_MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_kb_companies_source_id_active ON kb_companies (source_company_id) WHERE deleted_at IS NULL AND source_company_id <> '';`,
   `CREATE INDEX IF NOT EXISTS idx_data_integrity_runs_started ON data_integrity_runs (started_at DESC);`,
   `CREATE INDEX IF NOT EXISTS idx_data_integrity_issues_status ON data_integrity_issues (resolution_status, discrepancy_type, updated_at DESC);`,
-  `CREATE INDEX IF NOT EXISTS idx_data_integrity_actions_created ON data_integrity_actions (created_at DESC);`
+  `CREATE INDEX IF NOT EXISTS idx_data_integrity_issues_run ON data_integrity_issues (run_id, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_data_integrity_actions_created ON data_integrity_actions (created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_expires_revoked ON sessions (expires_at, is_revoked);`,
+  `CREATE INDEX IF NOT EXISTS idx_notifications_deleted_at ON notifications (deleted_at, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted_at ON sync_tombstones (deleted_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_created ON sheets_mirror_outbox (status, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_customer_note_attachments_note ON customer_note_attachments (note_id, created_at ASC) WHERE deleted_at IS NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_customer_note_history_note ON customer_note_history (note_id, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_customers_phone_norm ON customers (normalized_phone) WHERE normalized_phone <> '';`,
+  `CREATE INDEX IF NOT EXISTS idx_customers_id_num ON customers (id_number) WHERE id_number <> '';`,
+  `CREATE INDEX IF NOT EXISTS idx_realtime_events_created ON realtime_events (created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_health_center_runs_started ON health_center_runs (started_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_reservations_deleted_at ON reservations (deleted_at) WHERE deleted_at IS NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_reservations_src_id_active ON reservations (source_reservation_id) WHERE deleted_at IS NULL AND COALESCE(source_reservation_id, '') <> '';`,
+  `CREATE INDEX IF NOT EXISTS idx_error_logs_created ON error_logs (created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_sync_log_started ON sync_log (started_at DESC);`
 ];
 
 export async function ensureNotificationsSchemaAndIndexes(executor: DbClient): Promise<{
@@ -952,8 +1126,157 @@ export async function runVersionedMigrations(executor: DbExecutor): Promise<stri
 export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
   {
     id: '2026_11_27_003_audit_schema_alignment_and_indexes',
-    description: 'Align customer_note_attachments, customer_note_history, data_integrity_actions, operational tables, performance indexes, and prune expired sessions',
+    description: 'Create missing customer/realtime/idempotency tables if needed, align customer_note_attachments, customer_note_history, data_integrity_actions.rollback_supported, operational tables, performance indexes, and prune expired sessions',
     async run(tx) {
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS customers (
+          id TEXT PRIMARY KEY,
+          customer_key TEXT NOT NULL UNIQUE,
+          full_name TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          country_code TEXT NOT NULL DEFAULT '+966',
+          normalized_phone TEXT NOT NULL DEFAULT '',
+          email TEXT NOT NULL DEFAULT '',
+          id_number TEXT NOT NULL DEFAULT '',
+          id_type TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'جديد',
+          status_override BOOLEAN NOT NULL DEFAULT FALSE,
+          assigned_employee_id TEXT NOT NULL DEFAULT '',
+          assigned_employee_name TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+          source TEXT NOT NULL DEFAULT 'sync',
+          last_contact_at TEXT NOT NULL DEFAULT '',
+          last_contact_ts TIMESTAMPTZ DEFAULT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS customer_note_statuses (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          description TEXT NOT NULL DEFAULT '',
+          color TEXT NOT NULL DEFAULT '#3b82f6',
+          sort_order INTEGER NOT NULL DEFAULT 100,
+          is_active BOOLEAN NOT NULL DEFAULT TRUE,
+          is_default BOOLEAN NOT NULL DEFAULT FALSE,
+          allow_agent_select BOOLEAN NOT NULL DEFAULT TRUE,
+          is_closed_status BOOLEAN NOT NULL DEFAULT FALSE,
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS customer_notes (
+          id TEXT PRIMARY KEY,
+          customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+          reservation_id TEXT REFERENCES reservations(id) ON DELETE SET NULL,
+          reservation_number TEXT NOT NULL DEFAULT '',
+          note_type TEXT NOT NULL DEFAULT 'ملاحظة',
+          content TEXT NOT NULL DEFAULT '',
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          problem_id TEXT NOT NULL DEFAULT '',
+          problem_number TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL DEFAULT '',
+          status_id TEXT NOT NULL DEFAULT '',
+          status_name TEXT NOT NULL DEFAULT 'جديدة',
+          status_color TEXT NOT NULL DEFAULT '#3b82f6',
+          assigned_employee_id TEXT NOT NULL DEFAULT '',
+          assigned_employee_name TEXT NOT NULL DEFAULT '',
+          is_internal BOOLEAN NOT NULL DEFAULT FALSE,
+          is_closed BOOLEAN NOT NULL DEFAULT FALSE,
+          closed_at TIMESTAMPTZ DEFAULT NULL,
+          closed_by_id TEXT NOT NULL DEFAULT '',
+          closed_by_name TEXT NOT NULL DEFAULT '',
+          source_section TEXT NOT NULL DEFAULT 'customers',
+          updated_by_id TEXT NOT NULL DEFAULT '',
+          updated_by_name TEXT NOT NULL DEFAULT '',
+          deleted_at TIMESTAMPTZ DEFAULT NULL,
+          deleted_by_id TEXT NOT NULL DEFAULT '',
+          deleted_by_name TEXT NOT NULL DEFAULT ''
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS customer_note_attachments (
+          id TEXT PRIMARY KEY,
+          note_id TEXT NOT NULL REFERENCES customer_notes(id) ON DELETE CASCADE,
+          customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+          file_name TEXT NOT NULL DEFAULT '',
+          mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+          file_size INTEGER NOT NULL DEFAULT 0,
+          data_url TEXT NOT NULL DEFAULT '',
+          storage_url TEXT NOT NULL DEFAULT '',
+          uploaded_by_id TEXT NOT NULL DEFAULT '',
+          uploaded_by_name TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          deleted_at TIMESTAMPTZ DEFAULT NULL
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS customer_note_history (
+          id TEXT PRIMARY KEY,
+          note_id TEXT NOT NULL REFERENCES customer_notes(id) ON DELETE RESTRICT,
+          customer_id TEXT NOT NULL DEFAULT '',
+          action_type TEXT NOT NULL DEFAULT 'update',
+          field_name TEXT NOT NULL DEFAULT '',
+          old_value TEXT NOT NULL DEFAULT '',
+          new_value TEXT NOT NULL DEFAULT '',
+          details TEXT NOT NULL DEFAULT '',
+          source_section TEXT NOT NULL DEFAULT 'customers',
+          actor_id TEXT NOT NULL DEFAULT '',
+          actor_name TEXT NOT NULL DEFAULT '',
+          actor_role TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS data_integrity_actions (
+          id TEXT PRIMARY KEY,
+          issue_id TEXT NOT NULL DEFAULT '',
+          run_id TEXT NOT NULL DEFAULT '',
+          reservation_id TEXT NOT NULL DEFAULT '',
+          reservation_number TEXT NOT NULL DEFAULT '',
+          action_type TEXT NOT NULL DEFAULT '',
+          before_snapshot_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          after_snapshot_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          rolled_back BOOLEAN NOT NULL DEFAULT FALSE,
+          rolled_back_at TIMESTAMPTZ DEFAULT NULL,
+          rolled_back_by_id TEXT NOT NULL DEFAULT '',
+          rolled_back_by_name TEXT NOT NULL DEFAULT '',
+          actor_id TEXT NOT NULL DEFAULT '',
+          actor_name TEXT NOT NULL DEFAULT '',
+          rollback_supported BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS issues (
+          id TEXT PRIMARY KEY,
+          problem_number TEXT NOT NULL UNIQUE,
+          reservation_id TEXT REFERENCES reservations(id) ON DELETE SET NULL,
+          reservation_number TEXT NOT NULL DEFAULT '',
+          customer_name TEXT NOT NULL DEFAULT '',
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          assigned_employee_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+          assigned_employee_names JSONB NOT NULL DEFAULT '[]'::jsonb,
+          description TEXT NOT NULL DEFAULT '',
+          priority TEXT NOT NULL DEFAULT 'متوسط',
+          status TEXT NOT NULL DEFAULT 'جديدة',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          customer_id TEXT NOT NULL DEFAULT '',
+          ticket_type TEXT NOT NULL DEFAULT 'problem'
+        );
+      `);
+
+      await tx.query(`ALTER TABLE customer_note_attachments ADD COLUMN IF NOT EXISTS data_url TEXT NOT NULL DEFAULT '';`);
       await tx.query(`ALTER TABLE customer_note_attachments ADD COLUMN IF NOT EXISTS storage_url TEXT NOT NULL DEFAULT '';`);
       await tx.query(`ALTER TABLE customer_note_attachments ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;`);
       await tx.query(`UPDATE customer_note_attachments SET storage_url = data_url WHERE COALESCE(storage_url, '') = '' AND COALESCE(data_url, '') <> '';`);
@@ -977,6 +1300,7 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
       await tx.query(`ALTER TABLE issues ADD COLUMN IF NOT EXISTS ticket_type TEXT NOT NULL DEFAULT 'problem';`);
       await tx.query(`ALTER TABLE reservations ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ DEFAULT NULL;`);
       await tx.query(`ALTER TABLE reservations ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;`);
+      await tx.query(`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;`);
 
       await tx.query(`
         CREATE TABLE IF NOT EXISTS realtime_events (
@@ -1046,6 +1370,7 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     id: '2026_11_27_005_audit_indexes_and_constraints',
     description: 'Ensure partial active reservation, integrity issue run_id, error_logs, and sync_log lookup indexes exist idempotently',
     async run(tx) {
+      await tx.query(`ALTER TABLE reservations ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;`);
       await tx.query(`CREATE INDEX IF NOT EXISTS idx_reservations_deleted_at ON reservations (deleted_at) WHERE deleted_at IS NULL;`);
       await tx.query(`CREATE INDEX IF NOT EXISTS idx_reservations_src_id_active ON reservations (source_reservation_id) WHERE deleted_at IS NULL AND COALESCE(source_reservation_id, '') <> '';`);
       await tx.query(`CREATE INDEX IF NOT EXISTS idx_data_integrity_issues_run ON data_integrity_issues (run_id, created_at DESC);`);
@@ -1057,6 +1382,100 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     id: '2026_11_27_006_integrity_schema_and_extensions_recalc',
     description: 'Enforce ON DELETE RESTRICT on customer_note_history.note_id, align customers.last_contact_ts TIMESTAMPTZ, verify notifications unique index & outbox columns, and recalculate reservations.extensions_count from extensions rows',
     async run(tx) {
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS data_integrity_runs (
+          id TEXT PRIMARY KEY,
+          trigger_type TEXT NOT NULL DEFAULT 'manual',
+          run_mode TEXT NOT NULL DEFAULT 'manual',
+          status TEXT NOT NULL DEFAULT 'completed',
+          started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          finished_at TIMESTAMPTZ DEFAULT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          rg_total_count INTEGER NOT NULL DEFAULT 0,
+          neon_total_count INTEGER NOT NULL DEFAULT 0,
+          reviewed_count INTEGER NOT NULL DEFAULT 0,
+          discrepancies_count INTEGER NOT NULL DEFAULT 0,
+          summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          scopes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          error_message TEXT NOT NULL DEFAULT '',
+          triggered_by_id TEXT NOT NULL DEFAULT '',
+          triggered_by_name TEXT NOT NULL DEFAULT ''
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS customers (
+          id TEXT PRIMARY KEY,
+          customer_key TEXT NOT NULL UNIQUE,
+          full_name TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          country_code TEXT NOT NULL DEFAULT '+966',
+          normalized_phone TEXT NOT NULL DEFAULT '',
+          email TEXT NOT NULL DEFAULT '',
+          id_number TEXT NOT NULL DEFAULT '',
+          id_type TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'جديد',
+          status_override BOOLEAN NOT NULL DEFAULT FALSE,
+          assigned_employee_id TEXT NOT NULL DEFAULT '',
+          assigned_employee_name TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+          source TEXT NOT NULL DEFAULT 'sync',
+          last_contact_at TEXT NOT NULL DEFAULT '',
+          last_contact_ts TIMESTAMPTZ DEFAULT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS customer_notes (
+          id TEXT PRIMARY KEY,
+          customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+          reservation_id TEXT REFERENCES reservations(id) ON DELETE SET NULL,
+          reservation_number TEXT NOT NULL DEFAULT '',
+          note_type TEXT NOT NULL DEFAULT 'ملاحظة',
+          content TEXT NOT NULL DEFAULT '',
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          problem_id TEXT NOT NULL DEFAULT '',
+          problem_number TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL DEFAULT '',
+          status_id TEXT NOT NULL DEFAULT '',
+          status_name TEXT NOT NULL DEFAULT 'جديدة',
+          status_color TEXT NOT NULL DEFAULT '#3b82f6',
+          assigned_employee_id TEXT NOT NULL DEFAULT '',
+          assigned_employee_name TEXT NOT NULL DEFAULT '',
+          is_internal BOOLEAN NOT NULL DEFAULT FALSE,
+          is_closed BOOLEAN NOT NULL DEFAULT FALSE,
+          closed_at TIMESTAMPTZ DEFAULT NULL,
+          closed_by_id TEXT NOT NULL DEFAULT '',
+          closed_by_name TEXT NOT NULL DEFAULT '',
+          source_section TEXT NOT NULL DEFAULT 'customers',
+          updated_by_id TEXT NOT NULL DEFAULT '',
+          updated_by_name TEXT NOT NULL DEFAULT '',
+          deleted_at TIMESTAMPTZ DEFAULT NULL,
+          deleted_by_id TEXT NOT NULL DEFAULT '',
+          deleted_by_name TEXT NOT NULL DEFAULT ''
+        );
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS customer_note_history (
+          id TEXT PRIMARY KEY,
+          note_id TEXT NOT NULL REFERENCES customer_notes(id) ON DELETE RESTRICT,
+          customer_id TEXT NOT NULL DEFAULT '',
+          action_type TEXT NOT NULL DEFAULT 'update',
+          field_name TEXT NOT NULL DEFAULT '',
+          old_value TEXT NOT NULL DEFAULT '',
+          new_value TEXT NOT NULL DEFAULT '',
+          details TEXT NOT NULL DEFAULT '',
+          source_section TEXT NOT NULL DEFAULT 'customers',
+          actor_id TEXT NOT NULL DEFAULT '',
+          actor_name TEXT NOT NULL DEFAULT '',
+          actor_role TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
       await tx.query(`ALTER TABLE data_integrity_runs ADD COLUMN IF NOT EXISTS run_mode TEXT NOT NULL DEFAULT 'manual';`);
       await tx.query(`ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_contact_ts TIMESTAMPTZ DEFAULT NULL;`);
 

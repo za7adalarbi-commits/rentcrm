@@ -25,8 +25,12 @@ export interface ResolvedServerConfig {
 
 const ENC_PREFIX = 'enc:v1:';
 
-function deriveEncryptionKey(): Buffer {
-  const seed = String(
+function deriveEncryptionKeyFromSeed(seed: string): Buffer {
+  return crypto.createHash('sha256').update(`RG_AES_KEY::${String(seed || '').trim()}`, 'utf8').digest();
+}
+
+function getPrimaryEncryptionSeed(): string {
+  return String(
     process.env.RG_ENCRYPTION_KEY ||
     process.env.DB_GATEWAY_HMAC_SECRET ||
     process.env.DATABASE_URL ||
@@ -35,7 +39,32 @@ function deriveEncryptionKey(): Buffer {
     FIXED_SERVER_CONFIG.databaseUrl ||
     'RENTAL_GATE_CRM_LOCAL_KEY'
   ).trim();
-  return crypto.createHash('sha256').update(`RG_AES_KEY::${seed}`, 'utf8').digest();
+}
+
+function deriveEncryptionKey(): Buffer {
+  return deriveEncryptionKeyFromSeed(getPrimaryEncryptionSeed());
+}
+
+function getDecryptionCandidateSeeds(extraLegacySeeds: string[] = []): string[] {
+  const rawList = [
+    getPrimaryEncryptionSeed(),
+    process.env.DB_GATEWAY_HMAC_SECRET,
+    process.env.DATABASE_URL,
+    process.env.POSTGRES_URL,
+    process.env.NEON_DATABASE_URL,
+    FIXED_SERVER_CONFIG.databaseUrl,
+    'RENTAL_GATE_CRM_LOCAL_KEY',
+    ...(Array.isArray(extraLegacySeeds) ? extraLegacySeeds : [])
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    const clean = String(item || '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
 }
 
 import { normalizeAndValidateGasTarget } from './gasProxy.js';
@@ -97,27 +126,98 @@ export function encryptServerSecret(plainText: string): string {
   return `${ENC_PREFIX}${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-export function decryptServerSecret(storedValue: string): string {
+export function decryptServerSecretWithMeta(
+  storedValue: string,
+  extraLegacySeeds: string[] = []
+): { value: string; isEncrypted: boolean; usedPrimaryKey: boolean; usedFallbackSeed: boolean } {
   const raw = sanitizeSecretToken(storedValue);
-  if (!raw) return '';
+  if (!raw) {
+    return { value: '', isEncrypted: false, usedPrimaryKey: false, usedFallbackSeed: false };
+  }
   if (!raw.startsWith(ENC_PREFIX)) {
-    return raw;
+    return { value: raw, isEncrypted: false, usedPrimaryKey: true, usedFallbackSeed: false };
   }
+  const rest = raw.slice(ENC_PREFIX.length);
+  const parts = rest.split(':');
+  if (parts.length !== 3) {
+    return { value: '', isEncrypted: true, usedPrimaryKey: false, usedFallbackSeed: false };
+  }
+  let iv: Buffer;
+  let tag: Buffer;
+  let encrypted: Buffer;
   try {
-    const rest = raw.slice(ENC_PREFIX.length);
-    const parts = rest.split(':');
-    if (parts.length !== 3) return '';
-    const iv = Buffer.from(parts[0], 'hex');
-    const tag = Buffer.from(parts[1], 'hex');
-    const encrypted = Buffer.from(parts[2], 'hex');
-    const key = deriveEncryptionKey();
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
-    return sanitizeSecretToken(decrypted.toString('utf8'));
+    iv = Buffer.from(parts[0], 'hex');
+    tag = Buffer.from(parts[1], 'hex');
+    encrypted = Buffer.from(parts[2], 'hex');
   } catch {
-    return '';
+    return { value: '', isEncrypted: true, usedPrimaryKey: false, usedFallbackSeed: false };
   }
+
+  const candidateSeeds = getDecryptionCandidateSeeds(extraLegacySeeds);
+  for (let i = 0; i < candidateSeeds.length; i++) {
+    try {
+      const key = deriveEncryptionKeyFromSeed(candidateSeeds[i]);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+      const cleanVal = sanitizeSecretToken(decrypted.toString('utf8'));
+      return {
+        value: cleanVal,
+        isEncrypted: true,
+        usedPrimaryKey: i === 0,
+        usedFallbackSeed: i > 0
+      };
+    } catch {
+      // Try next fallback seed
+    }
+  }
+  return { value: '', isEncrypted: true, usedPrimaryKey: false, usedFallbackSeed: false };
+}
+
+export function decryptServerSecret(storedValue: string, extraLegacySeeds: string[] = []): string {
+  return decryptServerSecretWithMeta(storedValue, extraLegacySeeds).value;
+}
+
+export async function reencryptStoredSecrets(
+  executor: DbExecutor,
+  options: { legacySeeds?: string[]; updatedBy?: string } = {}
+): Promise<{
+  checkedKeys: string[];
+  rotatedKeys: string[];
+  alreadyPrimaryKeys: string[];
+  failedKeys: string[];
+}> {
+  const targetKeys = ['rg_token_enc', 'sync_api_secret_enc'];
+  const map = await readSettingsRows(executor, targetKeys);
+  const checkedKeys: string[] = [];
+  const rotatedKeys: string[] = [];
+  const alreadyPrimaryKeys: string[] = [];
+  const failedKeys: string[] = [];
+  const updatedBy = String(options.updatedBy || 'System');
+
+  for (const key of targetKeys) {
+    const raw = sanitizeSecretToken(map[key] || '');
+    if (!raw) continue;
+    checkedKeys.push(key);
+    const meta = decryptServerSecretWithMeta(raw, options.legacySeeds || []);
+    if (!meta.value) {
+      failedKeys.push(key);
+      continue;
+    }
+    if (meta.usedPrimaryKey && meta.isEncrypted) {
+      alreadyPrimaryKeys.push(key);
+      continue;
+    }
+    const nextEnc = encryptServerSecret(meta.value);
+    if (!nextEnc) {
+      failedKeys.push(key);
+      continue;
+    }
+    await upsertServerSetting(executor, key, nextEnc, updatedBy);
+    rotatedKeys.push(key);
+  }
+
+  return { checkedKeys, rotatedKeys, alreadyPrimaryKeys, failedKeys };
 }
 
 async function readSettingsRows(client: DbClient, keys: string[]): Promise<Record<string, string>> {

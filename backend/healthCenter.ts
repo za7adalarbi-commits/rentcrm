@@ -69,7 +69,10 @@ export const EXPECTED_MIGRATION_IDS = [
   '2026_11_28_010_outbox_lifecycle_and_classification_repair',
   '2026_11_28_011_outbox_correlation_batch_and_canonical_status',
   '2026_11_28_012_outbox_idempotency_backfill',
-  '2026_11_28_013_knowledge_base_module'
+  '2026_11_28_013_knowledge_base_module',
+  '2026_11_28_015_kb_companies_source_cars',
+  '2026_11_29_014_sync_observability_and_control',
+  '2026_11_29_015_performance_composite_indexes'
 ];
 
 export const TABLE_CODE_REFERENCES: Record<string, string[]> = {

@@ -891,6 +891,10 @@ CREATE TABLE IF NOT EXISTS kb_companies (
   cities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   service_types_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   internal_notes TEXT NOT NULL DEFAULT '',
+  source_company_id TEXT NOT NULL DEFAULT '',
+  cars_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  cars_count INTEGER NOT NULL DEFAULT 0,
+  last_synced_at TIMESTAMPTZ DEFAULT NULL,
   created_by_id TEXT NOT NULL DEFAULT '',
   created_by_name TEXT NOT NULL DEFAULT '',
   updated_by_id TEXT NOT NULL DEFAULT '',
@@ -1008,6 +1012,7 @@ CREATE TABLE IF NOT EXISTS kb_revisions (
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_companies_norm_name_active ON kb_companies (normalized_name) WHERE deleted_at IS NULL AND normalized_name <> '';
 CREATE INDEX IF NOT EXISTS idx_kb_companies_status_upd ON kb_companies (status, updated_at DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_kb_companies_source_id_active ON kb_companies (source_company_id) WHERE deleted_at IS NULL AND source_company_id <> '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_branches_norm_key_active ON kb_branches (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> '';
 CREATE INDEX IF NOT EXISTS idx_kb_branches_company_city ON kb_branches (company_id, city, status) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_policies_norm_key_active ON kb_policies (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> '';
