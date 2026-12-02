@@ -55,7 +55,8 @@ test('buildPgPoolConfig never emits unsupported startup parameter statement_time
     assert.equal(cfg.idle_in_transaction_session_timeout, undefined);
     assert.equal(cfg.query_timeout, 22000);
     assert.equal(cfg.max, 3);
-    assert.equal(cfg.idleTimeoutMillis, 5000);
+    assert.equal(cfg.idleTimeoutMillis, 10000);
+    assert.equal(cfg.connectionTimeoutMillis, 10000);
     assert.equal(cfg.allowExitOnIdle, true);
     assert.deepEqual(cfg.ssl, { rejectUnauthorized: false });
     assert.ok(
@@ -419,7 +420,13 @@ test('Singleton globalThis pool reuses one Pool across repeated calls and expose
     const metrics = getPoolMetrics();
     assert.equal(metrics.initialized, true);
     assert.equal(metrics.maxPoolSize, 3);
+    assert.equal(metrics.idleTimeoutMs, 10000);
+    assert.equal(metrics.connectionTimeoutMs, 10000);
     assert.equal(metrics.queryTimeoutMs, 30000);
+    assert.equal(metrics.poolExhausted, false);
+    assert.equal(typeof metrics.poolExhaustionCount, 'number');
+    assert.equal(typeof metrics.poolUtilizationPct, 'number');
+    assert.equal(typeof metrics.poolNearLimit, 'boolean');
     assert.equal(metrics.poolerDetected, true);
     assert.equal(metrics.serverlessMode, true);
     assert.ok(metrics.poolCreatedCount >= 1);
@@ -475,5 +482,42 @@ test('isDirectPgListenAllowed blocks dedicated pg.Client LISTEN in Vercel Server
     else process.env.PG_LISTEN_FORCE = prevForce;
   }
 });
+
+test('buildPgPoolConfig defaults every Backend instance to max=3, idle=10000, conn=10000, query=30000', () => {
+  const prevVercel = process.env.VERCEL;
+  const prevPoolMax = process.env.PG_POOL_MAX;
+  const prevIdle = process.env.PG_IDLE_TIMEOUT_MS;
+  const prevConn = process.env.PG_CONN_TIMEOUT_MS;
+  const prevQuery = process.env.PG_QUERY_TIMEOUT_MS;
+  try {
+    delete process.env.VERCEL;
+    delete process.env.PG_POOL_MAX;
+    delete process.env.PG_IDLE_TIMEOUT_MS;
+    delete process.env.PG_CONN_TIMEOUT_MS;
+    delete process.env.PG_QUERY_TIMEOUT_MS;
+
+    const cfg = buildPgPoolConfig(
+      'postgresql://u:p@ep-demo-pooler.us-east-1.aws.neon.tech/rentcrm?sslmode=require'
+    ) as Record<string, any>;
+
+    assert.equal(cfg.max, 3);
+    assert.equal(cfg.idleTimeoutMillis, 10000);
+    assert.equal(cfg.connectionTimeoutMillis, 10000);
+    assert.equal(cfg.query_timeout, 30000);
+    assert.equal(cfg.statement_timeout, undefined);
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevPoolMax === undefined) delete process.env.PG_POOL_MAX;
+    else process.env.PG_POOL_MAX = prevPoolMax;
+    if (prevIdle === undefined) delete process.env.PG_IDLE_TIMEOUT_MS;
+    else process.env.PG_IDLE_TIMEOUT_MS = prevIdle;
+    if (prevConn === undefined) delete process.env.PG_CONN_TIMEOUT_MS;
+    else process.env.PG_CONN_TIMEOUT_MS = prevConn;
+    if (prevQuery === undefined) delete process.env.PG_QUERY_TIMEOUT_MS;
+    else process.env.PG_QUERY_TIMEOUT_MS = prevQuery;
+  }
+});
+
 
 

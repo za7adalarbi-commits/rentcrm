@@ -9930,7 +9930,7 @@
             sections: hcSections,
             errorDigest: { active: [], historical: [], resolved: [], counts: { active: 0, historical: 0, resolved: 0 } },
             settings: normHcSet,
-            poolSnapshot: { initialized: false, configured: false, totalCount: 0, idleCount: 0, waitingCount: 0, activeQueries: 0, activeTransactions: 0, totalQueriesExecuted: 0, maxPoolSize: 0, queryTimeoutMs: 30000, poolCreatedCount: 0, poolErrorsCount: 0, lastPoolError: '', connectionAcquisitionTimeouts: 0, poolerDetected: false, serverlessMode: false }
+            poolSnapshot: { initialized: false, configured: false, totalCount: 0, idleCount: 0, waitingCount: 0, activeQueries: 0, activeTransactions: 0, totalQueriesExecuted: 0, maxPoolSize: 3, idleTimeoutMs: 10000, connectionTimeoutMs: 10000, queryTimeoutMs: 30000, poolCreatedCount: 0, poolErrorsCount: 0, lastPoolError: '', connectionAcquisitionTimeouts: 0, poolExhausted: false, poolExhaustionCount: 0, lastPoolExhaustionAt: '', poolUtilizationPct: 0, poolNearLimit: false, poolerDetected: false, serverlessMode: false }
           },
           error: null
         };

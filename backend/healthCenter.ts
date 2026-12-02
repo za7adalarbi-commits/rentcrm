@@ -840,6 +840,25 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     }
   }
 
+  const dbSessionUtilizationPct = maxConnections > 0
+    ? Math.min(100, Math.round((activityStats.total / maxConnections) * 100))
+    : 0;
+  const nearConnectionLimit = Boolean(
+    poolMetrics.poolExhausted ||
+    poolMetrics.poolNearLimit ||
+    dbSessionUtilizationPct >= 80 ||
+    activityStats.waiting > 0
+  );
+  const connectionWarning = !connected
+    ? ''
+    : (poolMetrics.poolExhausted
+      ? `تحذير حرج: تشبع في Connection Pool (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · انتظار: ${poolMetrics.waitingCount} · أخطاء انتهاء مهلة: ${poolMetrics.connectionAcquisitionTimeouts}).`
+      : (dbSessionUtilizationPct >= 80
+        ? `تحذير: جلسات قاعدة البيانات النشطة تقترب من الحد الآمن (${activityStats.total}/${maxConnections} — ${dbSessionUtilizationPct}%).`
+        : (poolMetrics.poolNearLimit
+          ? `تنبيه: استخدام Connection Pool مرتفع (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · خامل: ${poolMetrics.idleCount} · انتظار: ${poolMetrics.waitingCount}).`
+          : '')));
+
   let status: HealthStatus = 'healthy';
   if (!connected) {
     status = 'critical';
@@ -847,14 +866,24 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     activityStats.idleInTransaction > 2 ||
     poolMetrics.waitingCount > 0 ||
     poolMetrics.connectionAcquisitionTimeouts > 0 ||
+    poolMetrics.poolExhausted ||
+    dbSessionUtilizationPct >= 80 ||
     dbStats.deadlocks > 0 ||
     activeTxErrors > 0 ||
     latencyMs > 2500
   ) {
-    status = latencyMs > 5000 || dbStats.deadlocks > 0 || poolMetrics.connectionAcquisitionTimeouts > 0 ? 'critical' : 'warning';
+    status =
+      latencyMs > 5000 ||
+      dbStats.deadlocks > 0 ||
+      poolMetrics.connectionAcquisitionTimeouts > 0 ||
+      poolMetrics.poolExhausted ||
+      dbSessionUtilizationPct >= 95
+        ? 'critical'
+        : 'warning';
   } else if (
     active24hCount > 0 ||
     poolMetrics.poolErrorsCount > 0 ||
+    poolMetrics.poolNearLimit ||
     latencyMs > 800 ||
     dbStats.cacheHitRatioPct < 90 ||
     queryErrors.length > 0 ||
@@ -869,15 +898,15 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     : (recentUnresolvedErrors[0] || null);
   const errorCategory = !connected
     ? 'connection'
-    : (poolMetrics.connectionAcquisitionTimeouts > 0
+    : (poolMetrics.connectionAcquisitionTimeouts > 0 || poolMetrics.poolExhausted
       ? 'connection'
       : (activeTxErrors > 0
         ? 'transaction'
         : (queryErrors.length > 0 ? 'query' : (active24hCount > 0 || poolMetrics.poolErrorsCount > 0 ? 'runtime' : 'none'))));
   const recommendedAction = !connected
     ? 'تحقق من متغير DATABASE_URL واتصال خادم Neon PostgreSQL.'
-    : (poolMetrics.connectionAcquisitionTimeouts > 0
-      ? 'تم رصد انتهاء مهلة الحصول على اتصال من Pool (أو max_client_conn)؛ تحقق من PG_POOL_MAX وتفادي الاتصالات المعلقة.'
+    : (connectionWarning
+      ? connectionWarning
       : (activeTxErrors > 0
         ? 'راجع سجل أخطاء المعاملات (25P02 / Deadlock) وأعد تشغيل الاستعلام المتأثر.'
         : (active24hCount > 0
@@ -896,8 +925,11 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     pool: poolMetrics,
     connections: {
       maxConnections,
-      ...activityStats
+      ...activityStats,
+      utilizationPct: dbSessionUtilizationPct
     },
+    nearConnectionLimit,
+    connectionWarning,
     databaseStats: dbStats,
     pgStatStatementsAvailable,
     slowQueries,

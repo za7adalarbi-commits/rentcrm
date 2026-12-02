@@ -51,6 +51,8 @@ interface GlobalPgPoolState {
   lastPoolErrorAt: string;
   connectionAcquisitionTimeouts: number;
   lastAcquisitionTimeoutAt: string;
+  poolExhaustionCount: number;
+  lastPoolExhaustionAt: string;
   lastQueryAt: string;
 }
 
@@ -74,6 +76,8 @@ function getPgSingletonState(): GlobalPgPoolState {
       lastPoolErrorAt: '',
       connectionAcquisitionTimeouts: 0,
       lastAcquisitionTimeoutAt: '',
+      poolExhaustionCount: 0,
+      lastPoolExhaustionAt: '',
       lastQueryAt: ''
     } satisfies GlobalPgPoolState;
   }
@@ -107,6 +111,8 @@ function recordPgPoolError(state: GlobalPgPoolState, err: any, phase: 'idle' | '
   if (isAcqTimeout) {
     state.connectionAcquisitionTimeouts += 1;
     state.lastAcquisitionTimeoutAt = nowIso;
+    state.poolExhaustionCount += 1;
+    state.lastPoolExhaustionAt = nowIso;
   }
 }
 
@@ -222,16 +228,12 @@ export function buildPgPoolConfig(
   opts: BuildPoolConfigOptions = {}
 ): pg.PoolConfig {
   const sanitized = sanitizePostgresConnectionString(connectionString);
-  const isServerless = opts.isServerless ?? isServerlessRuntime();
-
-  const defaultMax = isServerless ? 3 : 10;
   const envMax = parsePositiveIntEnv('PG_POOL_MAX');
   const max =
     opts.maxPoolSize ??
-    Math.max(1, Math.min(25, envMax ?? defaultMax));
-  const defaultIdle = isServerless ? 5000 : 20000;
+    Math.max(1, Math.min(25, envMax ?? 3));
   const idleTimeoutMillis =
-    opts.idleTimeoutMillis ?? (parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? defaultIdle);
+    opts.idleTimeoutMillis ?? (parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? 10000);
   const connectionTimeoutMillis =
     opts.connectionTimeoutMillis ?? (parsePositiveIntEnv('PG_CONN_TIMEOUT_MS') ?? 10000);
   // Use client-side query_timeout (never startup parameter statement_timeout) for pooler compatibility (Neon, Supabase, PgBouncer)
@@ -353,6 +355,8 @@ export interface PoolMetricsSnapshot {
   activeTransactions: number;
   totalQueriesExecuted: number;
   maxPoolSize: number;
+  idleTimeoutMs: number;
+  connectionTimeoutMs: number;
   queryTimeoutMs: number;
   poolCreatedCount: number;
   poolErrorsCount: number;
@@ -360,6 +364,11 @@ export interface PoolMetricsSnapshot {
   lastPoolErrorAt: string;
   connectionAcquisitionTimeouts: number;
   lastAcquisitionTimeoutAt: string;
+  poolExhausted: boolean;
+  poolExhaustionCount: number;
+  lastPoolExhaustionAt: string;
+  poolUtilizationPct: number;
+  poolNearLimit: boolean;
   poolerDetected: boolean;
   serverlessMode: boolean;
   concurrencyFormulaNote: string;
@@ -368,20 +377,25 @@ export interface PoolMetricsSnapshot {
 export function getPoolMetrics(): PoolMetricsSnapshot {
   const state = getPgSingletonState();
   const serverlessMode = isServerlessRuntime();
-  const defaultMax = serverlessMode ? 3 : 10;
-  const maxPoolSize = Math.max(1, Math.min(25, parsePositiveIntEnv('PG_POOL_MAX') ?? defaultMax));
+  const maxPoolSize = Math.max(1, Math.min(25, parsePositiveIntEnv('PG_POOL_MAX') ?? 3));
+  const idleTimeoutMs = parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? 10000;
+  const connectionTimeoutMs = parsePositiveIntEnv('PG_CONN_TIMEOUT_MS') ?? 10000;
   const queryTimeoutMs = parsePositiveIntEnv('PG_QUERY_TIMEOUT_MS', 'PG_STATEMENT_TIMEOUT_MS') ?? 30000;
   const poolerDetected = isPoolerConnectionString(getDatabaseUrl());
   const concurrencyFormulaNote =
-    `PG_POOL_MAX=${maxPoolSize} لكل مثيل Runtime؛ الحد الفعلي للاتصالات المتزامنة يساوي (عدد مثيلات Vercel النشطة × PG_POOL_MAX) + هامش للعمليات الخلفية والإدارية.`;
+    `PG_POOL_MAX=${maxPoolSize} · idleTimeout=${idleTimeoutMs}ms · connTimeout=${connectionTimeoutMs}ms · queryTimeout=${queryTimeoutMs}ms؛ الحد الفعلي للاتصالات المتزامنة = (عدد مثيلات Vercel النشطة × PG_POOL_MAX) + هامش إداري.`;
 
   if (getDatabaseTransportMode() === 'gateway') {
     const gw = getGatewayPoolMetricsSnapshot();
+    const gwActive = Math.max(0, Number(gw.totalCount || 0) - Number(gw.idleCount || 0));
+    const gwUtilPct = gw.maxPoolSize > 0 ? Math.min(100, Math.round((gwActive / gw.maxPoolSize) * 100)) : 0;
     return {
       ...gw,
       activeQueries: 0,
       activeTransactions: 0,
       totalQueriesExecuted: 0,
+      idleTimeoutMs,
+      connectionTimeoutMs,
       queryTimeoutMs,
       poolCreatedCount: gw.initialized ? 1 : 0,
       poolErrorsCount: 0,
@@ -389,22 +403,45 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
       lastPoolErrorAt: '',
       connectionAcquisitionTimeouts: 0,
       lastAcquisitionTimeoutAt: '',
+      poolExhausted: Boolean(gw.waitingCount > 0 && gw.totalCount >= gw.maxPoolSize),
+      poolExhaustionCount: 0,
+      lastPoolExhaustionAt: '',
+      poolUtilizationPct: gwUtilPct,
+      poolNearLimit: Boolean(gw.waitingCount > 0 || gwUtilPct >= 80),
       poolerDetected: false,
       serverlessMode,
       concurrencyFormulaNote
     };
   }
   const pool = state.pool;
+  const totalCount = pool ? Number((pool as any).totalCount ?? 0) : 0;
+  const idleCount = pool ? Number((pool as any).idleCount ?? 0) : 0;
+  const waitingCount = pool ? Number((pool as any).waitingCount ?? 0) : 0;
+  const activeCheckedOut = Math.max(0, totalCount - idleCount);
+  const poolUtilizationPct = maxPoolSize > 0 ? Math.min(100, Math.round((activeCheckedOut / maxPoolSize) * 100)) : 0;
+  const poolExhausted = Boolean(
+    (pool && maxPoolSize > 0 && totalCount >= maxPoolSize && waitingCount >= maxPoolSize * 2) ||
+      (state.connectionAcquisitionTimeouts > 0 && waitingCount > 0)
+  );
+  const poolNearLimit = Boolean(
+    poolExhausted ||
+      waitingCount > 0 ||
+      poolUtilizationPct >= 80 ||
+      state.connectionAcquisitionTimeouts > 0
+  );
+
   return {
     initialized: Boolean(pool),
     configured: isDatabaseConfigured(),
-    totalCount: pool ? Number((pool as any).totalCount ?? 0) : 0,
-    idleCount: pool ? Number((pool as any).idleCount ?? 0) : 0,
-    waitingCount: pool ? Number((pool as any).waitingCount ?? 0) : 0,
+    totalCount,
+    idleCount,
+    waitingCount,
     activeQueries: state.activeQueries,
     activeTransactions: state.activeTransactions,
     totalQueriesExecuted: state.totalQueriesExecuted,
     maxPoolSize,
+    idleTimeoutMs,
+    connectionTimeoutMs,
     queryTimeoutMs,
     poolCreatedCount: state.poolCreatedCount,
     poolErrorsCount: state.poolErrorsCount,
@@ -412,6 +449,11 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
     lastPoolErrorAt: state.lastPoolErrorAt,
     connectionAcquisitionTimeouts: state.connectionAcquisitionTimeouts,
     lastAcquisitionTimeoutAt: state.lastAcquisitionTimeoutAt,
+    poolExhausted,
+    poolExhaustionCount: state.poolExhaustionCount,
+    lastPoolExhaustionAt: state.lastPoolExhaustionAt,
+    poolUtilizationPct,
+    poolNearLimit,
     poolerDetected,
     serverlessMode,
     concurrencyFormulaNote
