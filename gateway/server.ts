@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import pg from 'pg';
-import { ensureSchemaInitialized, type DbClient, type DbExecutor, type QueryResult } from '../backend/db.js';
+import { ensureSchemaInitialized, sanitizePostgresConnectionString, type DbClient, type DbExecutor, type QueryResult, type QueryResultRow } from '../backend/db.js';
 import {
   NonceReplayGuard,
   type GatewayPoolSnapshot,
@@ -171,18 +171,18 @@ export function createGatewayServer(options: GatewayServerOptions = {}) {
     pgConnStr = resolved.connectionString;
     pgSsl = resolved.ssl;
     const realPool = new Pool({
-      connectionString: pgConnStr,
+      connectionString: sanitizePostgresConnectionString(pgConnStr),
       ssl: pgSsl,
       max: maxPoolSize,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
-      statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 25_000) || 25_000,
-      query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 30_000) || 30_000
+      query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || process.env.PG_STATEMENT_TIMEOUT_MS || 30_000) || 30_000,
+      allowExitOnIdle: true
     });
     realPool.on('error', (err) => {
       console.error('[DB Gateway] PostgreSQL idle pool error:', err?.message || err);
     });
-    pool = realPool;
+    pool = realPool as unknown as GatewayPoolLike;
     ownedPool = true;
   }
 
@@ -317,7 +317,7 @@ export function createGatewayServer(options: GatewayServerOptions = {}) {
 
   function createPoolExecutor(): DbExecutor {
     return {
-      async query<T = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
+      async query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
         const res = await pool.query(text, params);
         return { rows: res.rows as T[], rowCount: res.rowCount };
       },
@@ -329,7 +329,7 @@ export function createGatewayServer(options: GatewayServerOptions = {}) {
           await client.query('BEGIN');
           inTx = true;
           const txClient: DbClient = {
-            async query<R = any>(text: string, params?: any[]): Promise<QueryResult<R>> {
+            async query<R extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<R>> {
               const res = await client.query(text, params);
               return { rows: res.rows as R[], rowCount: res.rowCount };
             }

@@ -13,6 +13,8 @@
     "worker": "tsx scripts/auto-sync-worker.ts",
     "gateway": "tsx gateway/server.ts",
     "migrate:ui-overrides": "node scripts/migrate-ui-overrides.mjs",
+    "db:backup": "node scripts/backup-db.mjs --verify",
+    "db:migrate:pg": "tsx scripts/migrate-postgres-to-postgres.ts",
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {

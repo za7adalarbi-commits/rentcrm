@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import pg from 'pg';
-import { getDatabaseTransportMode, type DbExecutor } from './db.js';
+import { getDatabaseTransportMode, sanitizePostgresConnectionString, type DbExecutor } from './db.js';
 import { getGatewayConfig, openGatewayRealtimeStream } from './gatewayDb.js';
 
 export interface CrmRealtimeEvent {
@@ -231,7 +231,7 @@ export function ensurePgRealtimeListener(connectionString?: string): void {
     return;
   }
 
-  const clean = String(connectionString || '').trim();
+  const clean = sanitizePostgresConnectionString(connectionString || '');
   if (!clean || !/^postgres(ql)?:\/\//i.test(clean)) return;
   if (pgListenActive && lastListenConnStr === clean) return;
 

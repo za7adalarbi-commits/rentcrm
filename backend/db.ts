@@ -41,14 +41,51 @@ let schemaInitPromise: Promise<void> | null = null;
 
 export type DatabaseTransportMode = 'pg' | 'gateway' | 'none';
 
+const UNSUPPORTED_STARTUP_PARAMS = new Set([
+  'statement_timeout',
+  'lock_timeout',
+  'idle_in_transaction_session_timeout'
+]);
+
+export function sanitizePostgresConnectionString(rawUrl: string): string {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (UNSUPPORTED_STARTUP_PARAMS.has(key.toLowerCase())) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    const rawOptions = parsed.searchParams.get('options');
+    if (rawOptions) {
+      // Strip -c statement_timeout=... / --statement_timeout=... from PG options startup string
+      const cleanedOptions = rawOptions
+        .replace(/(?:^|\s+)(?:-c\s*|--)(?:statement_timeout|lock_timeout|idle_in_transaction_session_timeout)(?:\s*=\s*|\s+)\S+/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleanedOptions) {
+        parsed.searchParams.set('options', cleanedOptions);
+      } else {
+        parsed.searchParams.delete('options');
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return clean;
+  }
+}
+
 export function getDatabaseUrl(): string {
-  return String(
-    process.env.DATABASE_URL ||
-    process.env.POSTGRES_URL ||
-    process.env.NEON_DATABASE_URL ||
-    FIXED_SERVER_CONFIG.databaseUrl ||
-    ''
-  ).trim();
+  return sanitizePostgresConnectionString(
+    String(
+      process.env.DATABASE_URL ||
+      process.env.POSTGRES_URL ||
+      process.env.NEON_DATABASE_URL ||
+      FIXED_SERVER_CONFIG.databaseUrl ||
+      ''
+    ).trim()
+  );
 }
 
 export function getDatabaseTransportMode(): DatabaseTransportMode {
@@ -72,8 +109,8 @@ export function isDatabaseConfigured(): boolean {
   return getDatabaseTransportMode() !== 'none';
 }
 
-function shouldUseSsl(connectionString: string): boolean {
-  const lower = connectionString.toLowerCase();
+export function shouldUseSsl(connectionString: string): boolean {
+  const lower = String(connectionString || '').toLowerCase();
   if (lower.includes('sslmode=disable') || process.env.PGSSLMODE === 'disable') {
     return false;
   }
@@ -83,23 +120,66 @@ function shouldUseSsl(connectionString: string): boolean {
   return true;
 }
 
+export interface BuildPoolConfigOptions {
+  isServerless?: boolean;
+  maxPoolSize?: number;
+  idleTimeoutMillis?: number;
+  connectionTimeoutMillis?: number;
+  queryTimeoutMs?: number;
+}
+
+export function buildPgPoolConfig(
+  connectionString: string,
+  opts: BuildPoolConfigOptions = {}
+): pg.PoolConfig {
+  const sanitized = sanitizePostgresConnectionString(connectionString);
+  const isServerless =
+    opts.isServerless ??
+    (process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME));
+
+  const defaultMax = isServerless ? 2 : 10;
+  const max =
+    opts.maxPoolSize ??
+    (Number(process.env.PG_POOL_MAX || defaultMax) || defaultMax);
+  const idleTimeoutMillis =
+    opts.idleTimeoutMillis ?? (isServerless ? 5000 : 20000);
+  const connectionTimeoutMillis =
+    opts.connectionTimeoutMillis ?? 10000;
+  // Use client-side query_timeout (never startup parameter statement_timeout) for pooler compatibility (Neon, Supabase, PgBouncer)
+  const query_timeout =
+    opts.queryTimeoutMs ??
+    (Number(process.env.PG_QUERY_TIMEOUT_MS || process.env.PG_STATEMENT_TIMEOUT_MS || (isServerless ? 25000 : 30000)) ||
+      (isServerless ? 25000 : 30000));
+
+  return {
+    connectionString: sanitized,
+    ssl: shouldUseSsl(sanitized) ? { rejectUnauthorized: false } : undefined,
+    max,
+    idleTimeoutMillis,
+    connectionTimeoutMillis,
+    query_timeout,
+    allowExitOnIdle: true
+  };
+}
+
 export async function testDatabaseConnection(connectionString: string): Promise<{ ok: true }> {
-  const clean = String(connectionString || '').trim();
+  const clean = sanitizePostgresConnectionString(connectionString);
   if (!clean || !/^postgres(ql)?:\/\//i.test(clean)) {
     throw new Error('VALIDATION_ERROR: صيغة رابط قاعدة بيانات PostgreSQL/Neon غير صالحة (يجب أن يبدأ بـ postgresql://).');
   }
-  const testPool = new Pool({
-    connectionString: clean,
-    ssl: shouldUseSsl(clean) ? { rejectUnauthorized: false } : undefined,
-    max: 1,
-    connectionTimeoutMillis: 8000,
-    allowExitOnIdle: true
-  });
+  const testPool = new Pool(
+    buildPgPoolConfig(clean, {
+      maxPoolSize: 1,
+      idleTimeoutMillis: 2000,
+      connectionTimeoutMillis: 8000,
+      queryTimeoutMs: 8000
+    })
+  );
   try {
     await testPool.query('SELECT 1 AS ok');
     return { ok: true };
   } catch (err: any) {
-    throw new Error(`DATABASE_CONNECTION_ERROR: تعذر الاتصال بقاعدة بيانات Neon PostgreSQL (${String(err?.message || 'CONNECTION_FAILED').slice(0, 180)}).`);
+    throw new Error(`DATABASE_CONNECTION_ERROR: تعذر الاتصال بقاعدة بيانات PostgreSQL (${String(err?.message || 'CONNECTION_FAILED').slice(0, 180)}).`);
   } finally {
     await testPool.end().catch(() => undefined);
   }
@@ -114,7 +194,7 @@ export async function resetPoolForReconfig(nextDatabaseUrl?: string): Promise<vo
   schemaInitialized = false;
   schemaInitPromise = null;
   if (nextDatabaseUrl !== undefined) {
-    const clean = String(nextDatabaseUrl || '').trim();
+    const clean = sanitizePostgresConnectionString(nextDatabaseUrl);
     FIXED_SERVER_CONFIG.databaseUrl = clean;
     if (clean) process.env.DATABASE_URL = clean;
     else delete process.env.DATABASE_URL;
@@ -127,21 +207,12 @@ export function getPool(): pg.Pool {
   if (!connectionString) {
     throw new Error('DATABASE_UNCONFIGURED: متغير DATABASE_URL غير مضبوط في بيئة الخادم.');
   }
-  const isServerless = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
-  const pool = new Pool({
-    connectionString,
-    ssl: shouldUseSsl(connectionString) ? { rejectUnauthorized: false } : undefined,
-    max: Number(process.env.PG_POOL_MAX || (isServerless ? 3 : 10)) || (isServerless ? 3 : 10),
-    idleTimeoutMillis: isServerless ? 10000 : 20000,
-    connectionTimeoutMillis: 15000,
-    statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 25000) || 25000,
-    query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 30000) || 30000,
-    allowExitOnIdle: true
-  });
+  const pool = new Pool(buildPgPoolConfig(connectionString));
   pool.on('error', (err) => {
     console.error('PostgreSQL pool idle error:', err?.message || err);
     if (cachedPool === pool) {
       cachedPool = null;
+      void pool.end().catch(() => undefined);
     }
   });
   cachedPool = pool;
@@ -160,7 +231,7 @@ export function getPoolMetrics(): {
     return getGatewayPoolMetricsSnapshot();
   }
   const isServerless = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
-  const maxPoolSize = Number(process.env.PG_POOL_MAX || (isServerless ? 3 : 10)) || (isServerless ? 3 : 10);
+  const maxPoolSize = Number(process.env.PG_POOL_MAX || (isServerless ? 2 : 10)) || (isServerless ? 2 : 10);
   if (!cachedPool) {
     return {
       initialized: false,

@@ -599,7 +599,7 @@ test('End-to-end Gateway HTTP + Executor: CRUD, ACID Transactions, Savepoints, C
   );
   assert.equal(selectRes.rows.length, 1);
   assert.equal(selectRes.rows[0].name, 'Initial Item');
-  assert.ok(selectRes.rows[0].created_at instanceof Date, 'Timestamp OID 1184 must re-hydrate to Date');
+  assert.ok((selectRes.rows[0].created_at as unknown) instanceof Date, 'Timestamp OID 1184 must re-hydrate to Date');
 
   // 3. Transient retry on read-only SELECT
   mockPool.failNextSelectOnce = true;
