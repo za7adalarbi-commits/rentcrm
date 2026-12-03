@@ -9,7 +9,7 @@ import syncHandler from './api/sync.js';
 import versionHandler from './api/version.js';
 import { requireAuth } from './backend/auth.js';
 import { startAutoSyncWorker, stopAutoSyncWorker } from './backend/autoSyncWorker.js';
-import { closePool, createPgExecutor, ensureSchemaInitialized, getDatabaseUrl, isDatabaseConfigured } from './backend/db.js';
+import { closePool, createPgExecutor, ensureSchemaInitialized, getDirectDatabaseUrl, isDatabaseConfigured } from './backend/db.js';
 import { ensurePgRealtimeListener, stopPgRealtimeListener, subscribeCrmEvents } from './backend/realtime.js';
 import { attachAppVersionHeaders } from './backend/versionManifest.js';
 
@@ -375,7 +375,7 @@ async function startServer() {
   }
 
   if (isDatabaseConfigured()) {
-    ensurePgRealtimeListener(getDatabaseUrl());
+    ensurePgRealtimeListener(getDirectDatabaseUrl());
     startAutoSyncWorker({ initialDelayMs: 2000 });
   }
 
