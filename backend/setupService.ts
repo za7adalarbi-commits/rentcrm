@@ -13,8 +13,10 @@ import {
 import {
   createPgExecutor,
   ensureSchemaInitialized,
+  getDatabaseProviderInfo,
   getDatabaseTransportMode,
   getDatabaseUrl,
+  getDirectDatabaseUrl,
   isDatabaseConfigured,
   resetPoolForReconfig,
   testDatabaseConnection,
@@ -42,7 +44,10 @@ export interface SetupCapabilitiesResponse {
   isServerless: boolean;
   databaseConfigured: boolean;
   databaseTransport: DatabaseTransportMode;
+  dbProvider: string;
+  dbProviderLabel: string;
   hasDatabaseUrl: boolean;
+  hasDirectDatabaseUrl: boolean;
   hasGatewayUrl: boolean;
   maskedDatabaseUrl: string;
   mode: FixedConnectionMode;
@@ -91,12 +96,17 @@ export async function getSetupCapabilities(
     .replace(/\/+$/, '')
     .trim();
 
+  const providerInfo = getDatabaseProviderInfo(dbUrl);
+  const directDbUrl = getDirectDatabaseUrl();
   return {
     writableCoreFiles,
     isServerless: process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME),
     databaseConfigured: isDatabaseConfigured(),
     databaseTransport: getDatabaseTransportMode(),
+    dbProvider: providerInfo.provider,
+    dbProviderLabel: providerInfo.label,
     hasDatabaseUrl: Boolean(dbUrl),
+    hasDirectDatabaseUrl: Boolean(directDbUrl && directDbUrl !== dbUrl),
     hasGatewayUrl: gwConfigured,
     maskedDatabaseUrl: dbUrl
       ? maskDatabaseUrl(dbUrl)
@@ -323,12 +333,18 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
     error: null
   };
 
+  const inputDirectDbUrl = str(payload.directDatabaseUrl);
+  const inputPgProvider = str(payload.pgProvider || (/layerbase\.dev|layerbase\.com/i.test(nextDbUrl) ? 'layerbase' : process.env.PG_PROVIDER));
+  const nextDirectDbUrl = inputDirectDbUrl || str(process.env.DIRECT_DATABASE_URL);
+
   if (payload.syncToVercel !== false) {
     vercelSync = await syncEnvVarsToVercel(
       {
         mode,
         gasWebAppUrl: mode === 'sandbox' ? '' : gasUrl,
         databaseUrl: nextDbUrl,
+        directDatabaseUrl: nextDirectDbUrl,
+        pgProvider: inputPgProvider,
         rgToken: nextRgToken,
         rgApiBaseUrl: nextBaseUrl,
         syncApiSecret: nextSyncSecret,
@@ -372,14 +388,17 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
         mode,
         gasWebAppUrl: mode === 'sandbox' ? '' : gasUrl,
         databaseUrl: mode === 'neon' ? nextDbUrl : '',
+        directDatabaseUrl: mode === 'neon' ? nextDirectDbUrl : '',
+        pgProvider: inputPgProvider,
         rgToken: nextRgToken,
         syncApiSecret: nextSyncSecret
       })
     : [];
 
+  const targetDbInfo = getDatabaseProviderInfo(nextDbUrl);
   const summaryParts: string[] = [];
   if (mode === 'neon') {
-    summaryParts.push('تم الربط بقاعدة البيانات السحابية Neon PostgreSQL');
+    summaryParts.push(`تم الربط بقاعدة البيانات السحابية ${targetDbInfo.label}`);
   } else if (mode === 'gas') {
     summaryParts.push('تم التبديل إلى وضع Google Apps Script & Google Sheets عبر Vercel');
   } else {
@@ -395,7 +414,7 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
     } else if (needsGasEnv) {
       summaryParts.push('(لتثبيت رابط Apps Script لجميع المستخدمين على Vercel أضف GAS_WEBAPP_URL وCONNECTION_MODE=gas في Vercel Environment Variables)');
     } else if (activeExecutor) {
-      summaryParts.push('(الاستضافة السحابية للقراءة فقط — تم الحفظ عالميًا في Neon لجميع المستخدمين)');
+      summaryParts.push(`(الاستضافة السحابية للقراءة فقط — تم الحفظ عالميًا في ${targetDbInfo.label} لجميع المستخدمين)`);
     }
   }
   if (vercelSync.attempted && vercelSync.error) {

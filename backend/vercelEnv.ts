@@ -4,6 +4,8 @@ export interface VercelEnvSyncInput {
   mode: '' | 'neon' | 'gas' | 'sandbox';
   gasWebAppUrl?: string;
   databaseUrl?: string;
+  directDatabaseUrl?: string;
+  pgProvider?: string;
   rgToken?: string;
   rgApiBaseUrl?: string;
   syncApiSecret?: string;
@@ -41,10 +43,15 @@ export function buildVercelEnvChecklist(opts: {
   mode: '' | 'neon' | 'gas' | 'sandbox';
   gasWebAppUrl?: string;
   databaseUrl?: string;
+  directDatabaseUrl?: string;
+  pgProvider?: string;
   rgToken?: string;
   syncApiSecret?: string;
 }): VercelEnvChecklistItem[] {
   const items: VercelEnvChecklistItem[] = [];
+  const inferredProvider = cleanStr(opts.pgProvider || process.env.PG_PROVIDER).toLowerCase() ||
+    (/layerbase\.dev|layerbase\.com/i.test(cleanStr(opts.databaseUrl)) ? 'layerbase' : '');
+  const providerDisplay = inferredProvider === 'layerbase' ? 'Layerbase Cloud PostgreSQL 19' : 'PostgreSQL (Layerbase / Neon)';
   if (opts.mode) {
     items.push({
       key: 'CONNECTION_MODE',
@@ -52,6 +59,15 @@ export function buildVercelEnvChecklist(opts: {
       maskedValue: opts.mode,
       sensitive: false,
       note: 'يحدد وضع التشغيل الافتراضي عند إقلاع خادم Vercel.'
+    });
+  }
+  if (opts.mode === 'neon' && inferredProvider) {
+    items.push({
+      key: 'PG_PROVIDER',
+      value: inferredProvider,
+      maskedValue: inferredProvider,
+      sensitive: false,
+      note: 'يحدد مزود PostgreSQL الأساسي (layerbase | neon).'
     });
   }
   const gasUrl = cleanStr(opts.gasWebAppUrl);
@@ -71,7 +87,17 @@ export function buildVercelEnvChecklist(opts: {
       value: dbUrl,
       maskedValue: 'postgresql://*** (استخدم الرابط الذي أدخلته)',
       sensitive: true,
-      note: 'مطلوب فقط في وضع Neon PostgreSQL.'
+      note: `رابط الاتصال الأساسي لـ ${providerDisplay}.`
+    });
+  }
+  const directDbUrl = cleanStr(opts.directDatabaseUrl);
+  if (opts.mode === 'neon' && directDbUrl && directDbUrl !== dbUrl) {
+    items.push({
+      key: 'DIRECT_DATABASE_URL',
+      value: directDbUrl,
+      maskedValue: 'postgresql://*** (الرابط المباشر غير المجمع)',
+      sensitive: true,
+      note: 'مطلوب للترحيلات أو PG LISTEN المباشر عندما يكون DATABASE_URL عبر Pooler.'
     });
   }
   const rgTok = cleanStr(opts.rgToken);
@@ -79,9 +105,9 @@ export function buildVercelEnvChecklist(opts: {
     items.push({
       key: 'RG_TOKEN',
       value: '',
-      maskedValue: 'RG_TOKEN (اختياري — يُحفظ مشفرًا داخل Neon في وضع Neon)',
+      maskedValue: 'RG_TOKEN (اختياري — يُحفظ مشفرًا داخل PostgreSQL)',
       sensitive: true,
-      note: 'اختياري على Vercel إذا كان Apps Script أو Neon يحفظ التوكن بالفعل.'
+      note: 'اختياري على Vercel إذا كان Apps Script أو قاعدة البيانات تحفظ التوكن بالفعل.'
     });
   }
   const syncSec = cleanStr(opts.syncApiSecret);
@@ -145,6 +171,14 @@ export async function syncEnvVarsToVercel(
   const dbUrl = cleanStr(input.databaseUrl);
   if (dbUrl && (input.includeDatabaseUrl !== false || input.mode === 'neon')) {
     entries.push({ key: 'DATABASE_URL', value: dbUrl, type: 'encrypted' });
+  }
+  const directDbUrl = cleanStr(input.directDatabaseUrl);
+  if (directDbUrl && directDbUrl !== dbUrl && (input.includeDatabaseUrl !== false || input.mode === 'neon')) {
+    entries.push({ key: 'DIRECT_DATABASE_URL', value: directDbUrl, type: 'encrypted' });
+  }
+  const pgProv = cleanStr(input.pgProvider || (/layerbase\.dev|layerbase\.com/i.test(dbUrl) ? 'layerbase' : ''));
+  if (pgProv && input.mode === 'neon') {
+    entries.push({ key: 'PG_PROVIDER', value: pgProv.toLowerCase(), type: 'plain' });
   }
   const rgToken = cleanStr(input.rgToken).replace(/^Bearer\s+/i, '');
   if (rgToken) {

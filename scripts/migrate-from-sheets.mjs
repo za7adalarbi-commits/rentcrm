@@ -59,7 +59,9 @@ function asUiOverridesJson(val) {
 
 async function migrate() {
   const args = parseArgs(process.argv);
-  const connectionString = String(process.env.DATABASE_URL || process.env.POSTGRES_URL || '').trim();
+  const connectionString = String(
+    process.env.DIRECT_DATABASE_URL || process.env.DATABASE_URL || process.env.POSTGRES_URL || ''
+  ).trim();
   if (!connectionString) {
     throw new Error('DATABASE_URL is required before running migration.');
   }
@@ -77,7 +79,11 @@ async function migrate() {
     connectionString,
     ssl: connectionString.includes('localhost') || connectionString.includes('127.0.0.1')
       ? undefined
-      : { rejectUnauthorized: false }
+      : { rejectUnauthorized: false },
+    max: 2,
+    idleTimeoutMillis: 5000,
+    connectionTimeoutMillis: 10000,
+    query_timeout: 60000
   });
 
   const client = await pool.connect();

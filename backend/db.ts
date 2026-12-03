@@ -36,6 +36,140 @@ export interface DbExecutor extends DbClient {
   withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T>;
 }
 
+interface SlowQueryEntry {
+  query: string;
+  durationMs: number;
+  at: string;
+  source: 'app_tracker';
+}
+
+export interface AsyncSemaphore {
+  readonly maxConcurrent: number;
+  readonly activeCount: number;
+  readonly pendingCount: number;
+  run<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+export function createAsyncSemaphore(maxConcurrent: number): AsyncSemaphore {
+  const limit = Math.max(1, Math.floor(Number(maxConcurrent) || 1));
+  let active = 0;
+  const waiters: Array<() => void> = [];
+
+  const acquire = (): Promise<void> => {
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      waiters.push(() => {
+        active += 1;
+        resolve();
+      });
+    });
+  };
+
+  const release = (): void => {
+    active = Math.max(0, active - 1);
+    const next = waiters.shift();
+    if (next) next();
+  };
+
+  return {
+    get maxConcurrent() {
+      return limit;
+    },
+    get activeCount() {
+      return active;
+    },
+    get pendingCount() {
+      return waiters.length;
+    },
+    async run<T>(fn: () => Promise<T>): Promise<T> {
+      await acquire();
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    }
+  };
+}
+
+export async function runBoundedPromises<const T extends readonly (() => Promise<any>)[]>(
+  tasks: T,
+  maxConcurrent?: number
+): Promise<{ -readonly [K in keyof T]: T[K] extends () => Promise<infer R> ? R : never }>;
+export async function runBoundedPromises<T>(
+  tasks: Array<() => Promise<T>>,
+  maxConcurrent?: number
+): Promise<T[]>;
+export async function runBoundedPromises<T>(
+  tasks: Array<() => Promise<T>>,
+  maxConcurrent = 3
+): Promise<T[]> {
+  if (!Array.isArray(tasks) || tasks.length === 0) return [];
+  const limit = Math.max(1, Math.min(tasks.length, Math.floor(Number(maxConcurrent) || 3)));
+  const results: T[] = new Array(tasks.length);
+  let nextIdx = 0;
+
+  const workers = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= tasks.length) break;
+      results[idx] = await tasks[idx]();
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+export function isIdempotentReadSql(sql: string): boolean {
+  const clean = String(sql || '')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\n]*/g, ' ')
+    .trim();
+  if (!/^(?:SELECT|WITH)\b/i.test(clean)) return false;
+  if (/\b(?:INSERT\s+INTO|UPDATE\s+|DELETE\s+FROM|CREATE\s+|ALTER\s+|DROP\s+|TRUNCATE\s+|FOR\s+UPDATE|pg_advisory_|setval)\b/i.test(clean)) {
+    return false;
+  }
+  return true;
+}
+
+export function isTransientPgError(err: unknown): boolean {
+  const e = err as any;
+  const code = String(e?.code || '').trim().toUpperCase();
+  const msg = String(e?.message || err || '');
+  if (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === 'ECONNREFUSED' ||
+    code === '08000' ||
+    code === '08001' ||
+    code === '08003' ||
+    code === '08006' ||
+    code === '57P01' ||
+    code === '57P02' ||
+    code === '57P03' ||
+    code === '40001' ||
+    code === '53300'
+  ) {
+    return true;
+  }
+  return /max_client_conn|too many clients|Connection terminated unexpectedly|Client has encountered a connection error|timeout exceeded when trying to connect|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up/i.test(
+    msg
+  );
+}
+
+function redactSqlForLog(sql: string): string {
+  return String(sql || '')
+    .replace(/\s+/g, ' ')
+    .replace(/'(?:''|[^'])*'/g, `'***'`)
+    .replace(/postgres(?:ql)?:\/\/[^\s'"`]+/gi, 'postgresql://***REDACTED***')
+    .trim()
+    .slice(0, 200);
+}
+
 interface GlobalPgPoolState {
   pool: pg.Pool | null;
   poolConnKey: string;
@@ -46,9 +180,26 @@ interface GlobalPgPoolState {
   activeQueries: number;
   activeTransactions: number;
   totalQueriesExecuted: number;
+  totalQueryDurationMs: number;
+  maxQueryTimeMs: number;
+  concurrentRequests: number;
+  peakConcurrentRequests: number;
+  failedRequests: number;
+  timeoutCount: number;
+  slowQueriesCount: number;
+  retriedQueriesCount: number;
+  recentSlowQueries: SlowQueryEntry[];
+  querySemaphore: AsyncSemaphore | null;
+  querySemaphoreLimit: number;
+  heavySemaphore: AsyncSemaphore | null;
+  heavySemaphoreLimit: number;
   poolErrorsCount: number;
   lastPoolError: string;
   lastPoolErrorAt: string;
+  connectionErrorsCount: number;
+  lastConnectionErrorAt: string;
+  transactionFailures: number;
+  poolRecoveryCount: number;
   connectionAcquisitionTimeouts: number;
   lastAcquisitionTimeoutAt: string;
   poolExhaustionCount: number;
@@ -71,9 +222,26 @@ function getPgSingletonState(): GlobalPgPoolState {
       activeQueries: 0,
       activeTransactions: 0,
       totalQueriesExecuted: 0,
+      totalQueryDurationMs: 0,
+      maxQueryTimeMs: 0,
+      concurrentRequests: 0,
+      peakConcurrentRequests: 0,
+      failedRequests: 0,
+      timeoutCount: 0,
+      slowQueriesCount: 0,
+      retriedQueriesCount: 0,
+      recentSlowQueries: [],
+      querySemaphore: null,
+      querySemaphoreLimit: 0,
+      heavySemaphore: null,
+      heavySemaphoreLimit: 0,
       poolErrorsCount: 0,
       lastPoolError: '',
       lastPoolErrorAt: '',
+      connectionErrorsCount: 0,
+      lastConnectionErrorAt: '',
+      transactionFailures: 0,
+      poolRecoveryCount: 0,
       connectionAcquisitionTimeouts: 0,
       lastAcquisitionTimeoutAt: '',
       poolExhaustionCount: 0,
@@ -81,7 +249,22 @@ function getPgSingletonState(): GlobalPgPoolState {
       lastQueryAt: ''
     } satisfies GlobalPgPoolState;
   }
-  return g[PG_POOL_SINGLETON_SYMBOL] as GlobalPgPoolState;
+  const s = g[PG_POOL_SINGLETON_SYMBOL] as GlobalPgPoolState;
+  // Backfill newer telemetry fields if symbol already initialized across hot reload
+  if (typeof s.totalQueryDurationMs !== 'number') s.totalQueryDurationMs = 0;
+  if (typeof s.maxQueryTimeMs !== 'number') s.maxQueryTimeMs = 0;
+  if (typeof s.concurrentRequests !== 'number') s.concurrentRequests = 0;
+  if (typeof s.peakConcurrentRequests !== 'number') s.peakConcurrentRequests = 0;
+  if (typeof s.failedRequests !== 'number') s.failedRequests = 0;
+  if (typeof s.timeoutCount !== 'number') s.timeoutCount = 0;
+  if (typeof s.slowQueriesCount !== 'number') s.slowQueriesCount = 0;
+  if (typeof s.retriedQueriesCount !== 'number') s.retriedQueriesCount = 0;
+  if (typeof s.connectionErrorsCount !== 'number') s.connectionErrorsCount = 0;
+  if (typeof s.lastConnectionErrorAt !== 'string') s.lastConnectionErrorAt = '';
+  if (typeof s.transactionFailures !== 'number') s.transactionFailures = 0;
+  if (typeof s.poolRecoveryCount !== 'number') s.poolRecoveryCount = 0;
+  if (!Array.isArray(s.recentSlowQueries)) s.recentSlowQueries = [];
+  return s;
 }
 
 function hashConnectionKey(connectionString: string): string {
@@ -95,6 +278,17 @@ function redactPgErrorMessage(raw: unknown): string {
     .slice(0, 220);
 }
 
+const FATAL_PG_RECOVERY_CODES = new Set(['57P01', '57P02', '57P03']);
+const CONNECTION_PG_ERROR_CODES = new Set(['08000', '08001', '08003', '08004', '08006', '53300', '57P01', '57P02', '57P03']);
+
+function isConnectionPgError(err: any, phase: 'idle' | 'connect' | 'query'): boolean {
+  if (phase === 'connect') return true;
+  const code = String(err?.code || '').toUpperCase();
+  if (CONNECTION_PG_ERROR_CODES.has(code)) return true;
+  const msg = String(err?.message || err || '');
+  return /max_client_conn|too many clients|connection timeout|timeout exceeded when trying to connect|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|Connection terminated|getaddrinfo/i.test(msg);
+}
+
 function recordPgPoolError(state: GlobalPgPoolState, err: any, phase: 'idle' | 'connect' | 'query'): void {
   const msg = redactPgErrorMessage(err);
   const code = String(err?.code || '');
@@ -102,6 +296,16 @@ function recordPgPoolError(state: GlobalPgPoolState, err: any, phase: 'idle' | '
   state.poolErrorsCount += 1;
   state.lastPoolError = msg;
   state.lastPoolErrorAt = nowIso;
+
+  const isTimeoutErr = /timeout|ETIMEDOUT|Query read timeout|statement timeout/i.test(`${msg} ${code}`);
+  if (isTimeoutErr) {
+    state.timeoutCount += 1;
+  }
+
+  if (isConnectionPgError(err, phase)) {
+    state.connectionErrorsCount += 1;
+    state.lastConnectionErrorAt = nowIso;
+  }
 
   const isAcqTimeout =
     phase === 'connect' ||
@@ -113,6 +317,30 @@ function recordPgPoolError(state: GlobalPgPoolState, err: any, phase: 'idle' | '
     state.lastAcquisitionTimeoutAt = nowIso;
     state.poolExhaustionCount += 1;
     state.lastPoolExhaustionAt = nowIso;
+  }
+}
+
+function recordQueryTiming(state: GlobalPgPoolState, sql: string, durationMs: number, ok: boolean): void {
+  const dur = Math.max(0, Math.round(durationMs));
+  state.totalQueryDurationMs += dur;
+  if (dur > state.maxQueryTimeMs) {
+    state.maxQueryTimeMs = dur;
+  }
+  if (!ok) {
+    state.failedRequests += 1;
+  }
+  const slowThreshold = parsePositiveIntEnv('PG_SLOW_QUERY_MS') ?? 500;
+  if (dur >= slowThreshold) {
+    state.slowQueriesCount += 1;
+    state.recentSlowQueries.unshift({
+      query: redactSqlForLog(sql),
+      durationMs: dur,
+      at: new Date().toISOString(),
+      source: 'app_tracker'
+    });
+    if (state.recentSlowQueries.length > 20) {
+      state.recentSlowQueries.length = 20;
+    }
   }
 }
 
@@ -165,6 +393,17 @@ export function getDatabaseUrl(): string {
   );
 }
 
+export function getDirectDatabaseUrl(): string {
+  return sanitizePostgresConnectionString(
+    String(
+      process.env.DIRECT_DATABASE_URL ||
+      process.env.POSTGRES_URL_NON_POOLING ||
+      process.env.LAYERBASE_DIRECT_DATABASE_URL ||
+      getDatabaseUrl()
+    ).trim()
+  );
+}
+
 export function getDatabaseTransportMode(): DatabaseTransportMode {
   const forced = String(process.env.DB_TRANSPORT || '').trim().toLowerCase();
   if (forced === 'gateway') {
@@ -203,6 +442,7 @@ export interface BuildPoolConfigOptions {
   idleTimeoutMillis?: number;
   connectionTimeoutMillis?: number;
   queryTimeoutMs?: number;
+  maxUses?: number;
 }
 
 function parsePositiveIntEnv(...keys: string[]): number | undefined {
@@ -220,7 +460,60 @@ function isServerlessRuntime(): boolean {
 }
 
 function isPoolerConnectionString(connectionString: string): boolean {
-  return /(?:-pooler\.|pgbouncer=true|pooler\.)/i.test(String(connectionString || ''));
+  return /(?:-pooler\.|pgbouncer=true|pooler\.|pooler=true|:(?:6432|6543)(?:\/|\?|$))/i.test(String(connectionString || ''));
+}
+
+export function getDatabaseProviderInfo(connectionString?: string): {
+  provider: string;
+  label: string;
+  pooler: boolean;
+  serverless: boolean;
+} {
+  const serverless = isServerlessRuntime();
+  if (getDatabaseTransportMode() === 'gateway') {
+    return { provider: 'gateway', label: 'PostgreSQL Gateway', pooler: false, serverless };
+  }
+  const urlStr = String(connectionString !== undefined ? connectionString : getDatabaseUrl()).trim();
+  const forced = String(process.env.PG_PROVIDER || '').trim().toLowerCase();
+  const pooler = isPoolerConnectionString(urlStr);
+  if (forced === 'layerbase' || /layerbase\.dev|layerbase\.com/i.test(urlStr)) {
+    return { provider: 'layerbase', label: 'Layerbase Cloud PostgreSQL', pooler, serverless };
+  }
+  if (forced === 'neon' || /neon\.tech/i.test(urlStr)) {
+    return { provider: 'neon', label: 'Neon PostgreSQL', pooler, serverless };
+  }
+  if (forced === 'supabase' || /supabase\.com|supabase\.co/i.test(urlStr)) {
+    return { provider: 'supabase', label: 'Supabase PostgreSQL', pooler, serverless };
+  }
+  return { provider: urlStr ? 'postgresql' : 'unconfigured', label: urlStr ? 'PostgreSQL' : 'غير مهيأ', pooler, serverless };
+}
+
+function getPoolQuerySemaphore(state: GlobalPgPoolState): AsyncSemaphore {
+  const maxPool = Math.max(1, Math.min(25, parsePositiveIntEnv('PG_POOL_MAX') ?? 3));
+  const limit = Math.max(1, Math.min(25, parsePositiveIntEnv('PG_QUERY_CONCURRENCY') ?? maxPool));
+  if (!state.querySemaphore || state.querySemaphoreLimit !== limit) {
+    state.querySemaphore = createAsyncSemaphore(limit);
+    state.querySemaphoreLimit = limit;
+  }
+  return state.querySemaphore;
+}
+
+function getHeavyQuerySemaphore(state: GlobalPgPoolState): AsyncSemaphore {
+  const limit = Math.max(1, Math.min(4, parsePositiveIntEnv('PG_HEAVY_CONCURRENCY') ?? 2));
+  if (!state.heavySemaphore || state.heavySemaphoreLimit !== limit) {
+    state.heavySemaphore = createAsyncSemaphore(limit);
+    state.heavySemaphoreLimit = limit;
+  }
+  return state.heavySemaphore;
+}
+
+export async function runWithHeavyQueryQueue<T>(fn: () => Promise<T>): Promise<T> {
+  const state = getPgSingletonState();
+  return getHeavyQuerySemaphore(state).run(fn);
+}
+
+export function getRecentSlowQueries(): SlowQueryEntry[] {
+  return [...getPgSingletonState().recentSlowQueries];
 }
 
 export function buildPgPoolConfig(
@@ -236,10 +529,12 @@ export function buildPgPoolConfig(
     opts.idleTimeoutMillis ?? (parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? 10000);
   const connectionTimeoutMillis =
     opts.connectionTimeoutMillis ?? (parsePositiveIntEnv('PG_CONN_TIMEOUT_MS') ?? 10000);
-  // Use client-side query_timeout (never startup parameter statement_timeout) for pooler compatibility (Neon, Supabase, PgBouncer)
+  // Use client-side query_timeout (never startup parameter statement_timeout) for pooler compatibility (Layerbase, Neon, PgBouncer)
   const query_timeout =
     opts.queryTimeoutMs ??
     (parsePositiveIntEnv('PG_QUERY_TIMEOUT_MS', 'PG_STATEMENT_TIMEOUT_MS') ?? 30000);
+  const maxUses =
+    opts.maxUses ?? (parsePositiveIntEnv('PG_POOL_MAX_USES') ?? 7500);
 
   return {
     connectionString: sanitized,
@@ -248,45 +543,53 @@ export function buildPgPoolConfig(
     idleTimeoutMillis,
     connectionTimeoutMillis,
     query_timeout,
+    maxUses,
     allowExitOnIdle: true
   };
 }
 
+const foreignProbeSemaphore = createAsyncSemaphore(1);
+
 export async function testDatabaseConnection(connectionString: string): Promise<{ ok: true }> {
   const clean = sanitizePostgresConnectionString(connectionString);
   if (!clean || !/^postgres(ql)?:\/\//i.test(clean)) {
-    throw new Error('VALIDATION_ERROR: صيغة رابط قاعدة بيانات PostgreSQL/Neon غير صالحة (يجب أن يبدأ بـ postgresql://).');
+    throw new Error('VALIDATION_ERROR: صيغة رابط قاعدة بيانات PostgreSQL غير صالحة (يجب أن يبدأ بـ postgresql://).');
   }
   const state = getPgSingletonState();
   const cleanKey = hashConnectionKey(clean);
-  if (state.pool && state.poolConnKey === cleanKey) {
+  if (state.pool && state.poolConnKey === cleanKey && !(state.pool as any).ending) {
+    const sem = getPoolQuerySemaphore(state);
     try {
-      await state.pool.query('SELECT 1 AS ok');
+      await sem.run(async () => {
+        await state.pool!.query('SELECT 1 AS ok');
+      });
       return { ok: true };
     } catch (err: any) {
       recordPgPoolError(state, err, 'query');
       throw new Error(`DATABASE_CONNECTION_ERROR: تعذر الاتصال بقاعدة بيانات PostgreSQL (${redactPgErrorMessage(err).slice(0, 180)}).`);
     }
   }
-  const testPool = new Pool(
-    buildPgPoolConfig(clean, {
-      maxPoolSize: 1,
-      idleTimeoutMillis: 2000,
-      connectionTimeoutMillis: 8000,
-      queryTimeoutMs: 8000
-    })
-  );
-  testPool.on('error', () => {
-    // Prevent unhandled EventEmitter errors on temporary probe pools
+  return foreignProbeSemaphore.run(async () => {
+    const testPool = new Pool(
+      buildPgPoolConfig(clean, {
+        maxPoolSize: 1,
+        idleTimeoutMillis: 2000,
+        connectionTimeoutMillis: 8000,
+        queryTimeoutMs: 8000
+      })
+    );
+    testPool.on('error', () => {
+      // Prevent unhandled EventEmitter errors on temporary probe pools
+    });
+    try {
+      await testPool.query('SELECT 1 AS ok');
+      return { ok: true };
+    } catch (err: any) {
+      throw new Error(`DATABASE_CONNECTION_ERROR: تعذر الاتصال بقاعدة بيانات PostgreSQL (${redactPgErrorMessage(err).slice(0, 180)}).`);
+    } finally {
+      await testPool.end().catch(() => undefined);
+    }
   });
-  try {
-    await testPool.query('SELECT 1 AS ok');
-    return { ok: true };
-  } catch (err: any) {
-    throw new Error(`DATABASE_CONNECTION_ERROR: تعذر الاتصال بقاعدة بيانات PostgreSQL (${redactPgErrorMessage(err).slice(0, 180)}).`);
-  } finally {
-    await testPool.end().catch(() => undefined);
-  }
 }
 
 export async function closePool(): Promise<void> {
@@ -313,6 +616,16 @@ export async function resetPoolForReconfig(nextDatabaseUrl?: string): Promise<vo
   }
 }
 
+function recycleStaleSingletonPool(state: GlobalPgPoolState, brokenPool: pg.Pool): void {
+  if (state.pool !== brokenPool) return;
+  state.pool = null;
+  state.poolConnKey = '';
+  state.poolRecoveryCount += 1;
+  if (!(brokenPool as any).ending) {
+    void brokenPool.end().catch(() => undefined);
+  }
+}
+
 export function getPool(): pg.Pool {
   const state = getPgSingletonState();
   const connectionString = getDatabaseUrl();
@@ -334,10 +647,9 @@ export function getPool(): pg.Pool {
   pool.on('error', (err) => {
     recordPgPoolError(state, err, 'idle');
     console.error('PostgreSQL pool idle error:', redactPgErrorMessage(err));
-    // pg.Pool automatically evicts the failed idle client; only clear singleton if pool is ending
-    if (state.pool === pool && (pool as any).ending) {
-      state.pool = null;
-      state.poolConnKey = '';
+    const code = String((err as any)?.code || '').toUpperCase();
+    if (state.pool === pool && ((pool as any).ending || FATAL_PG_RECOVERY_CODES.has(code))) {
+      recycleStaleSingletonPool(state, pool);
     }
   });
   state.pool = pool;
@@ -358,10 +670,30 @@ export interface PoolMetricsSnapshot {
   idleTimeoutMs: number;
   connectionTimeoutMs: number;
   queryTimeoutMs: number;
+  maxUses: number;
+  queryConcurrencyLimit: number;
+  heavyConcurrencyLimit: number;
+  semaphorePending: number;
+  heavyQueuePending: number;
+  avgQueryTimeMs: number;
+  maxQueryTimeMs: number;
+  concurrentRequests: number;
+  peakConcurrentRequests: number;
+  failedRequests: number;
+  timeoutCount: number;
+  slowQueriesCount: number;
+  retriedQueriesCount: number;
+  slowQueryThresholdMs: number;
+  provider: string;
+  providerLabel: string;
   poolCreatedCount: number;
   poolErrorsCount: number;
   lastPoolError: string;
   lastPoolErrorAt: string;
+  connectionErrorsCount: number;
+  lastConnectionErrorAt: string;
+  transactionFailures: number;
+  poolRecoveryCount: number;
   connectionAcquisitionTimeouts: number;
   lastAcquisitionTimeoutAt: string;
   poolExhausted: boolean;
@@ -381,9 +713,18 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
   const idleTimeoutMs = parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? 10000;
   const connectionTimeoutMs = parsePositiveIntEnv('PG_CONN_TIMEOUT_MS') ?? 10000;
   const queryTimeoutMs = parsePositiveIntEnv('PG_QUERY_TIMEOUT_MS', 'PG_STATEMENT_TIMEOUT_MS') ?? 30000;
-  const poolerDetected = isPoolerConnectionString(getDatabaseUrl());
+  const maxUses = parsePositiveIntEnv('PG_POOL_MAX_USES') ?? 7500;
+  const slowQueryThresholdMs = parsePositiveIntEnv('PG_SLOW_QUERY_MS') ?? 500;
+  const querySem = getPoolQuerySemaphore(state);
+  const heavySem = getHeavyQuerySemaphore(state);
+  const providerInfo = getDatabaseProviderInfo();
+  const poolerDetected = providerInfo.pooler;
+  const avgQueryTimeMs =
+    state.totalQueriesExecuted > 0
+      ? Math.round((state.totalQueryDurationMs / state.totalQueriesExecuted) * 10) / 10
+      : 0;
   const concurrencyFormulaNote =
-    `PG_POOL_MAX=${maxPoolSize} · idleTimeout=${idleTimeoutMs}ms · connTimeout=${connectionTimeoutMs}ms · queryTimeout=${queryTimeoutMs}ms؛ الحد الفعلي للاتصالات المتزامنة = (عدد مثيلات Vercel النشطة × PG_POOL_MAX) + هامش إداري.`;
+    `PG_POOL_MAX=${maxPoolSize} · Concurrency=${querySem.maxConcurrent} · HeavyQueue=${heavySem.maxConcurrent} · maxUses=${maxUses} · idleTimeout=${idleTimeoutMs}ms · queryTimeout=${queryTimeoutMs}ms (${providerInfo.label}).`;
 
   if (getDatabaseTransportMode() === 'gateway') {
     const gw = getGatewayPoolMetricsSnapshot();
@@ -397,10 +738,30 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
       idleTimeoutMs,
       connectionTimeoutMs,
       queryTimeoutMs,
+      maxUses,
+      queryConcurrencyLimit: querySem.maxConcurrent,
+      heavyConcurrencyLimit: heavySem.maxConcurrent,
+      semaphorePending: 0,
+      heavyQueuePending: 0,
+      avgQueryTimeMs: 0,
+      maxQueryTimeMs: 0,
+      concurrentRequests: 0,
+      peakConcurrentRequests: 0,
+      failedRequests: 0,
+      timeoutCount: 0,
+      slowQueriesCount: 0,
+      retriedQueriesCount: 0,
+      slowQueryThresholdMs,
+      provider: providerInfo.provider,
+      providerLabel: providerInfo.label,
       poolCreatedCount: gw.initialized ? 1 : 0,
       poolErrorsCount: 0,
       lastPoolError: '',
       lastPoolErrorAt: '',
+      connectionErrorsCount: 0,
+      lastConnectionErrorAt: '',
+      transactionFailures: 0,
+      poolRecoveryCount: 0,
       connectionAcquisitionTimeouts: 0,
       lastAcquisitionTimeoutAt: '',
       poolExhausted: Boolean(gw.waitingCount > 0 && gw.totalCount >= gw.maxPoolSize),
@@ -443,10 +804,30 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
     idleTimeoutMs,
     connectionTimeoutMs,
     queryTimeoutMs,
+    maxUses,
+    queryConcurrencyLimit: querySem.maxConcurrent,
+    heavyConcurrencyLimit: heavySem.maxConcurrent,
+    semaphorePending: querySem.pendingCount,
+    heavyQueuePending: heavySem.pendingCount,
+    avgQueryTimeMs,
+    maxQueryTimeMs: state.maxQueryTimeMs,
+    concurrentRequests: state.concurrentRequests,
+    peakConcurrentRequests: state.peakConcurrentRequests,
+    failedRequests: state.failedRequests,
+    timeoutCount: state.timeoutCount,
+    slowQueriesCount: state.slowQueriesCount,
+    retriedQueriesCount: state.retriedQueriesCount,
+    slowQueryThresholdMs,
+    provider: providerInfo.provider,
+    providerLabel: providerInfo.label,
     poolCreatedCount: state.poolCreatedCount,
     poolErrorsCount: state.poolErrorsCount,
     lastPoolError: state.lastPoolError,
     lastPoolErrorAt: state.lastPoolErrorAt,
+    connectionErrorsCount: state.connectionErrorsCount,
+    lastConnectionErrorAt: state.lastConnectionErrorAt,
+    transactionFailures: state.transactionFailures,
+    poolRecoveryCount: state.poolRecoveryCount,
     connectionAcquisitionTimeouts: state.connectionAcquisitionTimeouts,
     lastAcquisitionTimeoutAt: state.lastAcquisitionTimeoutAt,
     poolExhausted,
@@ -506,105 +887,185 @@ function createExecutorFromPoolResolver(
   resolvePool: () => pg.Pool,
   telemetryState: GlobalPgPoolState | null
 ): DbExecutor {
-  return {
-    async query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
-      const pool = resolvePool();
-      if (telemetryState) {
-        telemetryState.activeQueries += 1;
-        telemetryState.totalQueriesExecuted += 1;
-        telemetryState.lastQueryAt = new Date().toISOString();
-      }
+  const localSem = telemetryState ? null : createAsyncSemaphore(3);
+
+  const runDirectQueryWithRetry = async <T extends QueryResultRow = any>(
+    pool: pg.Pool,
+    text: string,
+    params?: any[]
+  ): Promise<{ rows: T[]; rowCount: number | null }> => {
+    const canRetry = isIdempotentReadSql(text);
+    const maxRetries = canRetry ? Math.min(3, parsePositiveIntEnv('PG_READ_RETRY_MAX') ?? 2) : 0;
+    let attempt = 0;
+    while (true) {
       try {
         const res = await pool.query<T>(text, params);
         return { rows: res.rows, rowCount: res.rowCount };
       } catch (err: any) {
-        if (telemetryState) {
-          recordPgPoolError(telemetryState, err, 'query');
+        if (canRetry && attempt < maxRetries && isTransientPgError(err)) {
+          attempt += 1;
+          if (telemetryState) {
+            telemetryState.retriedQueriesCount += 1;
+          }
+          const delayMs = 70 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 40);
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
         }
         throw err;
+      }
+    }
+  };
+
+  return {
+    async query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
+      const pool = resolvePool();
+      const sem = telemetryState ? getPoolQuerySemaphore(telemetryState) : localSem!;
+      if (telemetryState) {
+        telemetryState.concurrentRequests += 1;
+        if (telemetryState.concurrentRequests > telemetryState.peakConcurrentRequests) {
+          telemetryState.peakConcurrentRequests = telemetryState.concurrentRequests;
+        }
+      }
+      try {
+        return await sem.run(async () => {
+          const startedMs = Date.now();
+          if (telemetryState) {
+            telemetryState.activeQueries += 1;
+            telemetryState.totalQueriesExecuted += 1;
+            telemetryState.lastQueryAt = new Date().toISOString();
+          }
+          let succeeded = false;
+          try {
+            const res = await runDirectQueryWithRetry<T>(pool, text, params);
+            succeeded = true;
+            return res;
+          } catch (err: any) {
+            if (telemetryState) {
+              recordPgPoolError(telemetryState, err, 'query');
+            }
+            throw err;
+          } finally {
+            const elapsedMs = Date.now() - startedMs;
+            if (telemetryState) {
+              telemetryState.activeQueries = Math.max(0, telemetryState.activeQueries - 1);
+              recordQueryTiming(telemetryState, text, elapsedMs, succeeded);
+            }
+          }
+        });
       } finally {
         if (telemetryState) {
-          telemetryState.activeQueries = Math.max(0, telemetryState.activeQueries - 1);
+          telemetryState.concurrentRequests = Math.max(0, telemetryState.concurrentRequests - 1);
         }
       }
     },
     async withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T> {
       const pool = resolvePool();
-      let client: pg.PoolClient;
-      try {
-        client = await pool.connect();
-      } catch (connErr: any) {
-        if (telemetryState) {
-          recordPgPoolError(telemetryState, connErr, 'connect');
-        }
-        throw connErr;
-      }
+      const sem = telemetryState ? getPoolQuerySemaphore(telemetryState) : localSem!;
       if (telemetryState) {
-        telemetryState.activeTransactions += 1;
+        telemetryState.concurrentRequests += 1;
+        if (telemetryState.concurrentRequests > telemetryState.peakConcurrentRequests) {
+          telemetryState.peakConcurrentRequests = telemetryState.concurrentRequests;
+        }
       }
-      let inTx = false;
-      let txAborted = false;
-      let releaseErr: Error | undefined;
       try {
-        await client.query('BEGIN');
-        inTx = true;
-        const txClient: DbClient = {
-          async query<R extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<R>> {
-            const control = isSavepointControlSql(text);
-            if (txAborted && !control) {
-              throw new Error('TRANSACTION_ABORTED: لا يمكن تنفيذ استعلام بعد فشل استعلام سابق داخل نفس المعاملة؛ تم إيقاف المعاملة لتنفيذ ROLLBACK.');
-            }
+        return await sem.run(async () => {
+          let client: pg.PoolClient;
+          try {
+            client = await pool.connect();
+          } catch (connErr: any) {
             if (telemetryState) {
-              telemetryState.activeQueries += 1;
-              telemetryState.totalQueriesExecuted += 1;
-              telemetryState.lastQueryAt = new Date().toISOString();
-            }
-            try {
-              const res = await client.query<R>(text, params);
-              if (/^\s*ROLLBACK\s+TO\s+SAVEPOINT\b/i.test(String(text || ''))) {
-                txAborted = false;
+              telemetryState.failedRequests += 1;
+              telemetryState.transactionFailures += 1;
+              recordPgPoolError(telemetryState, connErr, 'connect');
+              const code = String(connErr?.code || '').toUpperCase();
+              if (FATAL_PG_RECOVERY_CODES.has(code)) {
+                recycleStaleSingletonPool(telemetryState, pool);
               }
-              return { rows: res.rows, rowCount: res.rowCount };
-            } catch (qErr: any) {
-              const isSpAttemptOutsideTx = /^\s*SAVEPOINT\b/i.test(String(text || '')) && String(qErr?.code || '') === '25P01';
-              if (!isSpAttemptOutsideTx && !/^\s*(SAVEPOINT|RELEASE\s+SAVEPOINT)\b/i.test(String(text || ''))) {
-                txAborted = true;
+            }
+            throw connErr;
+          }
+          if (telemetryState) {
+            telemetryState.activeTransactions += 1;
+          }
+          let inTx = false;
+          let txAborted = false;
+          let releaseErr: Error | undefined;
+          try {
+            await client.query('BEGIN');
+            inTx = true;
+            const txClient: DbClient = {
+              async query<R extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<R>> {
+                const control = isSavepointControlSql(text);
+                if (txAborted && !control) {
+                  throw new Error('TRANSACTION_ABORTED: لا يمكن تنفيذ استعلام بعد فشل استعلام سابق داخل نفس المعاملة؛ تم إيقاف المعاملة لتنفيذ ROLLBACK.');
+                }
+                const qStart = Date.now();
                 if (telemetryState) {
-                  recordPgPoolError(telemetryState, qErr, 'query');
+                  telemetryState.activeQueries += 1;
+                  telemetryState.totalQueriesExecuted += 1;
+                  telemetryState.lastQueryAt = new Date().toISOString();
+                }
+                let qOk = false;
+                try {
+                  const res = await client.query<R>(text, params);
+                  if (/^\s*ROLLBACK\s+TO\s+SAVEPOINT\b/i.test(String(text || ''))) {
+                    txAborted = false;
+                  }
+                  qOk = true;
+                  return { rows: res.rows, rowCount: res.rowCount };
+                } catch (qErr: any) {
+                  const isSpAttemptOutsideTx = /^\s*SAVEPOINT\b/i.test(String(text || '')) && String(qErr?.code || '') === '25P01';
+                  if (!isSpAttemptOutsideTx && !/^\s*(SAVEPOINT|RELEASE\s+SAVEPOINT)\b/i.test(String(text || ''))) {
+                    txAborted = true;
+                    if (telemetryState) {
+                      recordPgPoolError(telemetryState, qErr, 'query');
+                    }
+                  } else {
+                    qOk = true;
+                  }
+                  throw qErr;
+                } finally {
+                  const qElapsed = Date.now() - qStart;
+                  if (telemetryState) {
+                    telemetryState.activeQueries = Math.max(0, telemetryState.activeQueries - 1);
+                    recordQueryTiming(telemetryState, text, qElapsed, qOk);
+                  }
                 }
               }
-              throw qErr;
-            } finally {
-              if (telemetryState) {
-                telemetryState.activeQueries = Math.max(0, telemetryState.activeQueries - 1);
+            };
+            const out = await fn(txClient);
+            if (txAborted) {
+              throw new Error('TRANSACTION_ABORTED: المعاملة في حالة فشل ويجب التراجع عنها (ROLLBACK) بدلاً من الحفظ (COMMIT).');
+            }
+            await client.query('COMMIT');
+            inTx = false;
+            return out;
+          } catch (err) {
+            if (telemetryState) {
+              telemetryState.transactionFailures += 1;
+            }
+            if (inTx) {
+              try {
+                await client.query('ROLLBACK');
+              } catch (rbErr: any) {
+                // Destroy connection rather than returning an open/aborted transaction socket to pg.Pool
+                releaseErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr || 'ROLLBACK_FAILED'));
+              } finally {
+                inTx = false;
               }
             }
-          }
-        };
-        const out = await fn(txClient);
-        if (txAborted) {
-          throw new Error('TRANSACTION_ABORTED: المعاملة في حالة فشل ويجب التراجع عنها (ROLLBACK) بدلاً من الحفظ (COMMIT).');
-        }
-        await client.query('COMMIT');
-        inTx = false;
-        return out;
-      } catch (err) {
-        if (inTx) {
-          try {
-            await client.query('ROLLBACK');
-          } catch (rbErr: any) {
-            // Destroy connection rather than returning an open/aborted transaction socket to pg.Pool
-            releaseErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr || 'ROLLBACK_FAILED'));
+            throw err;
           } finally {
-            inTx = false;
+            if (telemetryState) {
+              telemetryState.activeTransactions = Math.max(0, telemetryState.activeTransactions - 1);
+            }
+            client.release(releaseErr);
           }
-        }
-        throw err;
+        });
       } finally {
         if (telemetryState) {
-          telemetryState.activeTransactions = Math.max(0, telemetryState.activeTransactions - 1);
+          telemetryState.concurrentRequests = Math.max(0, telemetryState.concurrentRequests - 1);
         }
-        client.release(releaseErr);
       }
     }
   };
@@ -2458,7 +2919,25 @@ export async function normalizeSwappedRgReservationNumbers(client: DbClient): Pr
   return repairedCount;
 }
 
-export async function runLifecycleAndNationalIdMaintenance(executor: DbExecutor): Promise<void> {
+const LIFECYCLE_MAINTENANCE_VERSION = '2026_12_layerbase_v1';
+
+export async function runLifecycleAndNationalIdMaintenance(
+  executor: DbExecutor,
+  opts: { force?: boolean } = {}
+): Promise<void> {
+  if (!opts.force) {
+    try {
+      const markerRes = await executor.query<{ value: string }>(
+        `SELECT value FROM settings WHERE key = 'lifecycle_maintenance_version' LIMIT 1`
+      );
+      if (String(markerRes?.rows?.[0]?.value || '') === LIFECYCLE_MAINTENANCE_VERSION) {
+        return;
+      }
+    } catch {
+      // Proceed cleanly in mock/first-boot environments
+    }
+  }
+
   // 1) Remove rejected/cancelled statuses from settings.excluded_statuses if seeded earlier
   try {
     const setRes = await executor.query<{ value: string }>(
@@ -2737,14 +3216,25 @@ export async function runLifecycleAndNationalIdMaintenance(executor: DbExecutor)
       `SELECT id, source_reservation_id, reservation_number, reference_number,
               original_status_code, original_status_ar, internal_status,
               is_source_rejected, is_source_cancelled, raw_json
-       FROM reservations`
+       FROM reservations
+       WHERE deleted_at IS NULL
+         AND (
+           COALESCE(is_source_rejected, FALSE) = TRUE
+           OR COALESCE(is_source_cancelled, FALSE) = TRUE
+           OR LOWER(COALESCE(original_status_code, '') || ' ' || COALESCE(original_status_ar, '') || ' ' || COALESCE(internal_status, '')) ~ '(cancel|reject|declin|refus|ملغ|مرفوض)'
+         )
+       LIMIT 2000`
     );
 
     const allRows = lifecycleRes?.rows || [];
-    const usedResNumbers = new Set<string>();
-    for (const row of allRows) {
-      const rn = String(row.reservation_number || '').trim();
-      if (rn) usedResNumbers.add(rn);
+    let usedResNumbers = new Set<string>();
+    if (allRows.length > 0) {
+      const existingNumsRes = await executor.query<{ reservation_number: string }>(
+        `SELECT reservation_number FROM reservations WHERE COALESCE(reservation_number, '') <> ''`
+      );
+      usedResNumbers = new Set(
+        (existingNumsRes?.rows || []).map((row) => String(row.reservation_number || '').trim()).filter(Boolean)
+      );
     }
 
     for (const r of allRows) {
@@ -2859,6 +3349,17 @@ export async function runLifecycleAndNationalIdMaintenance(executor: DbExecutor)
     }
   } catch {
     // Non-fatal
+  }
+
+  try {
+    await executor.query(
+      `INSERT INTO settings (key, value, updated_by, updated_at)
+       VALUES ('lifecycle_maintenance_version', $1, 'SYSTEM_MAINTENANCE', NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [LIFECYCLE_MAINTENANCE_VERSION]
+    );
+  } catch {
+    // Non-fatal in unit/mock environments without writable settings table
   }
 }
 

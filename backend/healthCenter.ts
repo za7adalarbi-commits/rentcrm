@@ -1,5 +1,13 @@
 import { crmCore, generateId, type AuthSession } from './auth.js';
-import { getPoolMetrics, runWithSavepoint, type DbClient, type DbExecutor } from './db.js';
+import {
+  getDatabaseProviderInfo,
+  getPoolMetrics,
+  getRecentSlowQueries,
+  runBoundedPromises,
+  runWithSavepoint,
+  type DbClient,
+  type DbExecutor
+} from './db.js';
 import { redactSensitiveText } from './logger.js';
 import { testRgApiConnectionSafe } from './rgApiClient.js';
 import { SCHEMA_SQL } from './schemaSql.js';
@@ -597,7 +605,17 @@ async function collectDatabaseHealth(executor: DbExecutor) {
   let pgStatStatementsAvailable = false;
   let tableStats: any[] = [];
   let recentErrors: any[] = [];
-  let errorCounts = { total24h: 0, total7d: 0, sqlErrors: 0, txErrors: 0, syncErrors: 0, activeSinceLastClean: 0 };
+  let errorCounts = {
+    total24h: 0,
+    total7d: 0,
+    sqlErrors: 0,
+    txErrors: 0,
+    syncErrors: 0,
+    activeSinceLastClean: 0,
+    transactionFailures: poolMetrics.transactionFailures,
+    connectionErrorsCount: poolMetrics.connectionErrorsCount,
+    poolRecoveryCount: poolMetrics.poolRecoveryCount
+  };
   let lastSuccessAt = connected ? new Date().toISOString() : '';
   let lastConnectionError: any = null;
   let active24hCount = 0;
@@ -606,9 +624,9 @@ async function collectDatabaseHealth(executor: DbExecutor) {
 
   if (connected) {
     try {
-      const [maxConnQ, actQ, dbStatQ, tblStatQ, errQ, errSummaryQ, prevOkQ] = await Promise.all([
-        capDb('max_connections', () => executor.query<{ max_conn: number }>(`SELECT current_setting('max_connections')::int AS max_conn`), [{ max_conn: 0 }]),
-        capDb('pg_stat_activity', () => executor.query<{
+      const [maxConnQ, actQ, dbStatQ, tblStatQ, errQ, errSummaryQ, prevOkQ] = await runBoundedPromises([
+        () => capDb('max_connections', () => executor.query<{ max_conn: number }>(`SELECT current_setting('max_connections')::int AS max_conn`), [{ max_conn: 0 }]),
+        () => capDb('pg_stat_activity', () => executor.query<{
           state: string;
           wait_event_type: string | null;
           cnt: number;
@@ -622,7 +640,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
            WHERE datname = current_database()
            GROUP BY 1, 2`
         )),
-        capDb('pg_stat_database', () => executor.query<{
+        () => capDb('pg_stat_database', () => executor.query<{
           xact_commit: string;
           xact_rollback: string;
           blks_hit: string;
@@ -636,7 +654,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
            WHERE datname = current_database()
            LIMIT 1`
         )),
-        capDb('pg_stat_user_tables', () => executor.query<{
+        () => capDb('pg_stat_user_tables', () => executor.query<{
           table_name: string;
           live_rows: string;
           dead_tuples: string;
@@ -656,13 +674,13 @@ async function collectDatabaseHealth(executor: DbExecutor) {
            ORDER BY pg_total_relation_size(relid) DESC
            LIMIT 20`
         )),
-        capDb('error_logs', () => executor.query(
+        () => capDb('error_logs', () => executor.query(
           `SELECT id, context, action, message, stack, created_at
            FROM error_logs
            ORDER BY created_at DESC
            LIMIT 30`
         )),
-        capDb('error_summary', () => executor.query<{
+        () => capDb('error_summary', () => executor.query<{
           total_24h: number;
           total_7d: number;
           sql_errs: number;
@@ -677,10 +695,10 @@ async function collectDatabaseHealth(executor: DbExecutor) {
              COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days' AND (context ~* 'sync' OR action ~* 'sync|pull'))::int AS sync_errs
            FROM error_logs`
         )),
-        capDb('prev_health_run', () => executor.query<{ finished_at: any }>(
+        () => capDb('prev_health_run', () => executor.query<{ finished_at: any }>(
           `SELECT finished_at FROM health_center_runs WHERE overall_status <> 'critical' ORDER BY finished_at DESC NULLS LAST LIMIT 1`
         ))
-      ]);
+      ], 3);
 
       maxConnections = num(maxConnQ.rows?.[0]?.max_conn, 0);
 
@@ -736,7 +754,10 @@ async function collectDatabaseHealth(executor: DbExecutor) {
           sqlErrors: num(es.sql_errs, 0),
           txErrors: num(es.tx_errs, 0),
           syncErrors: num(es.sync_errs, 0),
-          activeSinceLastClean: 0
+          activeSinceLastClean: 0,
+          transactionFailures: poolMetrics.transactionFailures,
+          connectionErrorsCount: poolMetrics.connectionErrorsCount,
+          poolRecoveryCount: poolMetrics.poolRecoveryCount
         };
       }
 
@@ -835,6 +856,26 @@ async function collectDatabaseHealth(executor: DbExecutor) {
           maxMs: num(q.dur_ms, 0)
         }));
       }
+
+      const appTrackedSlow = getRecentSlowQueries();
+      if (appTrackedSlow.length > 0) {
+        const seenSql = new Set(slowQueries.map((s) => str(s.query)));
+        for (const entry of appTrackedSlow) {
+          const cleanSql = redactSensitiveText(entry.query);
+          if (!seenSql.has(cleanSql)) {
+            seenSql.add(cleanSql);
+            slowQueries.push({
+              source: 'app_tracker',
+              query: cleanSql,
+              calls: 1,
+              meanMs: num(entry.durationMs, 0),
+              maxMs: num(entry.durationMs, 0),
+              at: entry.at
+            });
+          }
+        }
+        slowQueries = slowQueries.slice(0, 12);
+      }
     } catch (innerErr: any) {
       probeError = redactSensitiveText(innerErr?.message || 'HEALTH_COLLECT_ERROR').slice(0, 300);
     }
@@ -903,8 +944,9 @@ async function collectDatabaseHealth(executor: DbExecutor) {
       : (activeTxErrors > 0
         ? 'transaction'
         : (queryErrors.length > 0 ? 'query' : (active24hCount > 0 || poolMetrics.poolErrorsCount > 0 ? 'runtime' : 'none'))));
+  const providerInfo = getDatabaseProviderInfo();
   const recommendedAction = !connected
-    ? 'تحقق من متغير DATABASE_URL واتصال خادم Neon PostgreSQL.'
+    ? `تحقق من متغير DATABASE_URL واتصال خادم ${providerInfo.label}.`
     : (connectionWarning
       ? connectionWarning
       : (activeTxErrors > 0
@@ -920,9 +962,25 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     latencyMs,
     pgVersion,
     dbName,
+    provider: providerInfo.provider,
+    providerLabel: providerInfo.label,
     probeError,
     queryErrors,
     pool: poolMetrics,
+    performance: {
+      avgQueryTimeMs: poolMetrics.avgQueryTimeMs,
+      maxQueryTimeMs: poolMetrics.maxQueryTimeMs,
+      concurrentRequests: poolMetrics.concurrentRequests,
+      peakConcurrentRequests: poolMetrics.peakConcurrentRequests,
+      failedRequests: poolMetrics.failedRequests,
+      timeoutCount: poolMetrics.timeoutCount,
+      slowQueriesCount: poolMetrics.slowQueriesCount,
+      retriedQueriesCount: poolMetrics.retriedQueriesCount,
+      slowQueryThresholdMs: poolMetrics.slowQueryThresholdMs,
+      transactionFailures: poolMetrics.transactionFailures,
+      connectionErrorsCount: poolMetrics.connectionErrorsCount,
+      poolRecoveryCount: poolMetrics.poolRecoveryCount
+    },
     connections: {
       maxConnections,
       ...activityStats,
@@ -941,7 +999,12 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     lastSuccessfulCheck: lastSuccessAt,
     latestFailure,
     errorCategory,
-    affectedComponent: 'neon_postgresql',
+    affectedComponent:
+      providerInfo.provider === 'layerbase'
+        ? 'layerbase_postgresql'
+        : providerInfo.provider === 'neon'
+          ? 'neon_postgresql'
+          : 'postgresql',
     errorCount: active24hCount + queryErrors.length + poolMetrics.connectionAcquisitionTimeouts + (probeError ? 1 : 0),
     recommendedAction,
     repairHistory: []
@@ -960,13 +1023,13 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
     }
   };
 
-  const [tblQ, colQ, conQ, fkQ, idxQ, migQ] = await Promise.all([
-    capSchema('tables', () =>
+  const [tblQ, colQ, conQ, fkQ, idxQ, migQ] = await runBoundedPromises([
+    () => capSchema('tables', () =>
       executor.query<{ table_name: string }>(
         `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`
       )
     ),
-    capSchema('columns', () =>
+    () => capSchema('columns', () =>
       executor.query<LiveColumnRecord>(
         `SELECT table_name, column_name, data_type, is_nullable
          FROM information_schema.columns
@@ -974,7 +1037,7 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
          ORDER BY table_name, ordinal_position`
       )
     ),
-    capSchema('constraints', () =>
+    () => capSchema('constraints', () =>
       executor.query<LiveConstraintRecord>(
         `SELECT table_name, constraint_name, constraint_type
          FROM information_schema.table_constraints
@@ -982,7 +1045,7 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
          ORDER BY table_name, constraint_name`
       )
     ),
-    capSchema('fk_rules', () =>
+    () => capSchema('fk_rules', () =>
       executor.query<LiveFkDetailRecord>(
         `SELECT tc.table_name, tc.constraint_name, rc.delete_rule, pgc.convalidated
          FROM information_schema.table_constraints tc
@@ -997,17 +1060,17 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
          ORDER BY tc.table_name, tc.constraint_name`
       )
     ),
-    capSchema('indexes', () =>
+    () => capSchema('indexes', () =>
       executor.query<LiveIndexRecord>(
         `SELECT tablename, indexname FROM pg_indexes WHERE schemaname = 'public' ORDER BY tablename, indexname`
       )
     ),
-    capSchema('migrations', () =>
+    () => capSchema('migrations', () =>
       executor.query<{ id: string; description: string; applied_at: any }>(
         `SELECT id, description, applied_at FROM schema_migrations ORDER BY applied_at ASC`
       )
     )
-  ]);
+  ], 3);
 
   const diff = diffSchemaManifest(
     manifest,
@@ -1059,7 +1122,7 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
     recommendedAction: diff.pendingMigrations.length
       ? 'نفّذ الترحيلات المعلقة (Migrations) أو أعد تشغيل تهيئة القاعدة الآمنة.'
       : ((diff.missingTables.length || diff.missingColumns.length || diff.constraintMismatches.length)
-        ? 'تأكد من مطابقة بنية Neon مع مخطط schemaSql.ts.'
+        ? `تأكد من مطابقة بنية ${getDatabaseProviderInfo().label} مع مخطط schemaSql.ts.`
         : ''),
     repairHistory: migQ.rows || []
   };
@@ -1076,8 +1139,8 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
     }
   };
 
-  const [countsQ, dupSrcQ, swappedRgQ, orphanExtQ, orphanFuQ, incompleteCustQ, extMismatchQ, extMismatchTotalQ, dualFlagQ, latestDiQ, openDiIssuesQ, openDiSeverityQ] = await Promise.all([
-    capDi('counts', () =>
+  const [countsQ, dupSrcQ, swappedRgQ, orphanExtQ, orphanFuQ, incompleteCustQ, extMismatchQ, extMismatchTotalQ, dualFlagQ, latestDiQ, openDiIssuesQ, openDiSeverityQ] = await runBoundedPromises([
+    () => capDi('counts', () =>
       executor.query<{
         reservations_cnt: number;
         customers_cnt: number;
@@ -1097,7 +1160,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
            (SELECT COUNT(*)::int FROM notifications WHERE deleted_at IS NULL) AS active_notifs_cnt`
       )
     ),
-    capDi('duplicates', () =>
+    () => capDi('duplicates', () =>
       executor.query<{ source_reservation_id: string; cnt: number }>(
         `SELECT source_reservation_id, COUNT(*)::int AS cnt
          FROM reservations
@@ -1107,7 +1170,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
          LIMIT 25`
       )
     ),
-    capDi('swapped_rg_numbers', () =>
+    () => capDi('swapped_rg_numbers', () =>
       executor.query<{ id: string; reservation_number: string; source_reservation_id: string; reference_number: string }>(
         `SELECT id, reservation_number, source_reservation_id, reference_number
          FROM reservations
@@ -1118,7 +1181,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
          LIMIT 30`
       )
     ),
-    capDi('orphan_extensions', () =>
+    () => capDi('orphan_extensions', () =>
       executor.query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt
          FROM extensions e
@@ -1127,7 +1190,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       ),
       [{ cnt: 0 }]
     ),
-    capDi('orphan_children', () =>
+    () => capDi('orphan_children', () =>
       executor.query<{ orphan_follow_ups: number; orphan_assignments: number; orphan_notes: number }>(
         `SELECT
            (SELECT COUNT(*)::int FROM follow_ups f LEFT JOIN reservations r ON r.id = f.reservation_id WHERE r.id IS NULL) AS orphan_follow_ups,
@@ -1136,7 +1199,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       ),
       [{ orphan_follow_ups: 0, orphan_assignments: 0, orphan_notes: 0 }]
     ),
-    capDi('incomplete_customers', () =>
+    () => capDi('incomplete_customers', () =>
       executor.query<{ missing_id: number; missing_phone: number; missing_email: number }>(
         `SELECT
            COUNT(*) FILTER (WHERE COALESCE(TRIM(id_number), '') IN ('', '-', '—', '0', 'غير متاح', 'غير محدد'))::int AS missing_id,
@@ -1146,7 +1209,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       ),
       [{ missing_id: 0, missing_phone: 0, missing_email: 0 }]
     ),
-    capDi('extensions_count_mismatches', () =>
+    () => capDi('extensions_count_mismatches', () =>
       executor.query<{ reservation_number: string; stored_cnt: number; actual_cnt: number }>(
         `SELECT r.reservation_number, r.extensions_count::int AS stored_cnt, COUNT(e.id)::int AS actual_cnt
          FROM reservations r
@@ -1157,7 +1220,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
          LIMIT 25`
       )
     ),
-    capDi('extensions_count_mismatches_total', () =>
+    () => capDi('extensions_count_mismatches_total', () =>
       executor.query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt
          FROM (
@@ -1171,24 +1234,24 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       ),
       [{ cnt: 0 }]
     ),
-    capDi('dual_lifecycle_flags', () =>
+    () => capDi('dual_lifecycle_flags', () =>
       executor.query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt FROM reservations WHERE deleted_at IS NULL AND COALESCE(is_source_cancelled, FALSE) = TRUE AND COALESCE(is_source_rejected, FALSE) = TRUE`
       ),
       [{ cnt: 0 }]
     ),
-    capDi('latest_di_run', () =>
+    () => capDi('latest_di_run', () =>
       executor.query(
         `SELECT * FROM data_integrity_runs WHERE status IN ('completed', 'partial') ORDER BY started_at DESC LIMIT 1`
       )
     ),
-    capDi('open_di_issues', () =>
+    () => capDi('open_di_issues', () =>
       executor.query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt FROM data_integrity_issues WHERE resolution_status = 'open'`
       ),
       [{ cnt: 0 }]
     ),
-    capDi('open_di_issues_severity', () =>
+    () => capDi('open_di_issues_severity', () =>
       executor.query<{ severity: string; cnt: number }>(
         `SELECT COALESCE(NULLIF(LOWER(TRIM(severity)), ''), 'medium') AS severity, COUNT(*)::int AS cnt
          FROM data_integrity_issues
@@ -1421,12 +1484,12 @@ async function collectSyncHealth(
     }
   };
 
-  const [workerQ, outboxLeaseQ, logsQ, cpQ, outboxCountsQ, outboxErrBreakdownQ, outboxCatStatsQ, outboxRecentErrQ, lastOutboxSentQ, lastUpsertQ, syncSecretDiag, rgTokenDiag, gasFlowDiag, serverCfg] = await Promise.all([
-    capSync('sync_worker_state', () => executor.query(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`)),
-    capSync('outbox_worker_lease', () => executor.query(`SELECT status, is_syncing, last_trigger_type, worker_heartbeat_at FROM sync_worker_state WHERE id = 'outbox_mirror' LIMIT 1`)),
-    capSync('sync_log', () => executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 20`)),
-    capSync('sync_checkpoints', () => executor.query(`SELECT * FROM sync_checkpoints ORDER BY updated_at DESC LIMIT 20`)),
-    capSync('outbox_counts', () =>
+  const [workerQ, outboxLeaseQ, logsQ, cpQ, outboxCountsQ, outboxErrBreakdownQ, outboxCatStatsQ, outboxRecentErrQ, lastOutboxSentQ, lastUpsertQ, syncSecretDiag, rgTokenDiag, gasFlowDiag, serverCfg] = await runBoundedPromises([
+    () => capSync('sync_worker_state', () => executor.query(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`)),
+    () => capSync('outbox_worker_lease', () => executor.query(`SELECT status, is_syncing, last_trigger_type, worker_heartbeat_at FROM sync_worker_state WHERE id = 'outbox_mirror' LIMIT 1`)),
+    () => capSync('sync_log', () => executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 20`)),
+    () => capSync('sync_checkpoints', () => executor.query(`SELECT * FROM sync_checkpoints ORDER BY updated_at DESC LIMIT 20`)),
+    () => capSync('outbox_counts', () =>
       executor.query<{
         sent_cnt: number;
         pending_cnt: number;
@@ -1531,7 +1594,7 @@ async function collectSyncHealth(
        ),
        [{ sent_cnt: 0, pending_cnt: 0, processing_cnt: 0, retry_cnt: 0, retry_with_error_cnt: 0, failed_cnt: 0, permanent_failed_cnt: 0, quarantined_bulk_cnt: 0, missing_idempotency_cnt: 0, missing_idempotency_total_cnt: 0, stale_processing_cnt: 0, failed_attempts_cnt: 0, last_error_at: null, oldest_unsynced_at: null, oldest_pending_at: null, total_cnt: 0 }]
      ),
-    capSync('outbox_breakdown', () =>
+    () => capSync('outbox_breakdown', () =>
       executor.query<{ err: string; cnt: number }>(
         `SELECT COALESCE(NULLIF(TRIM(last_error), ''), '[EMPTY_ERROR_RECORDED]') AS err, COUNT(*)::int AS cnt
          FROM sheets_mirror_outbox
@@ -1542,7 +1605,7 @@ async function collectSyncHealth(
          LIMIT 10`
       )
     ),
-    capSync('outbox_category_stats', () =>
+    () => capSync('outbox_category_stats', () =>
       executor.query<{ category: string; err: string; cnt: number; first_seen_at: any; last_seen_at: any }>(
         `SELECT
            CASE
@@ -1567,7 +1630,7 @@ async function collectSyncHealth(
          LIMIT 12`
       ).catch(() => ({ rows: [] as any[] }))
     ),
-    capSync('outbox_recent_errors', () =>
+    () => capSync('outbox_recent_errors', () =>
       executor.query<{ id: string; entity_type: string; entity_id: string; action: string; status: string; retry_count: number; last_error: string; updated_at: any }>(
         `SELECT id, entity_type, entity_id, action, status, retry_count, last_error, updated_at
          FROM sheets_mirror_outbox
@@ -1577,7 +1640,7 @@ async function collectSyncHealth(
          LIMIT 20`
       )
     ),
-    capSync('outbox_last_sent', () =>
+    () => capSync('outbox_last_sent', () =>
       executor.query<{ sent_at: any; updated_at: any }>(
         `SELECT COALESCE(last_success_at, synced_at, processed_at, updated_at) AS sent_at, updated_at
          FROM sheets_mirror_outbox
@@ -1594,7 +1657,7 @@ async function collectSyncHealth(
         )
       )
     ),
-    capSync('outbox_last_upsert', () =>
+    () => capSync('outbox_last_upsert', () =>
       executor.query<{
         id: string;
         entity_id: string;
@@ -1612,7 +1675,7 @@ async function collectSyncHealth(
          LIMIT 1`
       ).catch(() => ({ rows: [] as any[] }))
     ),
-    getSyncSecretDiagnostics(executor).catch(() => ({
+    () => getSyncSecretDiagnostics(executor).catch(() => ({
       configured: false,
       source: 'none' as const,
       length: 0,
@@ -1620,7 +1683,7 @@ async function collectSyncHealth(
       hasQuotes: false,
       hasWhitespace: false
     })),
-    getRgTokenDiagnostics(executor).catch(() => ({
+    () => getRgTokenDiagnostics(executor).catch(() => ({
       configured: false,
       source: 'none' as const,
       length: 0,
@@ -1628,8 +1691,8 @@ async function collectSyncHealth(
       hasWhitespace: false,
       hasBearerPrefix: false
     })),
-    getGasAuthFlowDiagnostics(executor).catch(() => null),
-    resolveServerConfig(executor).catch(() => ({
+    () => getGasAuthFlowDiagnostics(executor).catch(() => null),
+    () => resolveServerConfig(executor).catch(() => ({
       rgApiBaseUrl: '',
       rgToken: '',
       gasWebAppUrl: '',
@@ -1652,27 +1715,29 @@ async function collectSyncHealth(
     liveChecks.checked = true;
     const hasRgCreds = Boolean(serverCfg.rgToken);
     const hasGasCreds = Boolean(serverCfg.gasWebAppUrl && serverCfg.syncApiSecret);
-    const [rgRes, gasRes] = await Promise.all([
-      hasRgCreds || opts.fetchFn
-        ? testRgApiConnectionSafe(executor, { checkAllEndpoints: false, fetchFn: opts.fetchFn }).catch((e: any) => ({
-            ok: false,
-            authValid: null,
-            configured: hasRgCreds,
-            message: redactSensitiveText(e?.message || 'RG_PROBE_ERROR'),
-            endpoints: []
-          }))
-        : Promise.resolve(null),
-      hasGasCreds || opts.fetchFn
-        ? verifyGasMirrorAuth(executor, opts.fetchFn || fetch).catch((e: any) => ({
-            ok: false,
-            authValid: null,
-            statusCode: 0,
-            configured: hasGasCreds,
-            legacyGasScript: false,
-            message: redactSensitiveText(e?.message || 'GAS_PROBE_ERROR')
-          }))
-        : Promise.resolve(null)
-    ]);
+    const [rgRes, gasRes] = await runBoundedPromises([
+      () =>
+        hasRgCreds || opts.fetchFn
+          ? testRgApiConnectionSafe(executor, { checkAllEndpoints: false, fetchFn: opts.fetchFn }).catch((e: any) => ({
+              ok: false,
+              authValid: null,
+              configured: hasRgCreds,
+              message: redactSensitiveText(e?.message || 'RG_PROBE_ERROR'),
+              endpoints: []
+            }))
+          : Promise.resolve(null),
+      () =>
+        hasGasCreds || opts.fetchFn
+          ? verifyGasMirrorAuth(executor, opts.fetchFn || fetch).catch((e: any) => ({
+              ok: false,
+              authValid: null,
+              statusCode: 0,
+              configured: hasGasCreds,
+              legacyGasScript: false,
+              message: redactSensitiveText(e?.message || 'GAS_PROBE_ERROR')
+            }))
+          : Promise.resolve(null)
+    ], 2);
     liveChecks.rentalGateAuth = rgRes;
     liveChecks.gasMirrorAuth = gasRes;
   }
@@ -1785,9 +1850,12 @@ async function collectSyncHealth(
   const lastErrorAtIso = ob.last_error_at instanceof Date ? ob.last_error_at.toISOString() : str(ob.last_error_at);
   const lastSuccessfulMirrorWrite = lastOutboxSentAt || sheetsCp?.lastSuccessfulAt || '';
 
+  const primaryDbSuccessAt = lastSuccessLog?.finishedAt || (w?.last_success_at instanceof Date ? w.last_success_at.toISOString() : str(w?.last_success_at)) || '';
   const lastSuccessBySource = {
     rentalGateApi: rgCp?.lastSuccessfulAt || (w?.last_success_at instanceof Date ? w.last_success_at.toISOString() : str(w?.last_success_at)) || lastSuccessLog?.finishedAt || '',
-    neonPostgres: lastSuccessLog?.finishedAt || (w?.last_success_at instanceof Date ? w.last_success_at.toISOString() : str(w?.last_success_at)) || '',
+    primaryPostgres: primaryDbSuccessAt,
+    layerbasePostgres: primaryDbSuccessAt,
+    neonPostgres: primaryDbSuccessAt,
     googleAppsScriptSheets: lastSuccessfulMirrorWrite
   };
 
@@ -1989,8 +2057,8 @@ async function collectSyncHealth(
       status: quarantinedBulkOutbox > 0 ? 'warning' : 'healthy',
       summary: quarantinedBulkOutbox > 0
         ? `تم عزل ${quarantinedBulkOutbox} عملية deleteAllReservations ومنعها تلقائياً من المسح الشامل لـ Google Sheets.`
-        : 'عمليات deleteAllReservations التلقائية محظورة نهائياً؛ المزامنة تدريجية بالمعرف الثابت فقط وNeon محمي كمصدر حقيقة.',
-      recommendation: quarantinedBulkOutbox > 0 ? 'السجلات المعزولة تبقى محفوظة في dead_letter للتوثيق دون تنفيذ أو حذف Neon.' : '',
+        : 'عمليات deleteAllReservations التلقائية محظورة نهائياً؛ المزامنة تدريجية بالمعرف الثابت فقط وقاعدة البيانات الأساسية محمية كمصدر حقيقة.',
+      recommendation: quarantinedBulkOutbox > 0 ? 'السجلات المعزولة تبقى محفوظة في dead_letter للتوثيق دون تنفيذ أو حذف البيانات.' : '',
       metrics: { bulkDeleteBlocked: true, quarantinedBulkCount: quarantinedBulkOutbox, incrementalUpsertOnly: true }
     },
     {
@@ -2055,7 +2123,7 @@ async function collectSyncHealth(
     liveChecks,
     deploySkewWarning,
     lastSuccessBySource,
-    lastSuccessfulCheck: lastSuccessBySource.rentalGateApi || lastSuccessBySource.neonPostgres || '',
+    lastSuccessfulCheck: lastSuccessBySource.rentalGateApi || lastSuccessBySource.primaryPostgres || lastSuccessBySource.neonPostgres || '',
     lastSuccessfulUpsert: {
       at: lastUpsertAt,
       outboxId: str(lastUpsertRow?.id),
@@ -2165,6 +2233,7 @@ async function collectSyncHealth(
       pending: pendingOnlyOutbox,
       processing: processingOutbox,
       retry: retryOutbox,
+      retryQueue: retryOutbox,
       retryWithErrors,
       failed: failedOutbox,
       deadLetter: failedOutbox,
@@ -2319,7 +2388,7 @@ function inferAffectedServiceAndFix(context: string, action: string, msg: string
   if (/inconsistent types deduced|parameter \$\d+|25P02|sql|postgres|syntax error/i.test(combined)) {
     return {
       category: 'sql_parameter',
-      service: 'Neon PostgreSQL',
+      service: getDatabaseProviderInfo().label || 'PostgreSQL',
       fix: 'تأكد من إضافة التحويل الصريح للأنواع (::text / ::timestamptz / ::int) في الاستعلام المتأثر.'
     };
   }
@@ -2366,7 +2435,12 @@ export function buildHealthErrorDigest(
   const syH = sections.sync_health || {};
 
   const lastRgSuccess = str(syH?.lastSuccessBySource?.rentalGateApi);
-  const lastNeonSuccess = str(syH?.lastSuccessBySource?.neonPostgres || dbH?.lastSuccessAt);
+  const lastNeonSuccess = str(
+    syH?.lastSuccessBySource?.primaryPostgres ||
+    syH?.lastSuccessBySource?.layerbasePostgres ||
+    syH?.lastSuccessBySource?.neonPostgres ||
+    dbH?.lastSuccessAt
+  );
   const lastGasSuccess = str(syH?.lastSuccessBySource?.googleAppsScriptSheets);
 
   // 1. Outbox failures (always ACTIVE until outbox rows leave failed/retry)
@@ -2483,11 +2557,12 @@ export function buildHealthErrorDigest(
     (scH?.pendingMigrations?.length || 0) +
     (scH?.constraintMismatches?.length || 0);
   if (schemaDiffCount > 0) {
+    const schemaSvcLabel = str(dbH?.providerLabel || getDatabaseProviderInfo().label || 'PostgreSQL');
     pushGroup(activeMap, {
       id: 'ERR_SCHEMA_DIFF',
       bucket: 'active',
       errorCategory: 'schema_integrity',
-      affectedService: 'Neon PostgreSQL Schema',
+      affectedService: `${schemaSvcLabel} Schema`,
       sampleMessage: `اختلاف بنية القاعدة: جداول مفقودة=${scH?.missingTables?.length || 0} · أعمدة=${scH?.missingColumns?.length || 0} · قيود=${scH?.constraintMismatches?.length || 0} · migrations معلقة=${scH?.pendingMigrations?.length || 0}`,
       occurrences: schemaDiffCount,
       firstSeenAt: str(scH.checkedAt || nowIso),
@@ -2607,10 +2682,10 @@ export async function getDatabaseHealthCenterReport(
   assertHealthCenterAccess(session);
   const runId = str(payload.runId);
 
-  const [runsQ, setQ] = await Promise.all([
-    executor.query(`SELECT * FROM health_center_runs ORDER BY started_at DESC LIMIT 20`).catch(() => ({ rows: [] as any[] })),
-    executor.query<{ value: string }>(`SELECT value FROM settings WHERE key = 'db_health_center_settings' LIMIT 1`).catch(() => ({ rows: [] as any[] }))
-  ]);
+  const [runsQ, setQ] = await runBoundedPromises([
+    () => executor.query(`SELECT * FROM health_center_runs ORDER BY started_at DESC LIMIT 20`).catch(() => ({ rows: [] as any[] })),
+    () => executor.query<{ value: string }>(`SELECT value FROM settings WHERE key = 'db_health_center_settings' LIMIT 1`).catch(() => ({ rows: [] as any[] }))
+  ], 2);
 
   const history = (runsQ.rows || []).map(formatHealthRunRow).filter(Boolean) as any[];
   const activeRun = (runId ? history.find((r) => r.id === runId) : null) || history[0] || null;

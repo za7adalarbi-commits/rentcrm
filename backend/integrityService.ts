@@ -1,5 +1,5 @@
 import { crmCore, generateId, type AuthSession } from './auth.js';
-import { ensureDbExecutor, runWithSavepoint, type DbClient, type DbExecutor } from './db.js';
+import { ensureDbExecutor, runBoundedPromises, runWithSavepoint, type DbClient, type DbExecutor } from './db.js';
 import { logBackendError, redactSensitiveText } from './logger.js';
 import {
   fetchRentalGateSnapshotReadOnly,
@@ -305,10 +305,10 @@ export async function getDataIntegrityReport(
     }
   };
 
-  const [runsRes, actionsRes, neonCountRes, extCountRes] = await Promise.all([
-    captureQuery('runs', () => safeExec.query(`SELECT * FROM data_integrity_runs ORDER BY started_at DESC LIMIT 15`)),
-    captureQuery('actions', () => safeExec.query(`SELECT * FROM data_integrity_actions ORDER BY created_at DESC LIMIT 40`)),
-    captureQuery('neon_reservations', () =>
+  const [runsRes, actionsRes, neonCountRes, extCountRes] = await runBoundedPromises([
+    () => captureQuery('runs', () => safeExec.query(`SELECT * FROM data_integrity_runs ORDER BY started_at DESC LIMIT 15`)),
+    () => captureQuery('actions', () => safeExec.query(`SELECT * FROM data_integrity_actions ORDER BY created_at DESC LIMIT 40`)),
+    () => captureQuery('neon_reservations', () =>
       safeExec.query(
         `SELECT id, reservation_number, source_reservation_id, internal_status, original_status_code, original_status_ar, is_source_cancelled, is_source_rejected, cancelled_at, rejected_at, end_date, extended_until_date
          FROM reservations
@@ -316,8 +316,8 @@ export async function getDataIntegrityReport(
          LIMIT 20000`
       )
     ),
-    captureQuery('extensions_count', () => safeExec.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM extensions`), [{ cnt: 0 }])
-  ]);
+    () => captureQuery('extensions_count', () => safeExec.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM extensions`), [{ cnt: 0 }])
+  ], 2);
 
   const runs = (runsRes.rows || []).map(formatRunRow).filter(Boolean) as any[];
   const latestAttempt = runs[0] || null;
@@ -460,13 +460,13 @@ export async function runDataIntegrityCheck(
           maxPages: Math.max(40, Math.ceil(num(settings.batchSize, 100) / 10))
         });
 
-    const [neonResQ, neonExtCountQ, extByResQ] = await Promise.all([
-      safeExec.query(`SELECT * FROM reservations WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 20000`),
-      safeExec.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM extensions`),
-      safeExec.query<{ reservation_id: string; cnt: number }>(
+    const [neonResQ, neonExtCountQ, extByResQ] = await runBoundedPromises([
+      () => safeExec.query(`SELECT * FROM reservations WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 20000`),
+      () => safeExec.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM extensions`),
+      () => safeExec.query<{ reservation_id: string; cnt: number }>(
         `SELECT reservation_id, COUNT(*)::int AS cnt FROM extensions WHERE COALESCE(reservation_id, '') <> '' GROUP BY reservation_id`
       ).catch(() => ({ rows: [] as Array<{ reservation_id: string; cnt: number }> }))
-    ]);
+    ], 2);
 
     const neonRows = neonResQ.rows || [];
     const neonExtCount = num(neonExtCountQ.rows[0]?.cnt, 0);

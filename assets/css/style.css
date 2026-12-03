@@ -8532,10 +8532,9 @@ html[data-theme="dark"] .rg-hc-banner {
 
 .rg-hc-kv-k {
   font-size: 11px;
+  line-height: 1.35;
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .rg-hc-kv-v {

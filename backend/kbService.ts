@@ -1,5 +1,5 @@
 import { crmCore, generateId, getRiyadhDateTimeParts, type AuthSession } from './auth.js';
-import type { DbClient, DbExecutor } from './db.js';
+import { runBoundedPromises, type DbClient, type DbExecutor } from './db.js';
 import {
   KB_DYNAMIC_VARIABLES,
   KB_FAQ_CATEGORIES,
@@ -300,37 +300,37 @@ async function syncCompanyCitiesFromBranches(db: DbClient | DbExecutor, companyI
 export async function getKnowledgeBaseDashboard(executor: DbExecutor, session: AuthSession) {
   assertKbView(session);
 
-  const [companiesRes, branchesRes, policiesCountRes, faqsCountRes, repliesCountRes, latestAddedRes, latestUpdatedRes, mostUsedRes, mostSearchedRes] = await Promise.all([
-    executor.query(
+  const [companiesRes, branchesRes, policiesCountRes, faqsCountRes, repliesCountRes, latestAddedRes, latestUpdatedRes, mostUsedRes, mostSearchedRes] = await runBoundedPromises([
+    () => executor.query(
       `SELECT id, name, logo_url, status, cities_json, updated_at
        FROM kb_companies
        WHERE deleted_at IS NULL
        ORDER BY name ASC`
     ),
-    executor.query(
+    () => executor.query(
       `SELECT id, company_id, city, status
        FROM kb_branches
        WHERE deleted_at IS NULL`
     ),
-    executor.query<{ total: number; published: number }>(
+    () => executor.query<{ total: number; published: number }>(
       `SELECT COUNT(*)::int AS total,
               COUNT(*) FILTER (WHERE publish_status = 'published')::int AS published
        FROM kb_policies
        WHERE deleted_at IS NULL`
     ),
-    executor.query<{ total: number; published: number }>(
+    () => executor.query<{ total: number; published: number }>(
       `SELECT COUNT(*)::int AS total,
               COUNT(*) FILTER (WHERE publish_status = 'published')::int AS published
        FROM kb_faqs
        WHERE deleted_at IS NULL`
     ),
-    executor.query<{ total: number; active: number }>(
+    () => executor.query<{ total: number; active: number }>(
       `SELECT COUNT(*)::int AS total,
               COUNT(*) FILTER (WHERE status = 'active')::int AS active
        FROM kb_quick_replies
        WHERE deleted_at IS NULL`
     ),
-    executor.query(
+    () => executor.query(
       `(SELECT id, 'company' AS entity_type, name AS title, 'companies' AS section_key, updated_by_name AS actor_name, created_at AS event_at, usage_count_zero AS usage_count
         FROM (SELECT id, name, updated_by_name, created_at, 0::int AS usage_count_zero FROM kb_companies WHERE deleted_at IS NULL) c)
        UNION ALL
@@ -348,7 +348,7 @@ export async function getKnowledgeBaseDashboard(executor: DbExecutor, session: A
        ORDER BY event_at DESC
        LIMIT 8`
     ),
-    executor.query(
+    () => executor.query(
       `(SELECT id, 'company' AS entity_type, name AS title, 'companies' AS section_key, updated_by_name AS actor_name, updated_at AS event_at, 0::int AS usage_count
         FROM kb_companies WHERE deleted_at IS NULL)
        UNION ALL
@@ -366,7 +366,7 @@ export async function getKnowledgeBaseDashboard(executor: DbExecutor, session: A
        ORDER BY event_at DESC
        LIMIT 8`
     ),
-    executor.query(
+    () => executor.query(
       `(SELECT id, 'quick_reply' AS entity_type, title, 'quick_replies' AS section_key, category, usage_count, 0::int AS search_hit_count
         FROM kb_quick_replies WHERE deleted_at IS NULL AND status = 'active' AND usage_count > 0)
        UNION ALL
@@ -378,7 +378,7 @@ export async function getKnowledgeBaseDashboard(executor: DbExecutor, session: A
        ORDER BY usage_count DESC
        LIMIT 8`
     ),
-    executor.query(
+    () => executor.query(
       `(SELECT id, 'faq' AS entity_type, question AS title, 'faq' AS section_key, category, usage_count, search_hit_count
         FROM kb_faqs WHERE deleted_at IS NULL AND publish_status = 'published' AND (search_hit_count > 0 OR usage_count > 0))
        UNION ALL
@@ -387,7 +387,7 @@ export async function getKnowledgeBaseDashboard(executor: DbExecutor, session: A
        ORDER BY search_hit_count DESC, usage_count DESC
        LIMIT 8`
     )
-  ]);
+  ], 3);
 
   const branchCityMap = new Map<string, string[]>();
   const branchCountMap = new Map<string, number>();
@@ -496,20 +496,20 @@ export async function getKbCompanies(executor: DbExecutor, session: AuthSession,
   const status = str(payload.status);
   const companyId = str(payload.companyId);
 
-  const [companiesRes, branchesRes] = await Promise.all([
-    executor.query(
+  const [companiesRes, branchesRes] = await runBoundedPromises([
+    () => executor.query(
       `SELECT *
        FROM kb_companies
        WHERE deleted_at IS NULL
        ORDER BY updated_at DESC, name ASC`
     ),
-    executor.query(
+    () => executor.query(
       `SELECT id, company_id, branch_name, city, district, full_address, google_maps_url, phone, working_hours, status, services_json, notes, updated_at
        FROM kb_branches
        WHERE deleted_at IS NULL
        ORDER BY city ASC, branch_name ASC`
     )
-  ]);
+  ], 2);
 
   const branchesByCompany = new Map<string, any[]>();
   const allCitiesRaw: string[] = [];
@@ -1828,23 +1828,23 @@ export async function searchKnowledgeBase(executor: DbExecutor, session: AuthSes
   const canSeeFaqDrafts = canPerm(session, 'kb_manage_faqs') || canPerm(session, 'kb_publish_content');
   const canSeeReplyDrafts = canPerm(session, 'kb_manage_quick_replies') || canPerm(session, 'kb_publish_content');
 
-  const [compRes, brRes, polRes, faqRes, qrRes] = await Promise.all([
-    (contentType === 'all' || contentType === 'company')
+  const [compRes, brRes, polRes, faqRes, qrRes] = await runBoundedPromises([
+    () => (contentType === 'all' || contentType === 'company')
       ? executor.query(`SELECT * FROM kb_companies WHERE deleted_at IS NULL`)
       : Promise.resolve({ rows: [] }),
-    (contentType === 'all' || contentType === 'branch')
+    () => (contentType === 'all' || contentType === 'branch')
       ? executor.query(`SELECT b.*, COALESCE(c.name, '') AS company_name FROM kb_branches b LEFT JOIN kb_companies c ON c.id = b.company_id WHERE b.deleted_at IS NULL`)
       : Promise.resolve({ rows: [] }),
-    (contentType === 'all' || contentType === 'policy')
+    () => (contentType === 'all' || contentType === 'policy')
       ? executor.query(`SELECT p.*, COALESCE(c.name, '') AS company_name FROM kb_policies p LEFT JOIN kb_companies c ON c.id = p.company_id WHERE p.deleted_at IS NULL`)
       : Promise.resolve({ rows: [] }),
-    (contentType === 'all' || contentType === 'faq')
+    () => (contentType === 'all' || contentType === 'faq')
       ? executor.query(`SELECT f.*, COALESCE(c.name, '') AS company_name FROM kb_faqs f LEFT JOIN kb_companies c ON c.id = f.company_id WHERE f.deleted_at IS NULL`)
       : Promise.resolve({ rows: [] }),
-    (contentType === 'all' || contentType === 'quick_reply')
+    () => (contentType === 'all' || contentType === 'quick_reply')
       ? executor.query(`SELECT q.*, COALESCE(c.name, '') AS company_name FROM kb_quick_replies q LEFT JOIN kb_companies c ON c.id = q.company_id WHERE q.deleted_at IS NULL`)
       : Promise.resolve({ rows: [] })
-  ]);
+  ], 3);
 
   const normCityFilter = normalizeArabicSearchText(city);
   const results: KbUnifiedSearchResultItem[] = [];
@@ -2006,15 +2006,15 @@ export async function getKbAuditHistory(executor: DbExecutor, session: AuthSessi
   }
   const whereClause = whereParts.length ? `WHERE ${whereParts.join(' AND ')}` : '';
 
-  const [countRes, rowsRes] = await Promise.all([
-    executor.query<{ total: number }>(`SELECT COUNT(*)::int AS total FROM kb_revisions ${whereClause}`, params),
-    executor.query(
+  const [countRes, rowsRes] = await runBoundedPromises([
+    () => executor.query<{ total: number }>(`SELECT COUNT(*)::int AS total FROM kb_revisions ${whereClause}`, params),
+    () => executor.query(
       `SELECT * FROM kb_revisions ${whereClause}
        ORDER BY created_at DESC
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, pageSize, offset]
     )
-  ]);
+  ], 2);
 
   const total = Number(countRes.rows?.[0]?.total || 0);
   return {
@@ -2041,19 +2041,19 @@ export async function getKbAuditHistory(executor: DbExecutor, session: AuthSessi
 
 export async function exportKbBackup(executor: DbExecutor, session: AuthSession) {
   assertKbView(session);
-  const [companiesRes, branchesRes, policiesRes, faqsRes, repliesRes, revisionsRes] = await Promise.all([
-    executor.query(`SELECT * FROM kb_companies WHERE deleted_at IS NULL ORDER BY name ASC`),
-    executor.query(`SELECT b.*, COALESCE(c.name, '') AS company_name FROM kb_branches b LEFT JOIN kb_companies c ON c.id = b.company_id WHERE b.deleted_at IS NULL ORDER BY b.created_at ASC`),
-    executor.query(`SELECT p.*, COALESCE(c.name, '') AS company_name FROM kb_policies p LEFT JOIN kb_companies c ON c.id = p.company_id WHERE p.deleted_at IS NULL ORDER BY p.created_at ASC`),
-    executor.query(`SELECT f.*, COALESCE(c.name, '') AS company_name FROM kb_faqs f LEFT JOIN kb_companies c ON c.id = f.company_id WHERE f.deleted_at IS NULL ORDER BY f.created_at ASC`),
-    executor.query(`SELECT q.*, COALESCE(c.name, '') AS company_name FROM kb_quick_replies q LEFT JOIN kb_companies c ON c.id = q.company_id WHERE q.deleted_at IS NULL ORDER BY q.created_at ASC`),
-    executor.query(`SELECT * FROM kb_revisions ORDER BY created_at DESC LIMIT 200`)
-  ]);
+  const [companiesRes, branchesRes, policiesRes, faqsRes, repliesRes, revisionsRes] = await runBoundedPromises([
+    () => executor.query(`SELECT * FROM kb_companies WHERE deleted_at IS NULL ORDER BY name ASC`),
+    () => executor.query(`SELECT b.*, COALESCE(c.name, '') AS company_name FROM kb_branches b LEFT JOIN kb_companies c ON c.id = b.company_id WHERE b.deleted_at IS NULL ORDER BY b.created_at ASC`),
+    () => executor.query(`SELECT p.*, COALESCE(c.name, '') AS company_name FROM kb_policies p LEFT JOIN kb_companies c ON c.id = p.company_id WHERE p.deleted_at IS NULL ORDER BY p.created_at ASC`),
+    () => executor.query(`SELECT f.*, COALESCE(c.name, '') AS company_name FROM kb_faqs f LEFT JOIN kb_companies c ON c.id = f.company_id WHERE f.deleted_at IS NULL ORDER BY f.created_at ASC`),
+    () => executor.query(`SELECT q.*, COALESCE(c.name, '') AS company_name FROM kb_quick_replies q LEFT JOIN kb_companies c ON c.id = q.company_id WHERE q.deleted_at IS NULL ORDER BY q.created_at ASC`),
+    () => executor.query(`SELECT * FROM kb_revisions ORDER BY created_at DESC LIMIT 200`)
+  ], 3);
 
   return {
     exportedAt: new Date().toISOString(),
     exportedBy: str(session.user.name || session.user.username),
-    source: 'Neon PostgreSQL (Knowledge Base)',
+    source: 'Primary PostgreSQL (Knowledge Base)',
     companies: (companiesRes.rows || []).map((r: any) => mapCompanyRow(r)),
     branches: (branchesRes.rows || []).map(mapBranchRow),
     policies: (policiesRes.rows || []).map(mapPolicyRow),

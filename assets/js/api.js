@@ -10186,6 +10186,7 @@
         if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
           return { success: false, message: 'FORBIDDEN: حالة تحكم مزامنة Google Sheets متاحة للمبرمج (Developer) فقط.', data: null, error: 'FORBIDDEN' };
         }
+        var sbPaused = String(db.settings && db.settings.sheets_mirror_paused || '').toLowerCase() === 'true';
         return {
           success: true,
           message: '',
@@ -10194,7 +10195,7 @@
             isSandboxMode: true,
             databaseConnected: false,
             generatedAt: new Date().toISOString(),
-            controlsLockedNote: 'وضع المعاينة المحلية (Sandbox): متصل بالبيانات المحلية فقط؛ أزرار الإيقاف والاستئناف مفعّلة بعد اعتماد المرحلة 3 عند الربط بـ Neon.',
+            controlsLockedNote: 'يمكنك اختبار إيقاف واستئناف Google Sheets Mirror محلياً (Sandbox) دون حذف أي سجلات من Outbox.',
             rentalGateSync: {
               independentFromSheetsMirror: true,
               autoSyncEnabled: Boolean(db.settings && db.settings.auto_sync_enabled),
@@ -10208,12 +10209,12 @@
               latestLog: (db.syncLog || [])[0] || null
             },
             googleSheetsSync: {
-              state: 'sandbox',
-              stateLabelAr: 'وضع المعاينة المحلية (بدون اتصال Neon/GAS)',
-              paused: false,
-              pausedAt: '',
-              pausedBy: '',
-              pauseReason: '',
+              state: sbPaused ? 'paused' : 'sandbox',
+              stateLabelAr: sbPaused ? 'متوقفة مؤقتاً (Paused - Sandbox)' : 'وضع المعاينة المحلية (بدون اتصال GAS)',
+              paused: sbPaused,
+              pausedAt: String(db.settings && db.settings.sheets_mirror_paused_at || ''),
+              pausedBy: String(db.settings && db.settings.sheets_mirror_paused_by || ''),
+              pauseReason: String(db.settings && db.settings.sheets_mirror_pause_reason || ''),
               gasUrlConfigured: false,
               syncSecretConfigured: false,
               pendingCount: 0,
@@ -10230,6 +10231,71 @@
               lastErrorAt: ''
             },
             checkpoints: []
+          },
+          error: null
+        };
+      }
+
+      case 'pauseSheetsMirror':
+      case 'resumeSheetsMirror': {
+        if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
+          return { success: false, message: 'FORBIDDEN: التحكم في Google Sheets Mirror متاح للمبرمج (Developer) فقط.', data: null, error: 'FORBIDDEN' };
+        }
+        var nextPaused = action === 'pauseSheetsMirror';
+        var pNow = new Date().toISOString();
+        if (!db.settings || typeof db.settings !== 'object') db.settings = {};
+        db.settings.sheets_mirror_paused = nextPaused ? 'true' : 'false';
+        db.settings.sheets_mirror_paused_at = nextPaused ? pNow : '';
+        db.settings.sheets_mirror_paused_by = nextPaused ? String(session.user && (session.user.name || session.user.username) || 'Developer') : '';
+        db.settings.sheets_mirror_pause_reason = nextPaused ? String(payload && payload.reason || '').slice(0, 240) : '';
+        saveSandboxDb(db);
+        return {
+          success: true,
+          message: nextPaused ? 'تم إيقاف Google Sheets Mirror مؤقتاً.' : 'تم استئناف Google Sheets Mirror بنجاح.',
+          data: {
+            paused: nextPaused,
+            controlStatus: {
+              previewOnly: true,
+              isSandboxMode: true,
+              databaseConnected: false,
+              generatedAt: pNow,
+              controlsLockedNote: 'يمكنك اختبار إيقاف واستئناف Google Sheets Mirror محلياً (Sandbox) دون حذف أي سجلات من Outbox.',
+              rentalGateSync: {
+                independentFromSheetsMirror: true,
+                autoSyncEnabled: Boolean(db.settings.auto_sync_enabled),
+                rgTokenConfigured: false,
+                workerRunning: false,
+                consecutiveErrors: 0,
+                lastSuccessAt: '',
+                lastAttemptAt: '',
+                lastError: '',
+                pullInterval: (db.settings.rg_pull_interval_value || '5') + ' ' + (db.settings.rg_pull_interval_unit || 'minutes'),
+                latestLog: (db.syncLog || [])[0] || null
+              },
+              googleSheetsSync: {
+                state: nextPaused ? 'paused' : 'sandbox',
+                stateLabelAr: nextPaused ? 'متوقفة مؤقتاً (Paused - Sandbox)' : 'وضع المعاينة المحلية (بدون اتصال GAS)',
+                paused: nextPaused,
+                pausedAt: db.settings.sheets_mirror_paused_at,
+                pausedBy: db.settings.sheets_mirror_paused_by,
+                pauseReason: db.settings.sheets_mirror_pause_reason,
+                gasUrlConfigured: false,
+                syncSecretConfigured: false,
+                pendingCount: 0,
+                pendingOnlyCount: 0,
+                processingCount: 0,
+                retryCount: 0,
+                completedCount: 0,
+                failedCount: 0,
+                totalOutboxCount: 0,
+                accumulatedDuringPause: 0,
+                lastAttemptAt: '',
+                lastSuccessAt: '',
+                lastError: '',
+                lastErrorAt: ''
+              },
+              checkpoints: []
+            }
           },
           error: null
         };

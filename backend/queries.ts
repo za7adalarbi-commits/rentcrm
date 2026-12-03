@@ -20,7 +20,15 @@ import {
   invalidateScopes,
   runWithIdempotency
 } from './cache.js';
-import { getDatabaseTransportMode, getDatabaseUrl, runWithSavepoint, type DbClient, type DbExecutor } from './db.js';
+import {
+  getDatabaseTransportMode,
+  getDatabaseUrl,
+  runBoundedPromises,
+  runWithHeavyQueryQueue,
+  runWithSavepoint,
+  type DbClient,
+  type DbExecutor
+} from './db.js';
 import { isCoreFilesystemWritable, maskDatabaseUrl } from './coreBinding.js';
 import {
   buildRentalGateEndpointUrl,
@@ -743,14 +751,14 @@ async function getCachedReservationFacets(executor: DbExecutor): Promise<{ compa
   if (cached && now < cached.expiresAt && cached.syncTs === syncTs) {
     return { companies: cached.companies, branches: cached.branches };
   }
-  const [compFacets, branchFacets] = await Promise.all([
-    executor.query<{ company_name: string }>(
+  const [compFacets, branchFacets] = await runBoundedPromises([
+    () => executor.query<{ company_name: string }>(
       `SELECT DISTINCT company_name FROM reservations WHERE deleted_at IS NULL AND company_name <> '' ORDER BY company_name ASC LIMIT 200`
     ),
-    executor.query<{ branch_name: string }>(
+    () => executor.query<{ branch_name: string }>(
       `SELECT DISTINCT branch_name FROM reservations WHERE deleted_at IS NULL AND branch_name <> '' ORDER BY branch_name ASC LIMIT 300`
     )
-  ]);
+  ], 2);
   const companies = compFacets.rows.map((c) => c.company_name);
   const branches = branchFacets.rows.map((b) => b.branch_name);
   facetsCacheByExec.set(executor, { expiresAt: now + 60000, syncTs, companies, branches });
@@ -1163,10 +1171,9 @@ export async function getDashboard(
         syncRes,
         todayRadarSummary,
         lbResQuery,
-        lbFuQuery,
         lbPrbQuery
-      ] = await Promise.all([
-        executor.query<{ total_cnt: number; active_cnt?: number; today_cnt: number; cancelled_cnt?: number; rejected_cnt?: number }>(
+      ] = await runBoundedPromises([
+        () => executor.query<{ total_cnt: number; active_cnt?: number; today_cnt: number; cancelled_cnt?: number; rejected_cnt?: number }>(
           `SELECT COUNT(*)::int AS total_cnt,
                   COUNT(*) FILTER (WHERE ${SQL_ACTIVE_CONDITION})::int AS active_cnt,
                   COUNT(*) FILTER (WHERE LEFT(COALESCE(NULLIF(r.start_date, ''), ''), 10) = $${todayParamIdx}::text OR (r.created_at >= (($${todayParamIdx}::text || ' 00:00:00')::timestamp AT TIME ZONE 'Asia/Riyadh') AND r.created_at < ((($${todayParamIdx}::text || ' 00:00:00')::timestamp AT TIME ZONE 'Asia/Riyadh') + INTERVAL '1 day')))::int AS today_cnt,
@@ -1175,19 +1182,19 @@ export async function getDashboard(
            FROM reservations r ${resAliasedWhere}`,
           totalParams
         ),
-        executor.query<{ internal_status: string; cnt: number }>(
+        () => executor.query<{ internal_status: string; cnt: number }>(
           `SELECT COALESCE(NULLIF(internal_status, ''), 'تم الإنشاء') AS internal_status, COUNT(*)::int AS cnt
            FROM reservations ${resWhere}
            GROUP BY 1`,
           resParams
         ),
-        executor.query<{ company_name: string; cnt: number }>(
+        () => executor.query<{ company_name: string; cnt: number }>(
           `SELECT COALESCE(NULLIF(company_name, ''), 'غير محدد') AS company_name, COUNT(*)::int AS cnt
            FROM reservations ${resWhere}
            GROUP BY 1`,
           resParams
         ),
-        executor.query<{ emp_id: string; cnt: number }>(
+        () => executor.query<{ emp_id: string; cnt: number }>(
           `SELECT emp_id, COUNT(*)::int AS cnt
            FROM reservations r,
                 LATERAL jsonb_array_elements_text(r.assigned_employee_ids) AS emp_id
@@ -1195,28 +1202,27 @@ export async function getDashboard(
            GROUP BY emp_id`,
           resParams
         ),
-        executor.query<{ follow_up_date: string; employee_id: string; employee_name: string; cnt: number }>(
+        () => executor.query<{ follow_up_date: string; employee_id: string; employee_name: string; cnt: number }>(
           `SELECT follow_up_date, employee_id, employee_name, COUNT(*)::int AS cnt
            FROM follow_ups ${fuWhere}
            GROUP BY follow_up_date, employee_id, employee_name`,
           fuParams
         ),
-        executor.query<{ today_cnt: number }>(
+        () => executor.query<{ today_cnt: number }>(
           `SELECT COUNT(*)::int AS today_cnt FROM follow_ups ${fuTodayWhere}`,
           fuTodayParams
         ),
-        executor.query<{ status: string; priority: string; cnt: number }>(
+        () => executor.query<{ status: string; priority: string; cnt: number }>(
           `SELECT status, priority, COUNT(*)::int AS cnt FROM problems ${prbAggWhere} GROUP BY status, priority`,
           prbAggParams
         ),
-        executor.query(`SELECT id, name, username, role, job_title, status FROM employees WHERE status = 'active'`),
-        executor.query(`SELECT * FROM activity_log ORDER BY created_at DESC LIMIT 8`),
-        canSync ? executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 1`) : Promise.resolve({ rows: [] as any[], rowCount: 0 }),
-        getTodayAndRadar(executor, session, { summaryOnly: true, todayDate: today }).catch(() => ({ counts: null })),
-        executor.query(`SELECT assigned_employee_ids, internal_status, original_status_code, original_status_ar FROM reservations ${lbResWhere} LIMIT 5000`, lbResParams),
-        executor.query(`SELECT employee_id, employee_name FROM follow_ups ${fuWhere} LIMIT 10000`, fuParams),
-        executor.query(`SELECT assigned_employee_ids, created_by_id, status FROM problems ${lbPrbWhere} LIMIT 2000`, lbPrbParams)
-      ]);
+        () => executor.query(`SELECT id, name, username, role, job_title, status FROM employees WHERE status = 'active'`),
+        () => executor.query(`SELECT * FROM activity_log ORDER BY created_at DESC LIMIT 8`),
+        () => canSync ? executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 1`) : Promise.resolve({ rows: [] as any[], rowCount: 0 }),
+        () => getTodayAndRadar(executor, session, { summaryOnly: true, todayDate: today }).catch(() => ({ counts: null })),
+        () => runWithHeavyQueryQueue(() => executor.query(`SELECT assigned_employee_ids, internal_status, original_status_code, original_status_ar FROM reservations ${lbResWhere} LIMIT 5000`, lbResParams)),
+        () => runWithHeavyQueryQueue(() => executor.query(`SELECT assigned_employee_ids, created_by_id, status FROM problems ${lbPrbWhere} LIMIT 2000`, lbPrbParams))
+      ], 3);
 
   const statusCounts: Record<string, number> = {};
   for (const s of crmCore.FOLLOWUP_STATUSES) {
@@ -1364,10 +1370,19 @@ export async function getDashboard(
               originalStatusCode: str(r.original_status_code),
               originalStatusAr: str(r.original_status_ar)
             })),
-            lbFuQuery.rows.map((f: any) => ({
-              employeeId: str(f.employee_id),
-              employeeName: str(f.employee_name)
-            })),
+            (() => {
+              const expanded: Array<{ employeeId: string; employeeName: string }> = [];
+              for (const row of fuAggQuery.rows || []) {
+                const cnt = Math.min(num((row as any).cnt, 0), 10000 - expanded.length);
+                const employeeId = str((row as any).employee_id);
+                const employeeName = str((row as any).employee_name);
+                for (let k = 0; k < cnt; k++) {
+                  expanded.push({ employeeId, employeeName });
+                }
+                if (expanded.length >= 10000) break;
+              }
+              return expanded;
+            })(),
             lbPrbQuery.rows.map((p: any) => ({
               assignedEmployeeIds: parseJsonArray<string>(p.assigned_employee_ids),
               createdById: str(p.created_by_id),
@@ -1411,22 +1426,22 @@ async function fetchNotificationsForSession(client: DbClient, session: AuthSessi
            AND nd.deleted_at IS NOT NULL
        )`;
 
-  const [countRes, res] = await Promise.all([
-    client.query<{ total_cnt: number; unread_cnt: number }>(
+  const [countRes, res] = await runBoundedPromises([
+    () => client.query<{ total_cnt: number; unread_cnt: number }>(
       `SELECT COUNT(DISTINCT id)::int AS total_cnt,
               COUNT(DISTINCT id) FILTER (WHERE is_read = FALSE)::int AS unread_cnt
        FROM notifications
        ${baseWhere}`,
       [userId, userRole]
     ).catch(() => ({ rows: [] as Array<{ total_cnt: number; unread_cnt: number }> })),
-    client.query(
+    () => client.query(
       `SELECT * FROM notifications
        ${baseWhere}
        ORDER BY created_at DESC
        LIMIT $3 OFFSET $4`,
       [userId, userRole, pageSize, offset]
     )
-  ]);
+  ], 2);
 
   const items = res.rows.map((n) => ({
     id: str(n.id),
@@ -1468,13 +1483,13 @@ export async function getAppBootstrap(
   const canEmployees = crmCore.canUserPerform(session.user, 'view_employees');
   const canSync = crmCore.canAccessApi(session.user);
 
-  const [dashboard, notifications, settings, serverCfg, employeesData] = await Promise.all([
-    canDashboard ? getDashboard(executor, session, { range }) : Promise.resolve(null),
-    getNotifications(executor, session),
-    getSettingsMap(executor),
-    resolveServerConfig(executor),
-    canEmployees ? getEmployees(executor, session) : Promise.resolve(null)
-  ]);
+  const [dashboard, notifications, settings, serverCfg, employeesData] = await runBoundedPromises([
+    () => canDashboard ? getDashboard(executor, session, { range }) : Promise.resolve(null),
+    () => getNotifications(executor, session),
+    () => getSettingsMap(executor),
+    () => resolveServerConfig(executor),
+    () => canEmployees ? getEmployees(executor, session) : Promise.resolve(null)
+  ], 3);
 
   const uiSimplification = crmCore.normalizeUiSimplificationSettings(settings.ui_simplification);
   const roleUiDefaults = typeof crmCore.normalizeRoleUiDefaults === 'function'
@@ -1498,10 +1513,10 @@ export async function getAppBootstrap(
   const pinnedCriticalIds = Array.isArray(rawPinnedCritical)
     ? rawPinnedCritical.map((x) => str(x)).filter(Boolean).slice(0, crmCore.MAX_PINNED_CRITICAL_RESERVATIONS || 3)
     : [];
-  const [announcementsData, locksData] = await Promise.all([
-    getAnnouncements(executor, session).catch(() => ({ items: [], activeItems: [] })),
-    getReservationLocks(executor, session).catch(() => ({ items: [] }))
-  ]);
+  const [announcementsData, locksData] = await runBoundedPromises([
+    () => getAnnouncements(executor, session).catch(() => ({ items: [], activeItems: [] })),
+    () => getReservationLocks(executor, session).catch(() => ({ items: [] }))
+  ], 2);
 
   let settingsOut: any = null;
   if (canSync) {
@@ -1782,8 +1797,8 @@ export async function getReservations(
     const scopeWhere = (session.user.role === 'agent' && !allowAgentViewAll)
       ? (scopeParams.push(JSON.stringify([session.user.id])), `WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb`)
       : `WHERE r.deleted_at IS NULL`;
-    const [lcRes, todayRadarRes] = await Promise.all([
-      executor.query<{
+    const [lcRes, todayRadarRes] = await runBoundedPromises([
+      () => executor.query<{
         total_cnt: string;
         active_cnt: string;
         cancelled_cnt: string;
@@ -1797,11 +1812,11 @@ export async function getReservations(
          FROM reservations r ${scopeWhere}`,
         scopeParams
       ).catch(() => ({ rows: [] as any[] })),
-      getTodayAndRadar(executor, session, {
+      () => getTodayAndRadar(executor, session, {
         summaryOnly: true,
         forceRefresh: toBool(payload.forceRefresh)
       }).catch(() => ({ counts: null }))
-    ]);
+    ], 2);
     const row = lcRes.rows?.[0] || {};
     const trCounts = (todayRadarRes as any)?.counts || {};
     return {
@@ -1815,8 +1830,8 @@ export async function getReservations(
   };
 
   if (hasTimeFilter || overdueUnpaidOnly) {
-    const [allMatchedRes, extRowsRes, facets, lifecycleCounts] = await Promise.all([
-      executor.query(
+    const [allMatchedRes, extRowsRes, facets, lifecycleCounts] = await runBoundedPromises([
+      () => executor.query(
         `SELECT r.*,
                 EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
          FROM reservations r
@@ -1825,12 +1840,12 @@ export async function getReservations(
          LIMIT 2500`,
         params
       ),
-      overdueUnpaidOnly
+      () => overdueUnpaidOnly
         ? executor.query(`SELECT * FROM extensions`)
         : Promise.resolve({ rows: [] }),
-      getCachedReservationFacets(executor),
-      loadLifecycleCounts()
-    ]);
+      () => getCachedReservationFacets(executor),
+      () => loadLifecycleCounts()
+    ], 2);
 
     const mappedItems = allMatchedRes.rows.map((r) => mapReservationRowToClient(r, false));
     const extByResId: Record<string, any[]> = {};
@@ -1884,12 +1899,12 @@ export async function getReservations(
   }
 
   const listParams = [...params, pageSize, offset];
-  const [countRes, rowsRes, facets, lifecycleCounts] = await Promise.all([
-    executor.query<{ cnt: string }>(
+  const [countRes, rowsRes, facets, lifecycleCounts] = await runBoundedPromises([
+    () => executor.query<{ cnt: string }>(
       `SELECT COUNT(*)::text AS cnt FROM reservations r ${whereSql}`,
       params
     ),
-    executor.query(
+    () => executor.query(
       `SELECT r.*,
               EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
@@ -1898,9 +1913,9 @@ export async function getReservations(
        LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
       listParams
     ),
-    getCachedReservationFacets(executor),
-    loadLifecycleCounts()
-  ]);
+    () => getCachedReservationFacets(executor),
+    () => loadLifecycleCounts()
+  ], 2);
 
   const mappedMain = rowsRes.rows.map((r) => mapReservationRowToClient(r, false));
   if ((isCalendarMode || isHandoverMode) && mappedMain.length > 0) {
@@ -1977,8 +1992,8 @@ export async function syncLocalCache(
     ? (resParams.push(JSON.stringify([session.user.id])), `WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $2::jsonb`)
     : `WHERE r.deleted_at IS NULL`;
 
-  const [resRows, extRows, fuRows, prbRows] = await Promise.all([
-    executor.query(
+  const [resRows, extRows, fuRows, prbRows] = await runBoundedPromises([
+    () => executor.query(
       `SELECT r.id, r.source_reservation_id, r.reservation_number, r.reference_number, r.source_created_at,
               r.customer_name, r.customer_phone, r.customer_email, r.customer_id_number,
               r.company_name, r.company_number, r.new_company_name, r.branch_name, r.deliver_branch_name, r.car_name, r.plate_number, r.car_category,
@@ -2002,10 +2017,10 @@ export async function syncLocalCache(
        LIMIT $1`,
       resParams
     ),
-    executor.query(`SELECT * FROM extensions ORDER BY sequence_number ASC, start_date ASC LIMIT 5000`),
-    executor.query(`SELECT * FROM follow_ups ORDER BY created_at DESC LIMIT 1500`),
-    executor.query(`SELECT * FROM problems WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 500`)
-  ]);
+    () => executor.query(`SELECT * FROM extensions ORDER BY sequence_number ASC, start_date ASC LIMIT 5000`),
+    () => executor.query(`SELECT * FROM follow_ups ORDER BY created_at DESC LIMIT 1500`),
+    () => executor.query(`SELECT * FROM problems WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 500`)
+  ], 2);
 
   const reservations = redactReservationsList(resRows.rows.map((r) => mapReservationRowToClient(r, false)), session.user);
   const extensions = extRows.rows.map(mapExtensionRowToClient);
@@ -2050,38 +2065,38 @@ export async function getReservationDetails(
   }
 
   const customerId = str(row.customer_id);
-  const [extRes, asnRes, fuRes, fuhRes, prbRes, notesRes, noteStatuses] = await Promise.all([
-    executor.query(
+  const [extRes, asnRes, fuRes, fuhRes, prbRes, notesRes, noteStatuses] = await runBoundedPromises([
+    () => executor.query(
       `SELECT * FROM extensions
        WHERE reservation_id = $1 OR reservation_number = $2
           OR ($3 <> '' AND source_reservation_id = $3)
        ORDER BY sequence_number ASC, start_date ASC`,
       [reservation.id, reservation.reservationNumber, reservation.sourceReservationId]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM assignments WHERE reservation_id = $1 AND status = 'active'`,
       [reservation.id]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM follow_ups WHERE reservation_id = $1 ORDER BY created_at DESC`,
       [reservation.id]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM follow_up_history WHERE reservation_id = $1 ORDER BY changed_at DESC`,
       [reservation.id]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM problems WHERE deleted_at IS NULL AND reservation_id = $1 ORDER BY updated_at DESC`,
       [reservation.id]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM customer_notes
        WHERE deleted_at IS NULL AND (reservation_id = $1 OR reservation_number = $2)
        ORDER BY created_at DESC LIMIT 120`,
       [reservation.id, reservation.reservationNumber]
     ).catch(() => ({ rows: [] as any[] })),
-    loadCustomerNoteStatusesList(executor).catch(() => [])
-  ]);
+    () => loadCustomerNoteStatusesList(executor).catch(() => [])
+  ], 3);
 
   let problemUpdates: any[] = [];
   if (prbRes.rows.length > 0) {
@@ -3262,8 +3277,8 @@ export async function removeAssignment(executor: DbExecutor, session: AuthSessio
 }
 
 export async function getMyFollowUps(executor: DbExecutor, session: AuthSession, _payload: Record<string, any> = {}) {
-  const [resRows, resCntQ, fuRows, fuCntQ, allFuRows, empRows, settingsMap] = await Promise.all([
-    executor.query(
+  const [resRows, resCntQ, fuRows, fuCntQ, allFuRows, empRows, settingsMap] = await runBoundedPromises([
+    () => executor.query(
       `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
        WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb
@@ -3271,24 +3286,24 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
        LIMIT 500`,
       [JSON.stringify([session.user.id])]
     ),
-    executor.query<{ cnt: number }>(
+    () => executor.query<{ cnt: number }>(
       `SELECT COUNT(DISTINCT id)::int AS cnt FROM reservations WHERE deleted_at IS NULL AND assigned_employee_ids @> $1::jsonb`,
       [JSON.stringify([session.user.id])]
     ).catch(() => ({ rows: [] as Array<{ cnt: number }> })),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM follow_ups WHERE employee_id = $1 ORDER BY created_at DESC LIMIT 300`,
       [session.user.id]
     ),
-    executor.query<{ cnt: number }>(
+    () => executor.query<{ cnt: number }>(
       `SELECT COUNT(DISTINCT id)::int AS cnt FROM follow_ups WHERE employee_id = $1`,
       [session.user.id]
     ).catch(() => ({ rows: [] as Array<{ cnt: number }> })),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM follow_ups WHERE action LIKE '%@%' OR notes LIKE '%@%' ORDER BY created_at DESC LIMIT 600`
     ),
-    executor.query(`SELECT id, name, username, role, status FROM employees`),
-    getSettingsMap(executor)
-  ]);
+    () => executor.query(`SELECT id, name, username, role, status FROM employees`),
+    () => getSettingsMap(executor)
+  ], 3);
 
   const employeesList = empRows.rows.map((e) => ({
     id: str(e.id),
@@ -3364,14 +3379,14 @@ export async function getTeamFollowUps(executor: DbExecutor, session: AuthSessio
   const offset = (page - 1) * pageSize;
 
   const listParams = [...params, pageSize, offset];
-  const [countRes, fuRes] = await Promise.all([
-    executor.query<{ cnt: number }>(`SELECT COUNT(DISTINCT id)::int AS cnt FROM follow_ups ${where}`, params)
+  const [countRes, fuRes] = await runBoundedPromises([
+    () => executor.query<{ cnt: number }>(`SELECT COUNT(DISTINCT id)::int AS cnt FROM follow_ups ${where}`, params)
       .catch(() => ({ rows: [] as Array<{ cnt: number }> })),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM follow_ups ${where} ORDER BY created_at DESC LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
       listParams
     )
-  ]);
+  ], 2);
   const items = fuRes.rows.map(formatFollowUpRow);
   const total = countRes.rows[0]?.cnt !== undefined ? num(countRes.rows[0].cnt, items.length) : items.length;
   return {
@@ -3806,14 +3821,14 @@ export async function getProblems(executor: DbExecutor, session: AuthSession, pa
   const offset = (page - 1) * pageSize;
 
   const listParams = [...params, pageSize, offset];
-  const [countRes, prbRes] = await Promise.all([
-    executor.query<{ cnt: number }>(`SELECT COUNT(DISTINCT id)::int AS cnt FROM problems ${where}`, params)
+  const [countRes, prbRes] = await runBoundedPromises([
+    () => executor.query<{ cnt: number }>(`SELECT COUNT(DISTINCT id)::int AS cnt FROM problems ${where}`, params)
       .catch(() => ({ rows: [] as Array<{ cnt: number }> })),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM problems ${where} ORDER BY updated_at DESC LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
       listParams
     )
-  ]);
+  ], 2);
 
   const updMap = new Map<string, any[]>();
   if (prbRes.rows.length > 0) {
@@ -3850,17 +3865,17 @@ export async function getProblemDetails(executor: DbExecutor, session: AuthSessi
   const prbId = str(pRow.id);
   const resId = str(pRow.reservation_id);
   const custId = str(pRow.customer_id);
-  const [updRes, notesRes, noteStatuses, settings] = await Promise.all([
-    executor.query(`SELECT * FROM problem_updates WHERE problem_id = $1 ORDER BY created_at DESC`, [prbId]),
-    executor.query(
+  const [updRes, notesRes, noteStatuses, settings] = await runBoundedPromises([
+    () => executor.query(`SELECT * FROM problem_updates WHERE problem_id = $1 ORDER BY created_at DESC`, [prbId]),
+    () => executor.query(
       `SELECT * FROM customer_notes
        WHERE deleted_at IS NULL AND (problem_id = $1 OR ($2 <> '' AND reservation_id = $2))
        ORDER BY created_at DESC LIMIT 80`,
       [prbId, resId]
     ).catch(() => ({ rows: [] as any[] })),
-    loadCustomerNoteStatusesList(executor).catch(() => []),
-    getSettingsMap(executor).catch(() => ({} as Record<string, any>))
-  ]);
+    () => loadCustomerNoteStatusesList(executor).catch(() => []),
+    () => getSettingsMap(executor).catch(() => ({} as Record<string, any>))
+  ], 2);
   const updMap = new Map<string, any[]>([[prbId, updRes.rows.map(formatProblemUpdateRow)]]);
   const customerNotes = await enrichCustomerNoteRows(executor, notesRes.rows || [], session.user).catch(() => []);
   const notesConfig = typeof crmCore.normalizeCustomerNotesConfig === 'function'
@@ -3904,25 +3919,25 @@ export async function getEmployees(executor: DbExecutor, session: AuthSession) {
           directoryOnly: true
         };
       }
-      const [empRes, resCountsRes, fuCountsRes, prbCountsRes, presets, customPerms] = await Promise.all([
-        executor.query(`SELECT * FROM employees ORDER BY created_at ASC`),
-        executor.query<{ emp_id: string; cnt: number }>(
+      const [empRes, resCountsRes, fuCountsRes, prbCountsRes, presets, customPerms] = await runBoundedPromises([
+        () => executor.query(`SELECT * FROM employees ORDER BY created_at ASC`),
+        () => executor.query<{ emp_id: string; cnt: number }>(
           `SELECT emp_id, COUNT(*)::int AS cnt
            FROM reservations r, LATERAL jsonb_array_elements_text(r.assigned_employee_ids) AS emp_id
            GROUP BY emp_id`
         ),
-        executor.query<{ employee_id: string; cnt: number }>(
+        () => executor.query<{ employee_id: string; cnt: number }>(
           `SELECT employee_id, COUNT(*)::int AS cnt FROM follow_ups GROUP BY employee_id`
         ),
-        executor.query<{ emp_id: string; cnt: number }>(
+        () => executor.query<{ emp_id: string; cnt: number }>(
           `SELECT emp_id, COUNT(*)::int AS cnt
            FROM problems p, LATERAL jsonb_array_elements_text(p.assigned_employee_ids) AS emp_id
            WHERE p.status NOT IN ('مغلقة', 'تم الحل')
            GROUP BY emp_id`
         ),
-        getRolePresetsFromDb(executor),
-        getPermissionDefsFromDb(executor)
-      ]);
+        () => getRolePresetsFromDb(executor),
+        () => getPermissionDefsFromDb(executor)
+      ], 3);
 
       const resCountMap = new Map(resCountsRes.rows.map((r) => [str(r.emp_id), num(r.cnt)]));
       const fuCountMap = new Map(fuCountsRes.rows.map((r) => [str(r.employee_id), num(r.cnt)]));
@@ -3969,8 +3984,8 @@ export async function getEmployeeDetails(executor: DbExecutor, session: AuthSess
   const employee = mapEmployeeRow(empRes.rows[0]);
 
   const empIdJson = JSON.stringify([empId]);
-  const [resRows, fuRows, prbRows] = await Promise.all([
-    executor.query(
+  const [resRows, fuRows, prbRows] = await runBoundedPromises([
+    () => executor.query(
       `SELECT r.*
        FROM reservations r
        WHERE r.assigned_employee_ids @> $1::jsonb
@@ -3979,25 +3994,25 @@ export async function getEmployeeDetails(executor: DbExecutor, session: AuthSess
        LIMIT 250`,
       [empIdJson, empId]
     ),
-    executor.query(`SELECT * FROM follow_ups WHERE employee_id = $1 ORDER BY created_at DESC LIMIT 250`, [empId]),
-    executor.query(
+    () => executor.query(`SELECT * FROM follow_ups WHERE employee_id = $1 ORDER BY created_at DESC LIMIT 250`, [empId]),
+    () => executor.query(
       `SELECT * FROM problems WHERE assigned_employee_ids @> $1::jsonb OR created_by_id = $2 ORDER BY updated_at DESC LIMIT 250`,
       [empIdJson, empId]
     )
-  ]);
+  ], 2);
 
   const resIds = resRows.rows.map((r) => str(r.id)).filter(Boolean);
   const [resFuRes, resPrbRes] = resIds.length > 0
-    ? await Promise.all([
-        executor.query(
+    ? await runBoundedPromises([
+        () => executor.query(
           `SELECT * FROM follow_ups WHERE reservation_id = ANY($1::text[]) ORDER BY created_at DESC`,
           [resIds]
         ),
-        executor.query<{ reservation_id: string; cnt: number }>(
+        () => executor.query<{ reservation_id: string; cnt: number }>(
           `SELECT reservation_id, COUNT(*)::int AS cnt FROM problems WHERE reservation_id = ANY($1::text[]) GROUP BY reservation_id`,
           [resIds]
         )
-      ])
+      ], 2)
     : [{ rows: [] as any[] }, { rows: [] as any[] }];
 
   const fuByRes = new Map<string, any[]>();
@@ -4527,14 +4542,14 @@ export async function getActivityLogs(executor: DbExecutor, session: AuthSession
   const offset = (page - 1) * pageSize;
 
   const listParams = [...params, pageSize, offset];
-  const [countRes, res] = await Promise.all([
-    executor.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM activity_log ${where}`, params)
+  const [countRes, res] = await runBoundedPromises([
+    () => executor.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM activity_log ${where}`, params)
       .catch(() => ({ rows: [] as Array<{ cnt: number }> })),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM activity_log ${where} ORDER BY created_at DESC LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
       listParams
     )
-  ]);
+  ], 2);
   const items = res.rows.map((l) => ({
     id: str(l.id),
     userId: str(l.user_id),
@@ -4730,11 +4745,11 @@ export async function deleteNotification(executor: DbExecutor, session: AuthSess
 
 export async function getSettings(executor: DbExecutor, session: AuthSession) {
   requireApiAccess(session);
-  const [map, serverCfg, workerRow] = await Promise.all([
-    getSettingsMap(executor),
-    resolveServerConfig(executor),
-    readWorkerStateRow(executor)
-  ]);
+  const [map, serverCfg, workerRow] = await runBoundedPromises([
+    () => getSettingsMap(executor),
+    () => resolveServerConfig(executor),
+    () => readWorkerStateRow(executor)
+  ], 2);
   const dbUrl = getDatabaseUrl();
   const syncCfg = normalizeAutoSyncConfig(map);
   const syncInterval = crmCore.normalizeAutoSyncInterval(
@@ -4948,10 +4963,10 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
 
   if (typeof payload.auto_sync_enabled === 'boolean' || hasAutoSyncIntervalChange) {
     try {
-      const [freshMap, prevWorker] = await Promise.all([
-        getSettingsMap(executor),
-        readWorkerStateRow(executor)
-      ]);
+      const [freshMap, prevWorker] = await runBoundedPromises([
+        () => getSettingsMap(executor),
+        () => readWorkerStateRow(executor)
+      ], 2);
       const finalCfg = normalizeAutoSyncConfig(freshMap);
       const nextRunAt = computeNextScheduledRunAt({
         enabled: finalCfg.enabled,
@@ -5472,13 +5487,13 @@ function buildWorkerTelemetrySummary(
 
 export async function getSyncStatus(executor: DbExecutor, session: AuthSession) {
   requireApiAccess(session);
-  const [logRes, ckRes, map, serverCfg, workerRow] = await Promise.all([
-    executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 25`),
-    executor.query(`SELECT * FROM sync_checkpoints ORDER BY updated_at DESC LIMIT 5`),
-    getSettingsMap(executor),
-    resolveServerConfig(executor),
-    readWorkerStateRow(executor)
-  ]);
+  const [logRes, ckRes, map, serverCfg, workerRow] = await runBoundedPromises([
+    () => executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 25`),
+    () => executor.query(`SELECT * FROM sync_checkpoints ORDER BY updated_at DESC LIMIT 5`),
+    () => getSettingsMap(executor),
+    () => resolveServerConfig(executor),
+    () => readWorkerStateRow(executor)
+  ], 3);
   const logs = logRes.rows.map((s) => ({
     id: str(s.id),
     runId: str(s.run_id || ''),
@@ -5614,22 +5629,22 @@ export async function getReports(executor: DbExecutor, session: AuthSession, pay
       const facets = await getCachedReservationFacets(executor);
 
       if (rType === 'employee_performance') {
-        const [empRes, resCountsRes, fuCountsRes, prbCountsRes] = await Promise.all([
-          executor.query(`SELECT id, name, job_title, role, status, last_activity FROM employees ORDER BY created_at ASC`),
-          executor.query<{ emp_id: string; cnt: number }>(
+        const [empRes, resCountsRes, fuCountsRes, prbCountsRes] = await runBoundedPromises([
+          () => executor.query(`SELECT id, name, job_title, role, status, last_activity FROM employees ORDER BY created_at ASC`),
+          () => executor.query<{ emp_id: string; cnt: number }>(
             `SELECT emp_id, COUNT(*)::int AS cnt
              FROM reservations r, LATERAL jsonb_array_elements_text(r.assigned_employee_ids) AS emp_id
              GROUP BY emp_id`
           ),
-          executor.query<{ employee_id: string; cnt: number }>(
+          () => executor.query<{ employee_id: string; cnt: number }>(
             `SELECT employee_id, COUNT(*)::int AS cnt FROM follow_ups GROUP BY employee_id`
           ),
-          executor.query<{ emp_id: string; cnt: number }>(
+          () => executor.query<{ emp_id: string; cnt: number }>(
             `SELECT emp_id, COUNT(*)::int AS cnt
              FROM problems p, LATERAL jsonb_array_elements_text(p.assigned_employee_ids) AS emp_id
              GROUP BY emp_id`
           )
-        ]);
+        ], 2);
         const resMap = new Map(resCountsRes.rows.map((r) => [str(r.emp_id), num(r.cnt)]));
         const fuMap = new Map(fuCountsRes.rows.map((r) => [str(r.employee_id), num(r.cnt)]));
         const prbMap = new Map(prbCountsRes.rows.map((r) => [str(r.emp_id), num(r.cnt)]));
@@ -6295,8 +6310,8 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
     ? new Date(Date.parse(rawSince) - 2000).toISOString()
     : new Date(Date.now() - 120000).toISOString();
 
-  const [resRows, fuRows, prbRows, empRows, tombstoneRows, delNtfRows, dismissedNtfRows, settingsUpdRes, delUpdRes, rolesActRes, freshSyncVer, notifData, annData, locksData, todayRadarSummary, workerStateRes] = await Promise.all([
-    executor.query(
+  const [resRows, fuRows, prbRows, empRows, tombstoneRows, delNtfRows, dismissedNtfRows, settingsUpdRes, delUpdRes, rolesActRes, freshSyncVer, notifData, annData, locksData, todayRadarSummary, workerStateRes] = await runBoundedPromises([
+    () => executor.query(
       `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
        WHERE r.updated_at > $1::timestamptz
@@ -6304,15 +6319,15 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
        LIMIT 200`,
       [sinceDate]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM follow_ups WHERE COALESCE(updated_at, created_at) > $1::timestamptz ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 200`,
       [sinceDate]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM problems WHERE updated_at > $1::timestamptz ORDER BY updated_at DESC LIMIT 100`,
       [sinceDate]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT id, name, username, phone, email, job_title, role, permissions, ui_overrides, status, last_activity, created_at, updated_at
        FROM employees
        WHERE updated_at > $1::timestamptz
@@ -6320,7 +6335,7 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
        LIMIT 50`,
       [sinceDate]
     ).catch(() => ({ rows: [] as any[] })),
-    executor.query<{ entity_type: string; entity_id: string; deleted_at: any }>(
+    () => executor.query<{ entity_type: string; entity_id: string; deleted_at: any }>(
       `SELECT entity_type, entity_id, deleted_at
        FROM sync_tombstones
        WHERE deleted_at > $1::timestamptz
@@ -6328,7 +6343,7 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
        LIMIT 800`,
       [sinceDate]
     ).catch(() => ({ rows: [] as any[] })),
-    executor.query<{ id: string }>(
+    () => executor.query<{ id: string }>(
       `SELECT id FROM notifications
        WHERE deleted_at IS NOT NULL
          AND deleted_at > $1::timestamptz
@@ -6337,38 +6352,38 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
        LIMIT 300`,
       [sinceDate, str(session.user.id), str(session.user.role)]
     ).catch(() => ({ rows: [] as Array<{ id: string }> })),
-    executor.query<{ id: string }>(
+    () => executor.query<{ id: string }>(
       `SELECT notification_id AS id FROM notification_dismissals
        WHERE employee_id = $1 AND deleted_at > $2::timestamptz
        ORDER BY deleted_at DESC
        LIMIT 300`,
       [session.user.id, sinceDate]
     ).catch(() => ({ rows: [] as Array<{ id: string }> })),
-    executor.query<{ max_upd: any }>(
+    () => executor.query<{ max_upd: any }>(
       `SELECT MAX(updated_at) AS max_upd
        FROM settings
        WHERE key <> 'crm_sync_version' AND updated_at > $1::timestamptz`,
       [sinceDate]
     ).catch(() => ({ rows: [] as any[] })),
-    executor.query<{ max_upd: any }>(
+    () => executor.query<{ max_upd: any }>(
       `SELECT MAX(updated_at) AS max_upd
        FROM employee_delegations
        WHERE updated_at > $1::timestamptz`,
       [sinceDate]
     ).catch(() => ({ rows: [] as any[] })),
-    executor.query<{ max_upd: any }>(
+    () => executor.query<{ max_upd: any }>(
       `SELECT MAX(created_at) AS max_upd
        FROM activity_log
        WHERE entity_type IN ('Role','RolePreset','Permission') AND created_at > $1::timestamptz`,
       [sinceDate]
     ).catch(() => ({ rows: [] as any[] })),
-    ensureCacheSyncFreshness(executor, true).catch(() => getLocalCacheVersion(executor)),
-    getNotifications(executor, session),
-    getAnnouncements(executor, session).catch(() => ({ items: [], activeItems: [] })),
-    getReservationLocks(executor, session).catch(() => ({ items: [] })),
-    getTodayAndRadar(executor, session, { summaryOnly: true, todayDate: str(payload.todayDate) }).catch(() => ({ counts: null })),
-    executor.query(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] as any[] }))
-  ]);
+    () => ensureCacheSyncFreshness(executor, true).catch(() => getLocalCacheVersion(executor)),
+    () => getNotifications(executor, session),
+    () => getAnnouncements(executor, session).catch(() => ({ items: [], activeItems: [] })),
+    () => getReservationLocks(executor, session).catch(() => ({ items: [] })),
+    () => getTodayAndRadar(executor, session, { summaryOnly: true, todayDate: str(payload.todayDate) }).catch(() => ({ counts: null })),
+    () => executor.query(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] as any[] }))
+  ], 3);
 
   const deletedReservationIds: string[] = [];
   const deletedFollowUpIds: string[] = [];
@@ -6973,9 +6988,9 @@ export async function getInactiveReservations(
     ? SQL_CANCELLED_CONDITION
     : (subTab === 'all' || subTab === 'inactive' ? `(${SQL_REJECTED_TAB_CONDITION} OR ${SQL_CANCELLED_CONDITION})` : SQL_REJECTED_TAB_CONDITION);
 
-  const [countRes, rowsRes, facetRowsRes] = await Promise.all([
-    executor.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM reservations r ${whereSql}`, params),
-    executor.query(
+  const [countRes, rowsRes, facetRowsRes] = await runBoundedPromises([
+    () => executor.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM reservations r ${whereSql}`, params),
+    () => executor.query(
       `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
        ${whereSql}
@@ -6983,13 +6998,13 @@ export async function getInactiveReservations(
        LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
       listParams
     ),
-    executor.query(
+    () => executor.query(
       `SELECT DISTINCT company_name, new_company_name, rejection_reason, cancellation_reason, internal_status, rejected_by_name, cancelled_by_name
        FROM reservations r
        WHERE ${scopeWhere}
        LIMIT 1000`
     )
-  ]);
+  ], 2);
 
   const compSet = new Set<string>();
   const newCompSet = new Set<string>();
@@ -7478,15 +7493,15 @@ async function enrichCustomerNoteRows(
   const statusMap = new Map<string, any>();
 
   try {
-    const [attRes, statuses] = await Promise.all([
-      noteIds.length > 0
+    const [attRes, statuses] = await runBoundedPromises([
+      () => noteIds.length > 0
         ? client.query(
             `SELECT * FROM customer_note_attachments WHERE note_id = ANY($1::text[]) AND deleted_at IS NULL ORDER BY created_at ASC`,
             [noteIds]
           ).catch(() => ({ rows: [] as any[] }))
         : Promise.resolve({ rows: [] as any[] }),
-      loadCustomerNoteStatusesList(client, false)
-    ]);
+      () => loadCustomerNoteStatusesList(client, false)
+    ], 2);
     for (const a of attRes.rows || []) {
       const nid = str(a.note_id);
       const list = attMap.get(nid) || [];
@@ -7991,12 +8006,12 @@ export async function getCustomers(
         params
       );
 
-      const [facets, resStatusesQ] = await Promise.all([
-        getCachedReservationFacets(executor),
-        executor.query<{ st: string }>(
+      const [facets, resStatusesQ] = await runBoundedPromises([
+        () => getCachedReservationFacets(executor),
+        () => executor.query<{ st: string }>(
           `SELECT DISTINCT internal_status AS st FROM reservations WHERE COALESCE(internal_status, '') <> '' ORDER BY internal_status ASC LIMIT 60`
         ).catch(() => ({ rows: [] as Array<{ st: string }> }))
-      ]);
+      ], 2);
 
       const unifiedResStatuses = Array.isArray(crmCore.CUSTOMER_RESERVATION_STATUS_OPTIONS)
         ? crmCore.CUSTOMER_RESERVATION_STATUS_OPTIONS.map((o: any) => str(o.value)).filter(Boolean)
@@ -8134,31 +8149,31 @@ export async function getCustomerDetails(
   const resIds = reservations.map((r) => str(r.id)).filter(Boolean);
   const resNums = reservations.map((r) => str(r.reservationNumber)).filter(Boolean);
 
-  const [extRes, prbRes, fuRes, notesRes, actRes, empsRes, noteStatuses] = await Promise.all([
-    (resIds.length || resNums.length)
+  const [extRes, prbRes, fuRes, notesRes, actRes, empsRes, noteStatuses] = await runBoundedPromises([
+    () => (resIds.length || resNums.length)
       ? executor.query(
           `SELECT * FROM extensions WHERE reservation_id = ANY($1::text[]) OR reservation_number = ANY($2::text[]) ORDER BY start_date DESC, sequence_number DESC`,
           [resIds, resNums]
         )
       : Promise.resolve({ rows: [] as any[] }),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM problems WHERE customer_id = $1 OR reservation_id = ANY($2::text[]) ORDER BY updated_at DESC LIMIT 200`,
       [custId, resIds]
     ),
-    resIds.length
+    () => resIds.length
       ? executor.query(`SELECT * FROM follow_ups WHERE reservation_id = ANY($1::text[]) ORDER BY created_at DESC LIMIT 300`, [resIds])
       : Promise.resolve({ rows: [] as any[] }),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM customer_notes WHERE customer_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 300`,
       [custId]
     ),
-    executor.query(
+    () => executor.query(
       `SELECT * FROM activity_log WHERE (entity_type = 'Customer' AND entity_id = $1) OR (entity_type = 'Reservation' AND entity_id = ANY($2::text[])) ORDER BY created_at DESC LIMIT 120`,
       [custId, resNums]
     ),
-    executor.query(`SELECT id, name, role, status FROM employees WHERE status = 'active' ORDER BY name ASC`),
-    loadCustomerNoteStatusesList(executor, false)
-  ]);
+    () => executor.query(`SELECT id, name, role, status FROM employees WHERE status = 'active' ORDER BY name ASC`),
+    () => loadCustomerNoteStatusesList(executor, false)
+  ], 3);
 
   const extensions = extRes.rows.map(mapExtensionRowToClient);
   const prbIds = prbRes.rows.map((p) => str(p.id)).filter(Boolean);
@@ -8508,10 +8523,10 @@ export async function updateCustomerProfile(
 
 export async function getCustomerNotesConfig(executor: DbExecutor, session: AuthSession) {
   requireApiAccess(session);
-  const [config, statuses] = await Promise.all([
-    loadCustomerNotesConfigNormalized(executor),
-    loadCustomerNoteStatusesList(executor, true)
-  ]);
+  const [config, statuses] = await runBoundedPromises([
+    () => loadCustomerNotesConfigNormalized(executor),
+    () => loadCustomerNoteStatusesList(executor, true)
+  ], 2);
   return { config, statuses };
 }
 
@@ -8834,12 +8849,12 @@ export async function getCustomerNotes(
   if (sortBy === 'oldest') orderSql = `cn.created_at ASC`;
   else if (sortBy === 'updated') orderSql = `cn.updated_at DESC`;
 
-  const [countRes, listRes, statsRes, statuses] = await Promise.all([
-    executor.query<{ cnt: number }>(
+  const [countRes, listRes, statsRes, statuses] = await runBoundedPromises([
+    () => executor.query<{ cnt: number }>(
       `SELECT COUNT(*)::int AS cnt FROM customer_notes cn LEFT JOIN customers c ON c.id = cn.customer_id ${whereSql}`,
       params
     ),
-    executor.query(
+    () => executor.query(
       `SELECT cn.*,
               COALESCE(c.full_name, '') AS customer_name,
               COALESCE(c.phone, '') AS customer_phone
@@ -8850,7 +8865,7 @@ export async function getCustomerNotes(
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, pageSize, (page - 1) * pageSize]
     ),
-    executor.query<{ total: number; closed_cnt: number; open_cnt: number; internal_cnt: number }>(
+    () => executor.query<{ total: number; closed_cnt: number; open_cnt: number; internal_cnt: number }>(
       `SELECT COUNT(*)::int AS total,
               COUNT(*) FILTER (WHERE cn.is_closed = TRUE)::int AS closed_cnt,
               COUNT(*) FILTER (WHERE cn.is_closed = FALSE)::int AS open_cnt,
@@ -8860,8 +8875,8 @@ export async function getCustomerNotes(
        ${whereSql}`,
       params
     ),
-    loadCustomerNoteStatusesList(executor, false)
-  ]);
+    () => loadCustomerNoteStatusesList(executor, false)
+  ], 2);
 
   const total = num(countRes.rows[0]?.cnt, 0);
   const items = await enrichCustomerNoteRows(executor, listRes.rows || [], session.user);
@@ -8890,10 +8905,10 @@ export async function addCustomerNote(
   payload: Record<string, any> = {}
 ) {
   requirePermission(session, 'add_customer_note');
-  const [config, statuses] = await Promise.all([
-    loadCustomerNotesConfigNormalized(executor),
-    loadCustomerNoteStatusesList(executor, false)
-  ]);
+  const [config, statuses] = await runBoundedPromises([
+    () => loadCustomerNotesConfigNormalized(executor),
+    () => loadCustomerNoteStatusesList(executor, false)
+  ], 2);
   assertCustomerNoteButtonAllowed(config, 'add_note', session.user);
 
   const val = crmCore.validateCustomerNotePayload(payload, config, statuses, session.user);
@@ -9163,10 +9178,10 @@ export async function updateCustomerNote(
   const noteId = str(payload.noteId || payload.id);
   if (!noteId) throw new Error('VALIDATION_ERROR: معرف الملاحظة مطلوب.');
 
-  const [config, statuses] = await Promise.all([
-    loadCustomerNotesConfigNormalized(executor),
-    loadCustomerNoteStatusesList(executor, false)
-  ]);
+  const [config, statuses] = await runBoundedPromises([
+    () => loadCustomerNotesConfigNormalized(executor),
+    () => loadCustomerNoteStatusesList(executor, false)
+  ], 2);
 
   const out = await executor.withTransaction(async (tx) => {
     const q = await tx.query(`SELECT * FROM customer_notes WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, [noteId]);
@@ -9283,10 +9298,10 @@ export async function changeCustomerNoteStatus(
   if (!noteId) throw new Error('VALIDATION_ERROR: معرف الملاحظة مطلوب.');
   if (!nextStatusId && !nextStatusName) throw new Error('VALIDATION_ERROR: الحالة الجديدة مطلوبة.');
 
-  const [config, statuses] = await Promise.all([
-    loadCustomerNotesConfigNormalized(executor),
-    loadCustomerNoteStatusesList(executor, false)
-  ]);
+  const [config, statuses] = await runBoundedPromises([
+    () => loadCustomerNotesConfigNormalized(executor),
+    () => loadCustomerNoteStatusesList(executor, false)
+  ], 2);
 
   const targetStatus = statuses.find((s) =>
     (nextStatusId && s.id === nextStatusId) || (nextStatusName && s.name === nextStatusName)
@@ -9782,10 +9797,10 @@ export async function getDeveloperSyncDiagnostics(
   }
 
   const runIdFilter = str(payload.runId);
-  const [syncStatus, dbHealthQ, slowQ, lockQ] = await Promise.all([
-    getSyncStatus(executor, session),
-    executor.query(`SELECT NOW() AS server_time`).then(() => ({ ok: true, error: '' })).catch((e: any) => ({ ok: false, error: str(e?.message || e) })),
-    executor.query(
+  const [syncStatus, dbHealthQ, slowQ, lockQ] = await runBoundedPromises([
+    () => getSyncStatus(executor, session),
+    () => executor.query(`SELECT NOW() AS server_time`).then(() => ({ ok: true, error: '' })).catch((e: any) => ({ ok: false, error: str(e?.message || e) })),
+    () => executor.query(
       `SELECT pid, state, COALESCE(EXTRACT(EPOCH FROM (NOW() - query_start)) * 1000, 0)::int AS duration_ms, LEFT(query, 240) AS query_text
        FROM pg_stat_activity
        WHERE datname = current_database()
@@ -9796,7 +9811,7 @@ export async function getDeveloperSyncDiagnostics(
        ORDER BY duration_ms DESC
        LIMIT 10`
     ).catch(() => ({ rows: [] as any[] })),
-    executor.query(
+    () => executor.query(
       `SELECT id, is_syncing, locked_by, lock_expires_at, current_run_id, last_successful_run_id,
               api_response_ms, db_processing_ms, avg_duration_ms, failed_count, retry_count, remaining_count,
               concurrent_detected_count, paused_by, paused_at, stop_requested_at
@@ -9804,7 +9819,7 @@ export async function getDeveloperSyncDiagnostics(
        WHERE id = 'primary'
        LIMIT 1`
     ).catch(() => ({ rows: [] as any[] }))
-  ]);
+  ], 2);
 
   const allLogs = Array.isArray(syncStatus.logs) ? syncStatus.logs : [];
   const filteredLogs = runIdFilter
@@ -9867,12 +9882,12 @@ export async function getShiftHandoverDataset(
     .map((c) => `r.${c}`)
     .join(', ');
 
-  const [resCountRes, resRows, extRows, fuRows, prbRows, empRows, syncRes] = await Promise.all([
-    executor.query<{ cnt: number }>(
+  const [resCountRes, resRows, extRows, fuRows, prbRows, empRows, syncRes] = await runBoundedPromises([
+    () => executor.query<{ cnt: number }>(
       `SELECT COUNT(*)::int AS cnt FROM reservations r ${resScopeWhere}`,
       scopeParams
     ).catch(() => ({ rows: [] as Array<{ cnt: number }> })),
-    executor.query(
+    () => executor.query(
       `SELECT ${handoverSelectCols},
               EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
@@ -9883,12 +9898,12 @@ export async function getShiftHandoverDataset(
        LIMIT 25000`,
       scopeParams
     ),
-    executor.query(`SELECT * FROM extensions`).catch(() => ({ rows: [] as any[] })),
-    executor.query(`SELECT * FROM follow_ups ORDER BY created_at DESC LIMIT 10000`).catch(() => ({ rows: [] as any[] })),
-    executor.query(`SELECT * FROM problems WHERE deleted_at IS NULL ORDER BY updated_at DESC, created_at DESC LIMIT 5000`).catch(() => ({ rows: [] as any[] })),
-    executor.query(`SELECT id, name, username, role, status, job_title FROM employees ORDER BY created_at ASC`).catch(() => ({ rows: [] as any[] })),
-    executor.query(`SELECT last_run_at, last_success_at FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] as any[] }))
-  ]);
+    () => executor.query(`SELECT * FROM extensions`).catch(() => ({ rows: [] as any[] })),
+    () => executor.query(`SELECT * FROM follow_ups ORDER BY created_at DESC LIMIT 10000`).catch(() => ({ rows: [] as any[] })),
+    () => executor.query(`SELECT * FROM problems WHERE deleted_at IS NULL ORDER BY updated_at DESC, created_at DESC LIMIT 5000`).catch(() => ({ rows: [] as any[] })),
+    () => executor.query(`SELECT id, name, username, role, status, job_title FROM employees ORDER BY created_at ASC`).catch(() => ({ rows: [] as any[] })),
+    () => executor.query(`SELECT last_run_at, last_success_at FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] as any[] }))
+  ], 2);
 
   const mappedReservations = (resRows.rows || []).map((r) => mapReservationRowToClient(r, false));
   const extByResId: Record<string, any[]> = {};

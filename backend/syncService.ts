@@ -9,6 +9,7 @@ import { invalidateAndBumpVersion } from './cache.js';
 import {
   ensureDbExecutor,
   recalculateReservationExtensionCounts,
+  runBoundedPromises,
   runWithSavepoint,
   type DbClient,
   type DbExecutor
@@ -2230,7 +2231,37 @@ function buildOutboxIdempotencyKey(
 export const OUTBOX_CANONICAL_STATUSES = ['pending', 'processing', 'retry', 'completed', 'dead_letter'] as const;
 export const OUTBOX_DEFAULT_BATCH_SIZE = 8;
 export const OUTBOX_MAX_BATCH_SIZE = 10;
-export const OUTBOX_DEFAULT_EXECUTION_BUDGET_MS = 22000;
+export const OUTBOX_DEFAULT_EXECUTION_BUDGET_MS = 26000;
+const OUTBOX_HEAVY_PAYLOAD_BYTES_THRESHOLD = 48 * 1024;
+const OUTBOX_MAX_RETRY_SUBCHUNK_SIZE = 4;
+
+export function slimOutboxMirrorItemPayload(
+  action: string,
+  payload: Record<string, any>
+): Record<string, any> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return payload;
+  }
+  const cleanAction = str(action);
+  const stripRawKeys = (obj: Record<string, any>): Record<string, any> => {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === 'rawJson' || k === 'raw_json' || k === '_raw') continue;
+      out[k] = v;
+    }
+    return out;
+  };
+  if (cleanAction === 'upsertReservation' || cleanAction === 'upsertExtension' || 'rawJson' in payload || 'raw_json' in payload || '_raw' in payload) {
+    const slimmed = stripRawKeys(payload);
+    if (Array.isArray(slimmed.extensions)) {
+      slimmed.extensions = slimmed.extensions.map((ex: any) =>
+        ex && typeof ex === 'object' && !Array.isArray(ex) ? stripRawKeys(ex) : ex
+      );
+    }
+    return slimmed;
+  }
+  return payload;
+}
 
 export function computeOutboxBackoffSeconds(retryCount: number, randomVal: number = Math.random()): number {
   const safeCount = Math.max(1, Math.floor(Number(retryCount) || 1));
@@ -2814,7 +2845,11 @@ export async function callGasMirrorAction(
   action: string,
   actionPayload: Record<string, any> = {},
   fetchFn: typeof fetch = fetch,
-  timeoutMs = 25000
+  timeoutMs = 25000,
+  cachedConfig?: {
+    serverCfg?: Awaited<ReturnType<typeof resolveServerConfig>>;
+    flowDiag?: GasAuthFlowDiagnostics | null;
+  }
 ): Promise<{
   callRes: GasJsonCallResult | null;
   flowDiag: GasAuthFlowDiagnostics | null;
@@ -2823,10 +2858,12 @@ export async function callGasMirrorAction(
   missingConfigError?: string;
 }> {
   const safeExec = ensureDbExecutor(executor);
-  const [serverCfg, flowDiag] = await Promise.all([
-    resolveServerConfig(safeExec),
-    getGasAuthFlowDiagnostics(safeExec).catch(() => null)
-  ]);
+  const [serverCfg, flowDiag] = cachedConfig?.serverCfg
+    ? [cachedConfig.serverCfg, cachedConfig.flowDiag !== undefined ? cachedConfig.flowDiag : await getGasAuthFlowDiagnostics(safeExec).catch(() => null)]
+    : await runBoundedPromises([
+        () => resolveServerConfig(safeExec),
+        () => getGasAuthFlowDiagnostics(safeExec).catch(() => null)
+      ], 2);
   const gasUrl = str(serverCfg.gasWebAppUrl);
   const syncSecret = str(serverCfg.syncApiSecret);
 
@@ -3229,6 +3266,7 @@ export interface FlushOutboxOptions {
   targetOutboxId?: string;
   targetOutboxIds?: string[];
   correlationId?: string;
+  bypassPause?: boolean;
 }
 
 const activeOutboxFlushByExecutor = new WeakMap<object, Promise<any>>();
@@ -3302,7 +3340,11 @@ async function verifyOutboxReceiptInGas(
   candidateRows: any[],
   correlationId: string,
   batchId: string,
-  timeoutMs: number
+  timeoutMs: number,
+  cachedConfig?: {
+    serverCfg?: Awaited<ReturnType<typeof resolveServerConfig>>;
+    flowDiag?: GasAuthFlowDiagnostics | null;
+  }
 ): Promise<Set<string>> {
   const verifiedIds = new Set<string>();
   if (!candidateRows.length) return verifiedIds;
@@ -3323,7 +3365,8 @@ async function verifyOutboxReceiptInGas(
       'verifyOutboxReceipt',
       { correlationId, batchId, items, idempotencyKeys },
       fetchFn,
-      Math.min(10000, Math.max(3000, timeoutMs))
+      Math.min(10000, Math.max(3000, timeoutMs)),
+      cachedConfig
     );
     const parsed = res.callRes?.parsed;
     if (!res.callRes?.httpOk || !parsed?.success) return verifiedIds;
@@ -3444,14 +3487,39 @@ async function flushSheetsMirrorOutboxInternal(
   } | null;
 }> {
   const flushStartedMs = Date.now();
-  const serverCfg = await resolveServerConfig(safeExec);
+  const [serverCfg, initialFlowDiag] = await runBoundedPromises([
+    () => resolveServerConfig(safeExec),
+    () => getGasAuthFlowDiagnostics(safeExec).catch(() => null)
+  ], 2);
+  const cachedGasConfig = { serverCfg, flowDiag: initialFlowDiag };
   const gasUrl = str(serverCfg.gasWebAppUrl);
   const syncSecret = str(serverCfg.syncApiSecret);
   if (!gasUrl || !syncSecret) {
     return { sent: 0, failed: 0, skipped: true, skippedReason: 'GAS_NOT_CONFIGURED' };
   }
 
+  const targetIdsList = Array.isArray(opts.targetOutboxIds)
+    ? opts.targetOutboxIds.map((x) => str(x)).filter(Boolean)
+    : [];
+  const hasExplicitTargets = Boolean(opts.targetOutboxId || targetIdsList.length > 0);
   const correlationId = str(opts.correlationId) || generateId('COR');
+
+  if (!hasExplicitTargets && opts.bypassPause !== true) {
+    const pausedRes = await safeExec
+      .query<{ value: string }>(`SELECT value FROM settings WHERE key = 'sheets_mirror_paused' LIMIT 1`)
+      .catch(() => ({ rows: [] as Array<{ value: string }> }));
+    const isMirrorPaused = String(pausedRes?.rows?.[0]?.value || '').trim().toLowerCase() === 'true';
+    if (isMirrorPaused) {
+      return {
+        sent: 0,
+        failed: 0,
+        skipped: true,
+        skippedReason: 'MIRROR_PAUSED',
+        correlationId,
+        durationMs: Math.max(1, Date.now() - flushStartedMs)
+      };
+    }
+  }
   const shouldVerifyAuth = opts.verifyAuthBeforeSend === true || (opts.verifyAuthBeforeSend !== false && fetchFn === fetch);
   if (shouldVerifyAuth) {
     const authCheck = await verifyGasMirrorAuth(safeExec, fetchFn);
@@ -3470,10 +3538,6 @@ async function flushSheetsMirrorOutboxInternal(
     }
   }
 
-  const targetIdsList = Array.isArray(opts.targetOutboxIds)
-    ? opts.targetOutboxIds.map((x) => str(x)).filter(Boolean)
-    : [];
-  const hasExplicitTargets = Boolean(opts.targetOutboxId || targetIdsList.length > 0);
   const workerId = generateId('OBX_W');
   const hasLease = hasExplicitTargets ? true : await acquireOutboxDistributedLease(safeExec, workerId);
   if (!hasLease) {
@@ -3490,6 +3554,7 @@ async function flushSheetsMirrorOutboxInternal(
 
   // Enforce strict safe batch sizing (default 8, max 10) to avoid serverless / GAS execution timeouts
   const batchLimit = Math.min(OUTBOX_MAX_BATCH_SIZE, Math.max(1, num(opts.batchSize, OUTBOX_DEFAULT_BATCH_SIZE)));
+  let adaptiveSubChunkSize = batchLimit;
   const executionBudgetMs = Math.min(55000, Math.max(2000, num(opts.budgetMs, OUTBOX_DEFAULT_EXECUTION_BUDGET_MS)));
   const maxBatches = hasExplicitTargets
     ? 1
@@ -3691,7 +3756,7 @@ async function flushSheetsMirrorOutboxInternal(
       const batchId = generateId('OBX_B');
       lastBatchId = batchId;
       const remainingBudgetMs = Math.max(3000, executionBudgetMs - elapsedMs);
-      const mirrorTimeoutMs = Math.min(resolveGasMirrorTimeoutMs(opts.timeoutMs, 18000), remainingBudgetMs);
+      const mirrorTimeoutMs = Math.min(resolveGasMirrorTimeoutMs(opts.timeoutMs, 24000), remainingBudgetMs);
 
       const claimedRows = await safeExec.withTransaction(async (tx) => {
         // PostgreSQL transaction-level advisory lock serializes overlapping Vercel/Cron/manual flush claims cleanly
@@ -3886,7 +3951,7 @@ async function flushSheetsMirrorOutboxInternal(
           (r: any) => num(r.retry_count, 0) > 0 || str(r.error_category) === 'timeout' || /abort|timeout/i.test(str(r.last_error))
         );
         if (uncertainRows.length > 0) {
-          const alreadyApplied = await verifyOutboxReceiptInGas(safeExec, fetchFn, uncertainRows, correlationId, batchId, mirrorTimeoutMs);
+          const alreadyApplied = await verifyOutboxReceiptInGas(safeExec, fetchFn, uncertainRows, correlationId, batchId, mirrorTimeoutMs, cachedGasConfig);
           if (alreadyApplied.size > 0) {
             const verifiedList = Array.from(alreadyApplied);
             await markIdsCompleted(verifiedList, batchId);
@@ -3923,322 +3988,368 @@ async function flushSheetsMirrorOutboxInternal(
 
       const items = rowsToDispatch.map((r: any) => {
         const parsedPayload = typeof r.payload === 'string' ? JSON.parse(r.payload) : (r.payload || {});
+        const cleanAction = str(r.action);
         return {
           id: str(r.id),
-          idempotencyKey: str(r.idempotency_key) || buildOutboxIdempotencyKey(str(r.entity_type), str(r.entity_id), str(r.action), parsedPayload),
+          idempotencyKey: str(r.idempotency_key) || buildOutboxIdempotencyKey(str(r.entity_type), str(r.entity_id), cleanAction, parsedPayload),
           entityType: str(r.entity_type),
           entityId: str(r.entity_id),
-          action: str(r.action),
-          payload: parsedPayload
+          action: cleanAction,
+          payload: slimOutboxMirrorItemPayload(cleanAction, parsedPayload)
         };
       });
 
-      let lastHttpStatus = 0;
-      let lastRawBody = '';
-      try {
-        const dispatch = await callGasMirrorAction(
-          safeExec,
-          'syncFromNeonMirror',
-          { correlationId, batchId, items },
-          fetchFn,
-          mirrorTimeoutMs
-        );
+      const hasRetryTimeouts = rowsToDispatch.some(
+        (r: any) => num(r.retry_count, 0) > 0 && (str(r.error_category) === 'timeout' || /abort|timeout/i.test(str(r.last_error)))
+      );
+      const serializedBytes = Buffer.byteLength(JSON.stringify(items), 'utf8');
+      let effectiveSubChunkSize = Math.min(adaptiveSubChunkSize, items.length);
+      if (hasRetryTimeouts || serializedBytes > OUTBOX_HEAVY_PAYLOAD_BYTES_THRESHOLD) {
+        effectiveSubChunkSize = Math.min(effectiveSubChunkSize, OUTBOX_MAX_RETRY_SUBCHUNK_SIZE);
+      }
+      effectiveSubChunkSize = Math.max(1, effectiveSubChunkSize);
 
-        if (dispatch.missingConfigError || dispatch.urlError || !dispatch.callRes) {
-          const cfgErrMsg = dispatch.urlError || dispatch.missingConfigError || 'INVALID_GAS_URL';
-          for (const row of rowsToDispatch) {
-            const cls = await recordRowFailure(row, cfgErrMsg, 400, batchId);
-            cumulativeFailed++;
-            if (cls.permanent) cumulativePermanentFailed++;
-          }
-          lastErrorCategory = 'validation';
-          break;
-        }
+      const subChunks: Array<{ rows: any[]; items: typeof items }> = [];
+      for (let i = 0; i < items.length; i += effectiveSubChunkSize) {
+        subChunks.push({
+          rows: rowsToDispatch.slice(i, i + effectiveSubChunkSize),
+          items: items.slice(i, i + effectiveSubChunkSize)
+        });
+      }
 
-        const callRes = dispatch.callRes;
-        lastHttpStatus = callRes.statusCode;
-        lastRawBody = callRes.rawText;
-        const parsed = callRes.parsed;
-        if (!callRes.httpOk || !parsed?.success) {
-          const errMsg = callRes.errorMessage || parsed?.message || parsed?.error || `GAS HTTP ${callRes.statusCode}`;
-          const callErr: any = new Error(errMsg);
-          callErr.httpStatus = callRes.statusCode;
-          callErr.responseBody = callRes.rawText;
-          throw callErr;
-        }
+      let chunkAborted = false;
+      for (let chunkIdx = 0; chunkIdx < subChunks.length; chunkIdx++) {
+        const chunk = subChunks[chunkIdx];
+        const chunkBatchId = subChunks.length > 1 ? `${batchId}_C${chunkIdx + 1}` : batchId;
+        const chunkRemainingBudgetMs = Math.max(3000, executionBudgetMs - (Date.now() - flushStartedMs));
+        const chunkTimeoutMs = Math.min(mirrorTimeoutMs, chunkRemainingBudgetMs);
+        let lastHttpStatus = 0;
+        let lastRawBody = '';
 
-        const rawResults = Array.isArray(parsed.results)
-          ? parsed.results
-          : (Array.isArray(parsed.data?.results) ? parsed.data.results : null);
-        const rawFailedItems = Array.isArray(parsed.failedItems)
-          ? parsed.failedItems
-          : (Array.isArray(parsed.data?.failedItems) ? parsed.data.failedItems : null);
+        try {
+          const dispatch = await callGasMirrorAction(
+            safeExec,
+            'syncFromNeonMirror',
+            { correlationId, batchId: chunkBatchId, items: chunk.items },
+            fetchFn,
+            chunkTimeoutMs,
+            cachedGasConfig
+          );
 
-        if (rawResults || rawFailedItems) {
-          const failedById = new Map<string, string>();
-          if (rawFailedItems) {
-            for (const fi of rawFailedItems) {
-              if (!fi || typeof fi !== 'object') continue;
-              const targetId = str(fi.id) || (typeof fi.index === 'number' && rowsToDispatch[fi.index] ? str(rowsToDispatch[fi.index].id) : '');
-              if (targetId) {
-                failedById.set(targetId, str(fi.error || fi.message || 'GAS_ITEM_FAILED'));
+          if (dispatch.missingConfigError || dispatch.urlError || !dispatch.callRes) {
+            const cfgErrMsg = dispatch.urlError || dispatch.missingConfigError || 'INVALID_GAS_URL';
+            for (const row of chunk.rows) {
+              const cls = await recordRowFailure(row, cfgErrMsg, 400, chunkBatchId);
+              cumulativeFailed++;
+              if (cls.permanent) cumulativePermanentFailed++;
+            }
+            for (let restIdx = chunkIdx + 1; restIdx < subChunks.length; restIdx++) {
+              for (const row of subChunks[restIdx].rows) {
+                const cls = await recordRowFailure(row, cfgErrMsg, 400, chunkBatchId);
+                cumulativeFailed++;
+                if (cls.permanent) cumulativePermanentFailed++;
               }
             }
+            lastErrorCategory = 'validation';
+            chunkAborted = true;
+            break;
           }
-          if (rawResults) {
-            for (let idx = 0; idx < rawResults.length; idx++) {
-              const r = rawResults[idx];
-              if (!r || typeof r !== 'object') continue;
-              const targetId = str(r.id) || (typeof r.index === 'number' && rowsToDispatch[r.index] ? str(rowsToDispatch[r.index].id) : (rowsToDispatch[idx] ? str(rowsToDispatch[idx].id) : ''));
-              if (!targetId) continue;
-              const itemOk = r.ok === true || r.success === true || r.status === 'sent' || r.status === 'completed' || r.status === 'applied' || r.status === 'ok' || r.status === 'deduplicated';
-              if (!itemOk && (r.ok === false || r.success === false || r.status === 'failed' || r.status === 'dead_letter' || r.status === 'error' || r.error)) {
-                failedById.set(targetId, str(r.error || r.message || 'GAS_ITEM_FAILED'));
+
+          const callRes = dispatch.callRes;
+          lastHttpStatus = callRes.statusCode;
+          lastRawBody = callRes.rawText;
+          const parsed = callRes.parsed;
+          if (!callRes.httpOk || !parsed?.success) {
+            const errMsg = callRes.errorMessage || parsed?.message || parsed?.error || `GAS HTTP ${callRes.statusCode}`;
+            const callErr: any = new Error(errMsg);
+            callErr.httpStatus = callRes.statusCode;
+            callErr.responseBody = callRes.rawText;
+            throw callErr;
+          }
+
+          const rawResults = Array.isArray(parsed.results)
+            ? parsed.results
+            : (Array.isArray(parsed.data?.results) ? parsed.data.results : null);
+          const rawFailedItems = Array.isArray(parsed.failedItems)
+            ? parsed.failedItems
+            : (Array.isArray(parsed.data?.failedItems) ? parsed.data.failedItems : null);
+
+          if (rawResults || rawFailedItems) {
+            const failedById = new Map<string, string>();
+            if (rawFailedItems) {
+              for (const fi of rawFailedItems) {
+                if (!fi || typeof fi !== 'object') continue;
+                const targetId = str(fi.id) || (typeof fi.index === 'number' && chunk.rows[fi.index] ? str(chunk.rows[fi.index].id) : '');
+                if (targetId) {
+                  failedById.set(targetId, str(fi.error || fi.message || 'GAS_ITEM_FAILED'));
+                }
               }
             }
-          }
+            if (rawResults) {
+              for (let idx = 0; idx < rawResults.length; idx++) {
+                const r = rawResults[idx];
+                if (!r || typeof r !== 'object') continue;
+                const targetId = str(r.id) || (typeof r.index === 'number' && chunk.rows[r.index] ? str(chunk.rows[r.index].id) : (chunk.rows[idx] ? str(chunk.rows[idx].id) : ''));
+                if (!targetId) continue;
+                const itemOk = r.ok === true || r.success === true || r.status === 'sent' || r.status === 'completed' || r.status === 'applied' || r.status === 'ok' || r.status === 'deduplicated';
+                if (!itemOk && (r.ok === false || r.success === false || r.status === 'failed' || r.status === 'dead_letter' || r.status === 'error' || r.error)) {
+                  failedById.set(targetId, str(r.error || r.message || 'GAS_ITEM_FAILED'));
+                }
+              }
+            }
 
-          const succeededIds = rowsToDispatch.map((r: any) => str(r.id)).filter((id) => id && !failedById.has(id));
-          const failedRows = rowsToDispatch.filter((r: any) => failedById.has(str(r.id)));
+            const succeededIds = chunk.rows.map((r: any) => str(r.id)).filter((id) => id && !failedById.has(id));
+            const failedRows = chunk.rows.filter((r: any) => failedById.has(str(r.id)));
 
-          if (succeededIds.length > 0) {
-            await markIdsCompleted(succeededIds, batchId);
-            cumulativeSent += succeededIds.length;
-            batchesCompleted++;
-            lastCursor = succeededIds[succeededIds.length - 1] || lastCursor;
-            const gasVer = str(parsed?.data?.gasScriptVersion);
-            const hasUpsertRes = rowsToDispatch.some((r: any) => str(r.action) === 'upsertReservation' && succeededIds.includes(str(r.id)));
-            const receiptAt = str(parsed?.data?.lastReceiptAt) || new Date().toISOString();
-            const protectedModeFlag = Boolean(parsed?.data?.protectedMode ?? parsed?.data?.frozenRowsProtected);
-            latestReceiptMeta = {
-              at: receiptAt,
-              batchId,
-              correlationId,
-              gasScriptVersion: gasVer,
-              protectedMode: protectedModeFlag,
-              count: succeededIds.length
-            };
-            await upsertSyncCheckpointSafe(
-              safeExec,
-              'google_apps_script_sheets',
-              'ok',
-              succeededIds.length,
-              '',
-              {
-                lastBatchSucceeded: succeededIds.length,
-                cumulativeSent,
-                batchesCompleted,
-                durationMs: Math.max(1, Date.now() - flushStartedMs),
-                correlationId,
-                batchId,
-                gasScriptVersion: gasVer,
-                authSource: str(dispatch.flowDiag?.secret?.source || ''),
-                gasUrlSource: str(dispatch.flowDiag?.gasUrl?.source || ''),
-                ...(hasUpsertRes ? { lastSuccessfulUpsertAt: receiptAt } : {})
-              },
-              lastCursor
-            );
-            await upsertSyncCheckpointSafe(
-              safeExec,
-              'google_sheets_mirror',
-              'ok',
-              cumulativeSent,
-              '',
-              {
-                lastBatchSucceeded: succeededIds.length,
-                cumulativeSent,
-                batchesCompleted,
-                correlationId,
-                batchId,
-                gasScriptVersion: gasVer,
-                ...(hasUpsertRes ? { lastSuccessfulUpsertAt: receiptAt } : {})
-              },
-              lastCursor
-            );
-            await upsertSyncCheckpointSafe(
-              safeExec,
-              'google_apps_script_outbox_receipt',
-              'ok',
-              succeededIds.length,
-              '',
-              {
-                receiptAt,
-                batchId,
+            if (succeededIds.length > 0) {
+              await markIdsCompleted(succeededIds, chunkBatchId);
+              cumulativeSent += succeededIds.length;
+              if (chunkIdx === subChunks.length - 1 || failedRows.length > 0) batchesCompleted++;
+              lastCursor = succeededIds[succeededIds.length - 1] || lastCursor;
+              const gasVer = str(parsed?.data?.gasScriptVersion);
+              const hasUpsertRes = chunk.rows.some((r: any) => str(r.action) === 'upsertReservation' && succeededIds.includes(str(r.id)));
+              const receiptAt = str(parsed?.data?.lastReceiptAt) || new Date().toISOString();
+              const protectedModeFlag = Boolean(parsed?.data?.protectedMode ?? parsed?.data?.frozenRowsProtected);
+              latestReceiptMeta = {
+                at: receiptAt,
+                batchId: chunkBatchId,
                 correlationId,
                 gasScriptVersion: gasVer,
                 protectedMode: protectedModeFlag,
-                receiptCount: num(parsed?.data?.receiptCount, succeededIds.length),
-                authSource: str(dispatch.flowDiag?.secret?.source || ''),
-                gasUrlSource: str(dispatch.flowDiag?.gasUrl?.source || ''),
-                receivedVia: str(parsed?.data?.receivedVia || 'payload.syncSecret')
-              },
-              lastCursor
-            );
-          }
-
-          for (const row of failedRows) {
-            const msg = failedById.get(str(row.id)) || 'GAS_ITEM_FAILED';
-            const cls = await recordRowFailure(row, msg, lastHttpStatus, batchId, lastRawBody);
-            cumulativeFailed++;
-            lastErrorCategory = cls.category;
-            if (cls.permanent) cumulativePermanentFailed++;
-            if (cls.category === 'auth') {
-              haltedByAuth = true;
-              lastAuthError = msg;
+                count: succeededIds.length
+              };
+              await upsertSyncCheckpointSafe(
+                safeExec,
+                'google_apps_script_sheets',
+                'ok',
+                succeededIds.length,
+                '',
+                {
+                  lastBatchSucceeded: succeededIds.length,
+                  cumulativeSent,
+                  batchesCompleted,
+                  durationMs: Math.max(1, Date.now() - flushStartedMs),
+                  correlationId,
+                  batchId: chunkBatchId,
+                  gasScriptVersion: gasVer,
+                  authSource: str(dispatch.flowDiag?.secret?.source || ''),
+                  gasUrlSource: str(dispatch.flowDiag?.gasUrl?.source || ''),
+                  ...(hasUpsertRes ? { lastSuccessfulUpsertAt: receiptAt } : {})
+                },
+                lastCursor
+              );
+              await upsertSyncCheckpointSafe(
+                safeExec,
+                'google_sheets_mirror',
+                'ok',
+                cumulativeSent,
+                '',
+                {
+                  lastBatchSucceeded: succeededIds.length,
+                  cumulativeSent,
+                  batchesCompleted,
+                  correlationId,
+                  batchId: chunkBatchId,
+                  gasScriptVersion: gasVer,
+                  ...(hasUpsertRes ? { lastSuccessfulUpsertAt: receiptAt } : {})
+                },
+                lastCursor
+              );
+              await upsertSyncCheckpointSafe(
+                safeExec,
+                'google_apps_script_outbox_receipt',
+                'ok',
+                succeededIds.length,
+                '',
+                {
+                  receiptAt,
+                  batchId: chunkBatchId,
+                  correlationId,
+                  gasScriptVersion: gasVer,
+                  protectedMode: protectedModeFlag,
+                  receiptCount: num(parsed?.data?.receiptCount, succeededIds.length),
+                  authSource: str(dispatch.flowDiag?.secret?.source || ''),
+                  gasUrlSource: str(dispatch.flowDiag?.gasUrl?.source || ''),
+                  receivedVia: str(parsed?.data?.receivedVia || 'payload.syncSecret')
+                },
+                lastCursor
+              );
             }
-            if (cls.category === 'sheet_frozen') haltedBySheetError = true;
+
+            for (const row of failedRows) {
+              const msg = failedById.get(str(row.id)) || 'GAS_ITEM_FAILED';
+              const cls = await recordRowFailure(row, msg, lastHttpStatus, chunkBatchId, lastRawBody);
+              cumulativeFailed++;
+              lastErrorCategory = cls.category;
+              if (cls.permanent) cumulativePermanentFailed++;
+              if (cls.category === 'auth') {
+                haltedByAuth = true;
+                lastAuthError = msg;
+              }
+              if (cls.category === 'sheet_frozen') haltedBySheetError = true;
+            }
+
+            if (haltedByAuth || haltedBySheetError || failedRows.length > 0) {
+              chunkAborted = true;
+              break;
+            }
+            continue;
           }
 
-          if (haltedByAuth || haltedBySheetError || failedRows.length > 0) {
-            break;
-          }
-          if (claimedRows.length < batchLimit) break;
-          continue;
-        }
-
-        const ids = items.map((x) => x.id);
-        await markIdsCompleted(ids, batchId);
-        cumulativeSent += ids.length;
-        batchesCompleted++;
-        lastCursor = ids[ids.length - 1] || lastCursor;
-        const gasVer = str(parsed?.data?.gasScriptVersion);
-        const hasUpsertRes = items.some((x) => x.action === 'upsertReservation');
-        const receiptAt = str(parsed?.data?.lastReceiptAt) || new Date().toISOString();
-        const protectedModeFlag = Boolean(parsed?.data?.protectedMode ?? parsed?.data?.frozenRowsProtected);
-        latestReceiptMeta = {
-          at: receiptAt,
-          batchId,
-          correlationId,
-          gasScriptVersion: gasVer,
-          protectedMode: protectedModeFlag,
-          count: ids.length
-        };
-        await upsertSyncCheckpointSafe(
-          safeExec,
-          'google_apps_script_sheets',
-          'ok',
-          ids.length,
-          '',
-          {
-            lastBatchSucceeded: ids.length,
-            cumulativeSent,
-            batchesCompleted,
-            durationMs: Math.max(1, Date.now() - flushStartedMs),
-            correlationId,
-            batchId,
-            gasScriptVersion: gasVer,
-            authSource: str(dispatch.flowDiag?.secret?.source || ''),
-            gasUrlSource: str(dispatch.flowDiag?.gasUrl?.source || ''),
-            ...(hasUpsertRes ? { lastSuccessfulUpsertAt: receiptAt } : {})
-          },
-          lastCursor
-        );
-        await upsertSyncCheckpointSafe(
-          safeExec,
-          'google_sheets_mirror',
-          'ok',
-          cumulativeSent,
-          '',
-          {
-            lastBatchSucceeded: ids.length,
-            cumulativeSent,
-            batchesCompleted,
-            correlationId,
-            batchId,
-            gasScriptVersion: gasVer,
-            ...(hasUpsertRes ? { lastSuccessfulUpsertAt: receiptAt } : {})
-          },
-          lastCursor
-        );
-        await upsertSyncCheckpointSafe(
-          safeExec,
-          'google_apps_script_outbox_receipt',
-          'ok',
-          ids.length,
-          '',
-          {
-            receiptAt,
-            batchId,
+          const ids = chunk.items.map((x) => x.id);
+          await markIdsCompleted(ids, chunkBatchId);
+          cumulativeSent += ids.length;
+          if (chunkIdx === subChunks.length - 1) batchesCompleted++;
+          lastCursor = ids[ids.length - 1] || lastCursor;
+          const gasVer = str(parsed?.data?.gasScriptVersion);
+          const hasUpsertRes = chunk.items.some((x) => x.action === 'upsertReservation');
+          const receiptAt = str(parsed?.data?.lastReceiptAt) || new Date().toISOString();
+          const protectedModeFlag = Boolean(parsed?.data?.protectedMode ?? parsed?.data?.frozenRowsProtected);
+          latestReceiptMeta = {
+            at: receiptAt,
+            batchId: chunkBatchId,
             correlationId,
             gasScriptVersion: gasVer,
             protectedMode: protectedModeFlag,
-            receiptCount: num(parsed?.data?.receiptCount, ids.length),
-            authSource: str(dispatch.flowDiag?.secret?.source || ''),
-            gasUrlSource: str(dispatch.flowDiag?.gasUrl?.source || ''),
-            receivedVia: str(parsed?.data?.receivedVia || 'payload.syncSecret')
-          },
-          lastCursor
-        );
+            count: ids.length
+          };
+          await upsertSyncCheckpointSafe(
+            safeExec,
+            'google_apps_script_sheets',
+            'ok',
+            ids.length,
+            '',
+            {
+              lastBatchSucceeded: ids.length,
+              cumulativeSent,
+              batchesCompleted,
+              durationMs: Math.max(1, Date.now() - flushStartedMs),
+              correlationId,
+              batchId: chunkBatchId,
+              gasScriptVersion: gasVer,
+              authSource: str(dispatch.flowDiag?.secret?.source || ''),
+              gasUrlSource: str(dispatch.flowDiag?.gasUrl?.source || ''),
+              ...(hasUpsertRes ? { lastSuccessfulUpsertAt: receiptAt } : {})
+            },
+            lastCursor
+          );
+          await upsertSyncCheckpointSafe(
+            safeExec,
+            'google_sheets_mirror',
+            'ok',
+            cumulativeSent,
+            '',
+            {
+              lastBatchSucceeded: ids.length,
+              cumulativeSent,
+              batchesCompleted,
+              correlationId,
+              batchId: chunkBatchId,
+              gasScriptVersion: gasVer,
+              ...(hasUpsertRes ? { lastSuccessfulUpsertAt: receiptAt } : {})
+            },
+            lastCursor
+          );
+          await upsertSyncCheckpointSafe(
+            safeExec,
+            'google_apps_script_outbox_receipt',
+            'ok',
+            ids.length,
+            '',
+            {
+              receiptAt,
+              batchId: chunkBatchId,
+              correlationId,
+              gasScriptVersion: gasVer,
+              protectedMode: protectedModeFlag,
+              receiptCount: num(parsed?.data?.receiptCount, ids.length),
+              authSource: str(dispatch.flowDiag?.secret?.source || ''),
+              gasUrlSource: str(dispatch.flowDiag?.gasUrl?.source || ''),
+              receivedVia: str(parsed?.data?.receivedVia || 'payload.syncSecret')
+            },
+            lastCursor
+          );
+        } catch (err: any) {
+          const firstRow = chunk.rows[0] || {};
+          const detail = extractDetailedOutboxError(err, {
+            httpStatus: lastHttpStatus || Number(err?.httpStatus || err?.statusCode || 0),
+            responseBody: lastRawBody || str(err?.responseBody || err?.rawText),
+            correlationId,
+            action: str(firstRow.action || 'syncFromNeonMirror'),
+            entityType: str(firstRow.entity_type || 'Batch'),
+            entityId: str(firstRow.entity_id || `${chunk.rows.length}_items`)
+          });
+          const cls = classifyOutboxMirrorError(detail.formattedMessage, detail.httpStatus);
+          lastErrorCategory = cls.category;
 
-        if (claimedRows.length < batchLimit) {
+          if (cls.category === 'timeout') {
+            adaptiveSubChunkSize = Math.max(2, Math.floor(adaptiveSubChunkSize / 2));
+          }
+
+          // Before marking a timeout/abort/network batch failed, verify with GAS whether records were actually written
+          let remainingFailedRows = chunk.rows;
+          if (shouldVerifyReceiptOnAbort && (cls.category === 'timeout' || cls.category === 'network')) {
+            const verifiedApplied = await verifyOutboxReceiptInGas(safeExec, fetchFn, chunk.rows, correlationId, chunkBatchId, chunkTimeoutMs, cachedGasConfig);
+            if (verifiedApplied.size > 0) {
+              const confirmedIds = Array.from(verifiedApplied);
+              await markIdsCompleted(confirmedIds, chunkBatchId);
+              cumulativeSent += confirmedIds.length;
+              batchesCompleted++;
+              lastCursor = confirmedIds[confirmedIds.length - 1] || lastCursor;
+              remainingFailedRows = chunk.rows.filter((r: any) => !verifiedApplied.has(str(r.id)));
+            }
+          }
+
+          const unattemptedRows = subChunks.slice(chunkIdx + 1).flatMap((c) => c.rows);
+          const allFailedForChunkAndRest = [...remainingFailedRows, ...unattemptedRows];
+
+          for (const row of allFailedForChunkAndRest) {
+            const rowCls = await recordRowFailure(row, err, detail.httpStatus, chunkBatchId, detail.responseBody);
+            cumulativeFailed++;
+            if (rowCls.permanent) cumulativePermanentFailed++;
+          }
+
+          if (allFailedForChunkAndRest.length > 0) {
+            await upsertSyncCheckpointSafe(safeExec, 'google_apps_script_sheets', 'error', allFailedForChunkAndRest.length, detail.formattedMessage, {
+              category: cls.category,
+              permanent: cls.permanent,
+              httpStatus: detail.httpStatus,
+              durationMs: Math.max(1, Date.now() - flushStartedMs),
+              correlationId,
+              batchId: chunkBatchId,
+              adaptiveSubChunkSize
+            }, lastCursor);
+            await upsertSyncCheckpointSafe(safeExec, 'google_sheets_mirror', 'error', allFailedForChunkAndRest.length, detail.formattedMessage, {
+              category: cls.category,
+              correlationId,
+              batchId: chunkBatchId,
+              adaptiveSubChunkSize
+            }, lastCursor);
+            await logBackendError(safeExec, 'syncService', 'flushSheetsMirrorOutbox', err instanceof Error ? err : new Error(detail.formattedMessage), {
+              batchSize: allFailedForChunkAndRest.length,
+              permanent: cls.permanent,
+              category: cls.category,
+              httpStatus: detail.httpStatus,
+              errorName: detail.errorName,
+              responseBody: detail.responseBody.slice(0, 240),
+              correlationId,
+              batchId: chunkBatchId
+            }).catch(() => undefined);
+          }
+
+          if (cls.category === 'auth') {
+            haltedByAuth = true;
+            lastAuthError = detail.formattedMessage;
+          }
+          if (cls.category === 'sheet_frozen') {
+            haltedBySheetError = true;
+          }
+          chunkAborted = true;
           break;
         }
-      } catch (err: any) {
-        const firstRow = rowsToDispatch[0] || {};
-        const detail = extractDetailedOutboxError(err, {
-          httpStatus: lastHttpStatus || Number(err?.httpStatus || err?.statusCode || 0),
-          responseBody: lastRawBody || str(err?.responseBody || err?.rawText),
-          correlationId,
-          action: str(firstRow.action || 'syncFromNeonMirror'),
-          entityType: str(firstRow.entity_type || 'Batch'),
-          entityId: str(firstRow.entity_id || `${rowsToDispatch.length}_items`)
-        });
-        const cls = classifyOutboxMirrorError(detail.formattedMessage, detail.httpStatus);
-        lastErrorCategory = cls.category;
+      }
 
-        // Before marking a timeout/abort/network batch failed, verify with GAS whether records were actually written
-        let remainingFailedRows = rowsToDispatch;
-        if (shouldVerifyReceiptOnAbort && (cls.category === 'timeout' || cls.category === 'network')) {
-          const verifiedApplied = await verifyOutboxReceiptInGas(safeExec, fetchFn, rowsToDispatch, correlationId, batchId, mirrorTimeoutMs);
-          if (verifiedApplied.size > 0) {
-            const confirmedIds = Array.from(verifiedApplied);
-            await markIdsCompleted(confirmedIds, batchId);
-            cumulativeSent += confirmedIds.length;
-            batchesCompleted++;
-            lastCursor = confirmedIds[confirmedIds.length - 1] || lastCursor;
-            remainingFailedRows = rowsToDispatch.filter((r: any) => !verifiedApplied.has(str(r.id)));
-          }
-        }
-
-        for (const row of remainingFailedRows) {
-          const rowCls = await recordRowFailure(row, err, detail.httpStatus, batchId, detail.responseBody);
-          cumulativeFailed++;
-          if (rowCls.permanent) cumulativePermanentFailed++;
-        }
-
-        if (remainingFailedRows.length > 0) {
-          await upsertSyncCheckpointSafe(safeExec, 'google_apps_script_sheets', 'error', remainingFailedRows.length, detail.formattedMessage, {
-            category: cls.category,
-            permanent: cls.permanent,
-            httpStatus: detail.httpStatus,
-            durationMs: Math.max(1, Date.now() - flushStartedMs),
-            correlationId,
-            batchId
-          }, lastCursor);
-          await upsertSyncCheckpointSafe(safeExec, 'google_sheets_mirror', 'error', remainingFailedRows.length, detail.formattedMessage, {
-            category: cls.category,
-            correlationId,
-            batchId
-          }, lastCursor);
-          await logBackendError(safeExec, 'syncService', 'flushSheetsMirrorOutbox', err instanceof Error ? err : new Error(detail.formattedMessage), {
-            batchSize: remainingFailedRows.length,
-            permanent: cls.permanent,
-            category: cls.category,
-            httpStatus: detail.httpStatus,
-            errorName: detail.errorName,
-            responseBody: detail.responseBody.slice(0, 240),
-            correlationId,
-            batchId
-          }).catch(() => undefined);
-        }
-
-        if (cls.category === 'auth') {
-          haltedByAuth = true;
-          lastAuthError = detail.formattedMessage;
-        }
-        if (cls.category === 'sheet_frozen') {
-          haltedBySheetError = true;
-        }
+      if (chunkAborted || claimedRows.length < batchLimit) {
         break;
       }
     }
@@ -5599,10 +5710,10 @@ export async function recordWorkerSyncOutcome(
   }
 ): Promise<void> {
   try {
-    const [cfg, prevRow] = await Promise.all([
-      readNormalizedSyncSettings(executor),
-      readWorkerStateRow(executor)
-    ]);
+    const [cfg, prevRow] = await runBoundedPromises([
+      () => readNormalizedSyncSettings(executor),
+      () => readWorkerStateRow(executor)
+    ], 2);
     const isCancelled = Boolean(params.cancelled);
     const prevConsec = num(prevRow?.consecutive_errors, 0);
     const nextConsec = params.ok ? 0 : (isCancelled ? prevConsec : prevConsec + 1);
@@ -5834,6 +5945,8 @@ export async function pullFromRentalGateDirect(
       let latestReportedTotalElements: number | null = null;
       let latestReportedTotalPages: number | null = null;
       let duplicateRowsSkipped = 0;
+      let nonProbeDuplicatesSkipped = 0;
+      const isCompanyChangesEp = /company-changes/i.test(endpoint);
 
       for (let step = 0; step < maxPages; step++) {
         throwIfSyncCancelled();
@@ -5927,14 +6040,20 @@ export async function pullFromRentalGateDirect(
         }
 
         let added = 0;
+        let pageDupSkipped = 0;
         for (const row of parsedPage.rows) {
+          const rccKey =
+            isCompanyChangesEp && row?.id !== undefined && row?.id !== null && String(row.id).trim()
+              ? `rcc:${String(row.id).trim()}`
+              : '';
           const extKey = str(row?.extendId || row?.extensionNumber || row?.extension_number);
           const resNum = str(crmCore.extractReservationNumber(row)).replace(/^#+/, '').trim();
           const srcId = str(crmCore.extractSourceReservationId(row)).replace(/^#+/, '').trim();
-          const rowKey = extKey || (srcId && resNum && resNum !== srcId ? `${srcId}::${resNum}` : (srcId || resNum));
+          const rowKey = rccKey || extKey || (srcId && resNum && resNum !== srcId ? `${srcId}::${resNum}` : (srcId || resNum));
           if (rowKey) {
             if (seenKeys.has(rowKey)) {
               duplicateRowsSkipped++;
+              pageDupSkipped++;
               continue;
             }
             seenKeys.add(rowKey);
@@ -5948,10 +6067,13 @@ export async function pullFromRentalGateDirect(
         if (isFirstProbeDuplicate) {
           oneBasedClamped = true;
           consecutiveZeroAdded = 0;
-        } else if (parsedPage.rows.length > 0 && added === 0) {
-          consecutiveZeroAdded++;
         } else {
-          consecutiveZeroAdded = 0;
+          nonProbeDuplicatesSkipped += pageDupSkipped;
+          if (parsedPage.rows.length > 0 && added === 0) {
+            consecutiveZeroAdded++;
+          } else {
+            consecutiveZeroAdded = 0;
+          }
         }
 
         if (parsedPage.nextPageUrl) {
@@ -6018,7 +6140,12 @@ export async function pullFromRentalGateDirect(
         }
       }
 
-      if (complete && latestReportedTotalElements !== null && latestReportedTotalElements > 0 && items.length < latestReportedTotalElements) {
+      if (
+        complete &&
+        latestReportedTotalElements !== null &&
+        latestReportedTotalElements > 0 &&
+        items.length + nonProbeDuplicatesSkipped < latestReportedTotalElements
+      ) {
         complete = false;
         errorMsg = errorMsg || `INCOMPLETE_COUNT (${items.length}/${latestReportedTotalElements})`;
       }
@@ -6589,13 +6716,16 @@ export async function pullFromRentalGateDirect(
     }
 
     // Alert supervisors/admins and log whenever any discrepancy remains after auto-recovery
-    const hasPersistentDiscrepancy =
-      !syncResult.syncComplete ||
+    const hasCountOrMissingGap =
       syncResult.missingLocalCount > 0 ||
       syncResult.eligibleCountGap > 0 ||
       (syncResult.missingEligibleIds && syncResult.missingEligibleIds.length > 0);
+    const hasPersistentDiscrepancy =
+      !syncResult.syncComplete || hasCountOrMissingGap;
     if (hasPersistentDiscrepancy && !appliedRange?.hasCustomRange) {
-      const gapDesc = `عدم تطابق أعداد الحجوزات بعد المزامنة: المستحقة في Rental Gate (${syncResult.sourceEligibleCount}) مقابل CRM (${syncResult.dbEligibleCount}) · الفرق: ${syncResult.eligibleCountGap} · سجلات مفقودة: ${syncResult.missingLocalCount}`;
+      const gapDesc = hasCountOrMissingGap
+        ? `عدم تطابق أعداد الحجوزات بعد المزامنة: المستحقة في Rental Gate (${syncResult.sourceEligibleCount}) مقابل CRM (${syncResult.dbEligibleCount}) · الفرق: ${syncResult.eligibleCountGap} · سجلات مفقودة: ${syncResult.missingLocalCount}`
+        : `عدم اكتمال أحد مسارات جلب المزامنة من Rental Gate رغم تطابق الحجوزات (${syncResult.sourceEligibleCount}/${syncResult.dbEligibleCount}): ${(syncResult.incompleteEndpoints || []).join(' | ')}`;
       if (typeof console !== 'undefined' && typeof console.warn === 'function') {
         console.warn(`[RG Sync Discrepancy] ${gapDesc}`, {
           missingSourceIds: syncResult.missingSourceIds.slice(0, 20),
@@ -7099,6 +7229,8 @@ export async function fetchRentalGateSnapshotReadOnly(
     let explicitNextUrl = '';
     let nextCursorUrl = '';
     let nextOffsetUrl = '';
+    let nonProbeDupRo = 0;
+    const isCompanyChangesEp = /company-changes/i.test(endpoint);
 
     for (let step = 0; step < maxPages; step++) {
       let url = '';
@@ -7151,13 +7283,21 @@ export async function fetchRentalGateSnapshotReadOnly(
       }
 
       let added = 0;
+      let pageDupRo = 0;
       for (const r of parsed.rows) {
+        const rccKey =
+          isCompanyChangesEp && r?.id !== undefined && r?.id !== null && String(r.id).trim()
+            ? `rcc:${String(r.id).trim()}`
+            : '';
         const ek = str(r?.extendId || r?.extensionNumber || r?.extension_number);
         const rn = str(crmCore.extractReservationNumber(r)).replace(/^#+/, '').trim();
         const si = str(crmCore.extractSourceReservationId(r)).replace(/^#+/, '').trim();
-        const key = ek || (si && rn && rn !== si ? `${si}::${rn}` : (si || rn));
+        const key = rccKey || ek || (si && rn && rn !== si ? `${si}::${rn}` : (si || rn));
         if (key) {
-          if (seen.has(key)) continue;
+          if (seen.has(key)) {
+            pageDupRo++;
+            continue;
+          }
           seen.add(key);
         }
         rows.push(r);
@@ -7168,10 +7308,13 @@ export async function fetchRentalGateSnapshotReadOnly(
       if (isFirstProbeDuplicate) {
         oneBasedClamped = true;
         consecutiveZeroAdded = 0;
-      } else if (parsed.rows.length > 0 && added === 0) {
-        consecutiveZeroAdded++;
       } else {
-        consecutiveZeroAdded = 0;
+        nonProbeDupRo += pageDupRo;
+        if (parsed.rows.length > 0 && added === 0) {
+          consecutiveZeroAdded++;
+        } else {
+          consecutiveZeroAdded = 0;
+        }
       }
 
       if (parsed.nextPageUrl) {
@@ -7232,7 +7375,12 @@ export async function fetchRentalGateSnapshotReadOnly(
       }
     }
 
-    if (complete && latestReportedTotal !== null && latestReportedTotal > 0 && rows.length < latestReportedTotal) {
+    if (
+      complete &&
+      latestReportedTotal !== null &&
+      latestReportedTotal > 0 &&
+      rows.length + nonProbeDupRo < latestReportedTotal
+    ) {
       complete = false;
       errorMsg = errorMsg || `INCOMPLETE_COUNT (${rows.length}/${latestReportedTotal})`;
       incompleteEndpoints.push(`${endpoint} (${errorMsg})`);

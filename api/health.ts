@@ -1,4 +1,4 @@
-import { checkDatabaseHealth, createPgExecutor, isDatabaseConfigured } from '../backend/db.js';
+import { checkDatabaseHealth, createPgExecutor, getDatabaseProviderInfo, isDatabaseConfigured } from '../backend/db.js';
 import { readPublicHealthAutoBind } from '../backend/serverConfig.js';
 import { attachAppVersionHeaders } from '../backend/versionManifest.js';
 
@@ -56,6 +56,8 @@ export default async function handler(_req: any, res: any) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     }
 
+    const providerInfo = getDatabaseProviderInfo();
+
     res.status(200).json({
       ok: true,
       service: 'RENTAL GATE CRM',
@@ -63,6 +65,8 @@ export default async function handler(_req: any, res: any) {
       appVersion: versionInfo.version,
       buildId: versionInfo.buildId,
       builtAt: versionInfo.builtAt,
+      provider: providerInfo.provider,
+      providerLabel: providerInfo.label,
       ...health,
       mode,
       backendApiUrl,

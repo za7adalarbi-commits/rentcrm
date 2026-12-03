@@ -174,7 +174,11 @@ async function main() {
 
   const pool = new Pool({
     connectionString,
-    ssl: shouldUseSsl(connectionString) ? { rejectUnauthorized: false } : undefined
+    ssl: shouldUseSsl(connectionString) ? { rejectUnauthorized: false } : undefined,
+    max: 2,
+    idleTimeoutMillis: 5000,
+    connectionTimeoutMillis: 10000,
+    query_timeout: 30000
   });
 
   const client = await pool.connect();

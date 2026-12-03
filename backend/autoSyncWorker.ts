@@ -3,7 +3,7 @@ import {
   deriveWorkerStatus,
   normalizeAutoSyncConfig
 } from './autoSyncLogic.js';
-import { createPgExecutor, ensureSchemaInitialized, isDatabaseConfigured, type DbExecutor } from './db.js';
+import { createPgExecutor, ensureSchemaInitialized, isDatabaseConfigured, runBoundedPromises, type DbExecutor } from './db.js';
 import { logBackendError } from './logger.js';
 import { subscribeCrmEvents } from './realtime.js';
 import { resolveServerConfig } from './serverConfig.js';
@@ -75,11 +75,11 @@ export async function runAutoSyncCycle(
   const fetchFn = options.fetchFn || fetch;
 
   await ensureWorkerStateRow(executor);
-  const [settingsMap, prevRow, serverCfg] = await Promise.all([
-    readSettingsMapForWorker(executor),
-    readWorkerStateRow(executor),
-    resolveServerConfig(executor)
-  ]);
+  const [settingsMap, prevRow, serverCfg] = await runBoundedPromises([
+    () => readSettingsMapForWorker(executor),
+    () => readWorkerStateRow(executor),
+    () => resolveServerConfig(executor)
+  ], 2);
 
   const cfg = normalizeAutoSyncConfig(settingsMap);
 
@@ -286,10 +286,10 @@ export async function runAutoSyncCycle(
 
 async function computeSleepDelayMs(executor: DbExecutor): Promise<number> {
   try {
-    const [settingsMap, stateRow] = await Promise.all([
-      readSettingsMapForWorker(executor),
-      readWorkerStateRow(executor)
-    ]);
+    const [settingsMap, stateRow] = await runBoundedPromises([
+      () => readSettingsMapForWorker(executor),
+      () => readWorkerStateRow(executor)
+    ], 2);
     const cfg = normalizeAutoSyncConfig(settingsMap);
     if (!cfg.enabled) return 30000;
     const nextRunMs = stateRow?.next_run_at ? Date.parse(String(stateRow.next_run_at)) : 0;

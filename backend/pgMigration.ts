@@ -26,6 +26,70 @@ export interface SequenceMeta {
   lastValue: string | number | null;
 }
 
+export interface ExtensionMeta {
+  name: string;
+  version: string;
+  schema: string;
+}
+
+export interface TriggerMeta {
+  triggerName: string;
+  tableName: string;
+  timing: string;
+  event: string;
+  statement: string;
+}
+
+export interface FunctionMeta {
+  functionName: string;
+  arguments: string;
+  returnType: string;
+  language: string;
+}
+
+export interface ConstraintMeta {
+  constraintName: string;
+  tableName: string;
+  constraintType: 'PRIMARY KEY' | 'FOREIGN KEY' | 'UNIQUE' | 'CHECK' | string;
+  validated: boolean;
+  definition: string;
+}
+
+export interface IndexMeta {
+  indexName: string;
+  tableName: string;
+  indexDef: string;
+}
+
+export interface PostgresCompatibilityFinding {
+  severity: 'info' | 'warning' | 'blocker';
+  code: string;
+  message: string;
+  target?: string;
+}
+
+export interface PostgresCompatibilityAudit {
+  sourcePgMajor: number | null;
+  targetPgMajorExpected: number;
+  compatible: boolean;
+  findings: PostgresCompatibilityFinding[];
+  summary: {
+    tables: number;
+    tablesWithoutPk: string[];
+    unvalidatedConstraints: string[];
+    extensions: number;
+    triggers: number;
+    functions: number;
+    indexes: number;
+    sequences: number;
+  };
+}
+
+export interface OrphanCheckResult {
+  name: string;
+  orphanCount: number;
+}
+
 export interface DatabaseInspectionReport {
   pgVersion: string;
   databaseName: string;
@@ -34,6 +98,11 @@ export interface DatabaseInspectionReport {
   primaryKeysByTable: Record<string, string[]>;
   foreignKeys: ForeignKeyEdge[];
   indexesCount: number;
+  indexes: IndexMeta[];
+  extensions: ExtensionMeta[];
+  triggers: TriggerMeta[];
+  functions: FunctionMeta[];
+  constraints: ConstraintMeta[];
   sequences: SequenceMeta[];
   rowCounts: Record<string, number>;
   totalRows: number;
@@ -272,7 +341,11 @@ export function compareSourceAndTargetCounts(
   };
 }
 
-export async function inspectPostgresSchemaAndCounts(client: DbClient): Promise<DatabaseInspectionReport> {
+export async function inspectPostgresSchemaAndCounts(
+  client: DbClient,
+  opts: { excludeSampleTables?: boolean } = {}
+): Promise<DatabaseInspectionReport> {
+  const excludeSampleTables = opts.excludeSampleTables !== false;
   const verRes = await client.query<{ ver: string; db: string }>(
     `SELECT version() AS ver, current_database() AS db`
   );
@@ -285,7 +358,10 @@ export async function inspectPostgresSchemaAndCounts(client: DbClient): Promise<
      WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
      ORDER BY table_name ASC`
   );
-  const tables = (tblRes.rows || []).map((r) => String(r.table_name));
+  const sampleTableSet = new Set(['playing_with_neon']);
+  const tables = (tblRes.rows || [])
+    .map((r) => String(r.table_name))
+    .filter((tbl) => !(excludeSampleTables && sampleTableSet.has(tbl.toLowerCase())));
 
   const colRes = await client.query<{
     table_name: string;
@@ -416,6 +492,147 @@ export async function inspectPostgresSchemaAndCounts(client: DbClient): Promise<
     sequences = [];
   }
 
+  let indexes: IndexMeta[] = [];
+  try {
+    const idxListRes = await client.query<{
+      indexname: string;
+      tablename: string;
+      indexdef: string;
+    }>(
+      `SELECT indexname, tablename, indexdef
+       FROM pg_indexes
+       WHERE schemaname = 'public'
+       ORDER BY tablename ASC, indexname ASC`
+    );
+    indexes = (idxListRes.rows || [])
+      .filter((r) => !(excludeSampleTables && sampleTableSet.has(String(r.tablename || '').toLowerCase())))
+      .map((r) => ({
+        indexName: String(r.indexname || ''),
+        tableName: String(r.tablename || ''),
+        indexDef: String(r.indexdef || '')
+      }));
+  } catch {
+    indexes = [];
+  }
+
+  let extensions: ExtensionMeta[] = [];
+  try {
+    const extListRes = await client.query<{
+      extname: string;
+      extversion: string;
+      schema_name: string;
+    }>(
+      `SELECT e.extname, e.extversion, n.nspname AS schema_name
+       FROM pg_extension e
+       JOIN pg_namespace n ON n.oid = e.extnamespace
+       ORDER BY e.extname ASC`
+    );
+    extensions = (extListRes.rows || []).map((r) => ({
+      name: String(r.extname || ''),
+      version: String(r.extversion || ''),
+      schema: String(r.schema_name || 'public')
+    }));
+  } catch {
+    extensions = [];
+  }
+
+  let triggers: TriggerMeta[] = [];
+  try {
+    const trgRes = await client.query<{
+      trigger_name: string;
+      event_object_table: string;
+      action_timing: string;
+      event_manipulation: string;
+      action_statement: string;
+    }>(
+      `SELECT trigger_name, event_object_table, action_timing, event_manipulation, action_statement
+       FROM information_schema.triggers
+       WHERE trigger_schema = 'public'
+       ORDER BY event_object_table ASC, trigger_name ASC`
+    );
+    triggers = (trgRes.rows || []).map((r) => ({
+      triggerName: String(r.trigger_name || ''),
+      tableName: String(r.event_object_table || ''),
+      timing: String(r.action_timing || ''),
+      event: String(r.event_manipulation || ''),
+      statement: String(r.action_statement || '')
+    }));
+  } catch {
+    triggers = [];
+  }
+
+  let functions: FunctionMeta[] = [];
+  try {
+    const fnRes = await client.query<{
+      proname: string;
+      args: string;
+      ret_type: string;
+      lang: string;
+    }>(
+      `SELECT
+         p.proname,
+         pg_get_function_identity_arguments(p.oid) AS args,
+         pg_get_function_result(p.oid) AS ret_type,
+         l.lanname AS lang
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       JOIN pg_language l ON l.oid = p.prolang
+       WHERE n.nspname = 'public' AND p.prokind IN ('f', 'p')
+       ORDER BY p.proname ASC`
+    );
+    functions = (fnRes.rows || []).map((r) => ({
+      functionName: String(r.proname || ''),
+      arguments: String(r.args || ''),
+      returnType: String(r.ret_type || ''),
+      language: String(r.lang || 'sql')
+    }));
+  } catch {
+    functions = [];
+  }
+
+  let constraints: ConstraintMeta[] = [];
+  try {
+    const conRes = await client.query<{
+      conname: string;
+      table_name: string;
+      contype: string;
+      convalidated: boolean;
+      condef: string;
+    }>(
+      `SELECT
+         c.conname,
+         rel.relname AS table_name,
+         c.contype,
+         c.convalidated,
+         pg_get_constraintdef(c.oid, true) AS condef
+       FROM pg_constraint c
+       JOIN pg_class rel ON rel.oid = c.conrelid
+       JOIN pg_namespace n ON n.oid = rel.relnamespace
+       WHERE n.nspname = 'public' AND rel.relkind = 'r'
+       ORDER BY rel.relname ASC, c.conname ASC`
+    );
+    const typeLabel = (t: string) => {
+      switch (String(t)) {
+        case 'p': return 'PRIMARY KEY';
+        case 'f': return 'FOREIGN KEY';
+        case 'u': return 'UNIQUE';
+        case 'c': return 'CHECK';
+        default: return String(t || 'OTHER');
+      }
+    };
+    constraints = (conRes.rows || [])
+      .filter((r) => !(excludeSampleTables && sampleTableSet.has(String(r.table_name || '').toLowerCase())))
+      .map((r) => ({
+        constraintName: String(r.conname || ''),
+        tableName: String(r.table_name || ''),
+        constraintType: typeLabel(r.contype),
+        validated: r.convalidated !== false,
+        definition: String(r.condef || '')
+      }));
+  } catch {
+    constraints = [];
+  }
+
   const rowCounts: Record<string, number> = {};
   let totalRows = 0;
   for (const tbl of tables) {
@@ -434,9 +651,224 @@ export async function inspectPostgresSchemaAndCounts(client: DbClient): Promise<
     columnsByTable,
     primaryKeysByTable,
     foreignKeys: Array.from(fkMap.values()),
-    indexesCount,
+    indexesCount: Math.max(indexesCount, indexes.length),
+    indexes,
+    extensions,
+    triggers,
+    functions,
+    constraints,
     sequences,
     rowCounts,
     totalRows
   };
+}
+
+export async function checkExtensionAvailability(
+  client: DbClient,
+  extensionName = 'pg_trgm'
+): Promise<{ installed: boolean; available: boolean }> {
+  try {
+    const extQ = await client.query<{ extname: string }>(
+      `SELECT extname FROM pg_extension WHERE extname = $1 LIMIT 1`,
+      [extensionName]
+    );
+    if ((extQ.rows || []).length > 0) {
+      return { installed: true, available: true };
+    }
+    const availQ = await client.query<{ name: string }>(
+      `SELECT name FROM pg_available_extensions WHERE name = $1 LIMIT 1`,
+      [extensionName]
+    );
+    return { installed: false, available: (availQ.rows || []).length > 0 };
+  } catch {
+    return { installed: false, available: false };
+  }
+}
+
+export async function auditCoreTableDuplicates(
+  client: DbClient
+): Promise<Array<{ check: string; duplicateCount: number }>> {
+  const checks = [
+    {
+      check: 'reservations.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM (SELECT id FROM reservations GROUP BY id HAVING COUNT(*) > 1) t`
+    },
+    {
+      check: 'reservations.source_reservation_id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM (SELECT source_reservation_id FROM reservations WHERE deleted_at IS NULL AND COALESCE(source_reservation_id, '') <> '' GROUP BY source_reservation_id HAVING COUNT(*) > 1) t`
+    },
+    {
+      check: 'customers.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM (SELECT id FROM customers GROUP BY id HAVING COUNT(*) > 1) t`
+    },
+    {
+      check: 'employees.username',
+      sql: `SELECT COUNT(*)::int AS cnt FROM (SELECT LOWER(username) FROM employees GROUP BY LOWER(username) HAVING COUNT(*) > 1) t`
+    },
+    {
+      check: 'follow_ups.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM (SELECT id FROM follow_ups GROUP BY id HAVING COUNT(*) > 1) t`
+    },
+    {
+      check: 'extensions.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM (SELECT id FROM extensions GROUP BY id HAVING COUNT(*) > 1) t`
+    },
+    {
+      check: 'problems.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM (SELECT id FROM problems GROUP BY id HAVING COUNT(*) > 1) t`
+    }
+  ];
+  const results: Array<{ check: string; duplicateCount: number }> = [];
+  for (const c of checks) {
+    try {
+      const r = await client.query<{ cnt: number }>(c.sql);
+      results.push({ check: c.check, duplicateCount: Number(r.rows?.[0]?.cnt || 0) });
+    } catch {
+      // Ignore if optional table does not exist yet
+    }
+  }
+  return results;
+}
+
+export function parsePgMajorVersion(versionStr: string): number | null {
+  const m = String(versionStr || '').match(/PostgreSQL\s+(\d+)(?:\.\d+)?/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function auditPostgres19AndLayerbaseCompatibility(
+  report: DatabaseInspectionReport,
+  targetPgMajorExpected = 19
+): PostgresCompatibilityAudit {
+  const findings: PostgresCompatibilityFinding[] = [];
+  const sourcePgMajor = parsePgMajorVersion(report.pgVersion);
+
+  const tablesWithoutPk = (report.tables || []).filter(
+    (tbl) => !(report.primaryKeysByTable?.[tbl] && report.primaryKeysByTable[tbl].length > 0)
+  );
+  if (tablesWithoutPk.length > 0) {
+    findings.push({
+      severity: 'warning',
+      code: 'TABLES_MISSING_PK',
+      message: `${tablesWithoutPk.length} table(s) lack a PRIMARY KEY; batch upsert ON CONFLICT will use generic ON CONFLICT DO NOTHING.`,
+      target: tablesWithoutPk.join(', ')
+    });
+  }
+
+  const unvalidatedConstraints = (report.constraints || [])
+    .filter((c) => c.validated === false)
+    .map((c) => `${c.tableName}.${c.constraintName}`);
+  if (unvalidatedConstraints.length > 0) {
+    findings.push({
+      severity: 'warning',
+      code: 'UNVALIDATED_CONSTRAINTS',
+      message: `Unvalidated constraints detected (${unvalidatedConstraints.length}); validate before strict enforcement.`,
+      target: unvalidatedConstraints.join(', ')
+    });
+  }
+
+  const extNames = new Set((report.extensions || []).map((e) => e.name.toLowerCase()));
+  if (!extNames.has('pg_trgm')) {
+    findings.push({
+      severity: 'info',
+      code: 'EXTENSION_PG_TRGM_OPTIONAL',
+      message: 'pg_trgm is not currently installed on source; search trigram indexes remain optional and non-blocking on Layerbase PG 19.'
+    });
+  }
+  for (const legacyExt of ['adminpack', 'plv8', 'old_snapshot']) {
+    if (extNames.has(legacyExt)) {
+      findings.push({
+        severity: 'warning',
+        code: 'LEGACY_EXTENSION',
+        message: `Extension "${legacyExt}" may require replacement or review on PostgreSQL ${targetPgMajorExpected}.`,
+        target: legacyExt
+      });
+    }
+  }
+
+  for (const tbl of report.tables || []) {
+    const cols = report.columnsByTable?.[tbl] || [];
+    for (const c of cols) {
+      const dt = String(c.dataType || '').toLowerCase();
+      if (dt === 'abstime' || dt === 'reltime' || dt === 'tinterval') {
+        findings.push({
+          severity: 'blocker',
+          code: 'REMOVED_PG_TYPE',
+          message: `Column "${tbl}.${c.columnName}" uses removed legacy PostgreSQL type "${c.dataType}".`,
+          target: `${tbl}.${c.columnName}`
+        });
+      }
+    }
+  }
+
+  if (sourcePgMajor && sourcePgMajor < targetPgMajorExpected) {
+    findings.push({
+      severity: 'info',
+      code: 'MAJOR_VERSION_UPGRADE',
+      message: `Cross-version migration PostgreSQL ${sourcePgMajor} -> ${targetPgMajorExpected}.0.0 (SCRAM-SHA-256 & standard_conforming_strings active; logical row copy preserves encoding & sequences).`
+    });
+  }
+
+  const hasBlocker = findings.some((f) => f.severity === 'blocker');
+  return {
+    sourcePgMajor,
+    targetPgMajorExpected,
+    compatible: !hasBlocker,
+    findings,
+    summary: {
+      tables: (report.tables || []).length,
+      tablesWithoutPk,
+      unvalidatedConstraints,
+      extensions: (report.extensions || []).length,
+      triggers: (report.triggers || []).length,
+      functions: (report.functions || []).length,
+      indexes: report.indexesCount || (report.indexes || []).length,
+      sequences: (report.sequences || []).length
+    }
+  };
+}
+
+export async function runPreMigrationOrphanChecks(client: DbClient): Promise<OrphanCheckResult[]> {
+  const fkChecks = [
+    {
+      name: 'extensions.reservation_id -> reservations.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM extensions e LEFT JOIN reservations r ON r.id = e.reservation_id WHERE COALESCE(e.reservation_id, '') <> '' AND r.id IS NULL`
+    },
+    {
+      name: 'follow_ups.reservation_id -> reservations.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM follow_ups f LEFT JOIN reservations r ON r.id = f.reservation_id WHERE COALESCE(f.reservation_id, '') <> '' AND r.id IS NULL`
+    },
+    {
+      name: 'assignments.reservation_id -> reservations.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM assignments a LEFT JOIN reservations r ON r.id = a.reservation_id WHERE COALESCE(a.reservation_id, '') <> '' AND r.id IS NULL`
+    },
+    {
+      name: 'problems.reservation_id -> reservations.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM problems p LEFT JOIN reservations r ON r.id = p.reservation_id WHERE COALESCE(p.reservation_id, '') <> '' AND r.id IS NULL`
+    },
+    {
+      name: 'customer_notes.customer_id -> customers.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM customer_notes n LEFT JOIN customers c ON c.id = n.customer_id WHERE COALESCE(n.customer_id, '') <> '' AND c.id IS NULL`
+    },
+    {
+      name: 'customer_note_history.note_id -> customer_notes.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM customer_note_history h LEFT JOIN customer_notes n ON n.id = h.note_id WHERE COALESCE(h.note_id, '') <> '' AND n.id IS NULL`
+    },
+    {
+      name: 'kb_branches.company_id -> kb_companies.id',
+      sql: `SELECT COUNT(*)::int AS cnt FROM kb_branches b LEFT JOIN kb_companies c ON c.id = b.company_id WHERE COALESCE(b.company_id, '') <> '' AND c.id IS NULL`
+    }
+  ];
+
+  const results: OrphanCheckResult[] = [];
+  for (const chk of fkChecks) {
+    try {
+      const r = await client.query<{ cnt: number }>(chk.sql);
+      results.push({ name: chk.name, orphanCount: Number(r.rows?.[0]?.cnt || 0) });
+    } catch {
+      // Ignore if optional table absent
+    }
+  }
+  return results;
 }

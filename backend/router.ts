@@ -421,6 +421,12 @@ export async function dispatchCrmRequest(
       case 'getSheetsSyncControlStatus':
         result = await outboxPreview.getSheetsSyncControlStatus(executor, session);
         break;
+      case 'pauseSheetsMirror':
+        result = await outboxPreview.setSheetsMirrorPausedState(executor, session, true, payload?.reason);
+        break;
+      case 'resumeSheetsMirror':
+        result = await outboxPreview.setSheetsMirrorPausedState(executor, session, false, '');
+        break;
       case 'getShiftHandoverDataset':
         result = await queries.getShiftHandoverDataset(executor, session, payload);
         break;

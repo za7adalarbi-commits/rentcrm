@@ -4242,11 +4242,13 @@
       var ov = hasScanned ? (rep.overallStatus || 'unknown') : 'unknown';
       var latestRun = rep && rep.latestRun ? rep.latestRun : null;
 
+      var dbLbl = dbH.providerLabel || (dbH.pool && dbH.pool.providerLabel) || 'Primary PostgreSQL';
+
       var sectionRows = [
         {
           section: '1. صحة قاعدة البيانات (Database Health)',
           status: dbH.status || 'unknown',
-          metrics: 'الاتصال: ' + (dbH.connected ? 'متصل' : 'غير متصل') + ' · Latency: ' + Number(dbH.latencyMs || 0) + 'ms · أخطاء SQL/TX: ' + Number((dbH.errorCounts && dbH.errorCounts.sqlErrors) || 0) + '/' + Number((dbH.errorCounts && dbH.errorCounts.txErrors) || 0),
+          metrics: 'الاتصال: ' + (dbH.connected ? 'متصل' : 'غير متصل') + ' · Latency: ' + Number(dbH.latencyMs || 0) + 'ms · أخطاء SQL/TX/Conn: ' + Number((dbH.errorCounts && dbH.errorCounts.sqlErrors) || 0) + '/' + Number((dbH.errorCounts && dbH.errorCounts.txErrors) || 0) + '/' + Number((dbH.pool && dbH.pool.connectionErrorsCount) || (dbH.errorCounts && dbH.errorCounts.connectionErrorsCount) || 0),
           checkedAt: formatSettingDateTime(dbH.checkedAt, ctx)
         },
         {
@@ -4258,7 +4260,7 @@
         {
           section: '3. سلامة البيانات (Data Integrity)',
           status: diH.status || 'unknown',
-          metrics: 'Neon: ' + Number((diH.counts && diH.counts.reservations) || 0) + ' · RG API: ' + ((diH.rgComparison && diH.rgComparison.rgTotalCount !== null && diH.rgComparison.rgTotalCount !== undefined) ? diH.rgComparison.rgTotalCount : 'غير مفحوص') + ' · مكرر: ' + Number(((diH.anomalies && diH.anomalies.duplicateBookings) || []).length),
+          metrics: dbLbl + ': ' + Number((diH.counts && diH.counts.reservations) || 0) + ' · RG API: ' + ((diH.rgComparison && diH.rgComparison.rgTotalCount !== null && diH.rgComparison.rgTotalCount !== undefined) ? diH.rgComparison.rgTotalCount : 'غير مفحوص') + ' · مكرر: ' + Number(((diH.anomalies && diH.anomalies.duplicateBookings) || []).length),
           checkedAt: formatSettingDateTime(diH.checkedAt, ctx)
         },
         {
@@ -4280,7 +4282,7 @@
         diffRows.push({ category: 'قيد/علاقة مفقودة', target: x.table + ' (' + x.constraintType + ')', details: (x.columns || []).join(', ') });
       });
       ((diH.rgComparison && diH.rgComparison.diffPreview) || []).slice(0, 20).forEach(function (d) {
-        diffRows.push({ category: 'تعارض بيانات RG/Neon', target: (d.reservationNumber || '-') + ' · ' + (d.fieldName || d.type), details: 'RG: ' + (d.rgValue || '-') + ' | Neon: ' + (d.neonValue || '-') });
+        diffRows.push({ category: 'تعارض بيانات RG/DB', target: (d.reservationNumber || '-') + ' · ' + (d.fieldName || d.type), details: 'RG: ' + (d.rgValue || '-') + ' | ' + dbLbl + ': ' + (d.neonValue || '-') });
       });
       ((syH.outbox && syH.outbox.recentErrors) || []).slice(0, 15).forEach(function (o) {
         diffRows.push({ category: 'خطأ Outbox', target: o.entityType + ':' + o.entityId, details: o.error || o.status });
@@ -4294,9 +4296,9 @@
         summaryItems: [
           { label: 'التقييم العام', value: (STATUS_META[ov] && STATUS_META[ov].short) || ov },
           { label: 'آخر فحص', value: latestRun ? formatSettingDateTime(latestRun.finishedAt || latestRun.startedAt, ctx) : 'لم يُنفذ بعد' },
-          { label: 'حالة Neon PostgreSQL', value: dbH.connected ? ('متصل (' + Number(dbH.latencyMs || 0) + 'ms)') : 'غير متصل' },
+          { label: 'حالة ' + dbLbl, value: dbH.connected ? ('متصل (' + Number(dbH.latencyMs || 0) + 'ms)') : 'غير متصل' },
           { label: 'الجداول / الأعمدة', value: Number(scH.totalTables || 0) + ' / ' + Number(scH.totalColumns || 0) },
-          { label: 'حجوزات Neon / RG', value: Number((diH.counts && diH.counts.reservations) || 0) + ' / ' + ((diH.rgComparison && diH.rgComparison.rgTotalCount !== null && diH.rgComparison.rgTotalCount !== undefined) ? diH.rgComparison.rgTotalCount : '-') },
+          { label: 'حجوزات ' + dbLbl + ' / RG', value: Number((diH.counts && diH.counts.reservations) || 0) + ' / ' + ((diH.rgComparison && diH.rgComparison.rgTotalCount !== null && diH.rgComparison.rgTotalCount !== undefined) ? diH.rgComparison.rgTotalCount : '-') },
           { label: 'مهام Outbox الفاشلة', value: String(Number((syH.outbox && syH.outbox.failed) || 0)) }
         ],
         columns: [
@@ -4319,7 +4321,7 @@
           title: 'آخر مزامنة ناجحة حسب المصدر',
           lines: [
             'Rental Gate API: ' + formatSettingDateTime(syH.lastSuccessBySource && syH.lastSuccessBySource.rentalGateApi, ctx),
-            'Neon PostgreSQL: ' + formatSettingDateTime(syH.lastSuccessBySource && syH.lastSuccessBySource.neonPostgres, ctx),
+            dbLbl + ': ' + formatSettingDateTime(syH.lastSuccessBySource && (syH.lastSuccessBySource.primaryPostgres || syH.lastSuccessBySource.layerbasePostgres || syH.lastSuccessBySource.neonPostgres), ctx),
             'Google Apps Script / Sheets: ' + formatSettingDateTime(syH.lastSuccessBySource && syH.lastSuccessBySource.googleAppsScriptSheets, ctx)
           ]
         }],
@@ -4353,6 +4355,8 @@
 
       var dbConns = dbH.connections || {};
       var dbPool = dbH.pool || {};
+      var dbPerf = dbH.performance || {};
+      var dbProviderLabel = dbH.providerLabel || dbPool.providerLabel || 'PostgreSQL';
       var dbStats = dbH.databaseStats || {};
       var dbErrCounts = dbH.errorCounts || {};
       var slowQueries = Array.isArray(dbH.slowQueries) ? dbH.slowQueries : [];
@@ -4513,7 +4517,7 @@
               '<div class="rg-hc-section-head">' +
                 '<div>' +
                   '<h4 class="rg-hc-section-title">1. Database Health — صحة قاعدة البيانات</h4>' +
-                  '<p class="rg-hc-section-sub">' + escapeHtml(dbH.pgVersion || 'Neon PostgreSQL') + (dbH.dbName ? (' · ' + escapeHtml(dbH.dbName)) : '') + '</p>' +
+                  '<p class="rg-hc-section-sub">' + escapeHtml(dbProviderLabel) + (dbH.pgVersion ? (' · ' + escapeHtml(dbH.pgVersion)) : '') + (dbH.dbName ? (' · ' + escapeHtml(dbH.dbName)) : '') + '</p>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
                   badgeHtml(dbH.status || 'unknown') +
@@ -4525,19 +4529,23 @@
               (dbH.recommendedAction && dbH.recommendedAction !== dbH.connectionWarning ? '<div class="rg-hc-alert-box is-warning"><div><strong>الإجراء الموصى به:</strong> ' + escapeHtml(dbH.recommendedAction) + '</div></div>' : '') +
               ((dbH.queryErrors && dbH.queryErrors.length) ? '<div class="rg-hc-alert-box is-warning"><div><strong>تعذر بعض استعلامات المراقبة:</strong> ' + escapeHtml(dbH.queryErrors.map(function (q) { return q.step + ': ' + q.message; }).join(' | ')) + '</div></div>' : '') +
               '<div class="rg-hc-kv-grid">' +
-                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">حالة الاتصال بـ Neon</span><span class="rg-hc-kv-v ' + (dbH.connected ? 'is-success' : 'is-danger') + '">' + (hasScanned && dbH.checkedAt ? (dbH.connected ? 'متصل' : 'غير متصل') : '-') + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">حالة الاتصال بـ ' + escapeHtml(dbProviderLabel) + '</span><span class="rg-hc-kv-v ' + (dbH.connected ? 'is-success' : 'is-danger') + '">' + (hasScanned && dbH.checkedAt ? (dbH.connected ? 'متصل' : 'غير متصل') : '-') + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">زمن الاستجابة</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + (dbH.checkedAt ? (Number(dbH.latencyMs || 0) + ' ms') : '-') + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Total Pool Connections</span><span class="rg-hc-kv-v mono tabular-nums ' + (dbPool.poolNearLimit ? 'is-warning' : '') + '" dir="ltr">' + Number(dbPool.totalCount || 0) + ' / ' + Number(dbPool.maxPoolSize || 3) + ' (' + Number(dbPool.poolUtilizationPct || 0) + '% · Pools: ' + Number(dbPool.poolCreatedCount || 0) + ')</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Idle / Waiting Requests</span><span class="rg-hc-kv-v mono tabular-nums ' + (Number(dbPool.waitingCount || 0) > 0 ? 'is-danger' : '') + '" dir="ltr">Idle: ' + Number(dbPool.idleCount || 0) + ' · Waiting: ' + Number(dbPool.waitingCount || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Pool Exhaustion</span><span class="rg-hc-kv-v mono tabular-nums ' + (dbPool.poolExhausted || Number(dbPool.poolExhaustionCount || 0) > 0 ? 'is-danger' : 'is-success') + '">' + (dbPool.poolExhausted ? 'مشبع' : 'سليم') + ' · سجل التشبع: ' + Number(dbPool.poolExhaustionCount || 0) + '</span></div>' +
-                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Connection Errors</span><span class="rg-hc-kv-v mono tabular-nums ' + ((Number(dbPool.poolErrorsCount || 0) > 0 || Number(dbPool.connectionAcquisitionTimeouts || 0) > 0) ? 'is-danger' : '') + '" dir="ltr">Errors: ' + Number(dbPool.poolErrorsCount || 0) + ' · Timeouts: ' + Number(dbPool.connectionAcquisitionTimeouts || 0) + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Connection Errors</span><span class="rg-hc-kv-v mono tabular-nums ' + ((Number(dbPool.poolErrorsCount || 0) > 0 || Number(dbPool.connectionErrorsCount || dbErrCounts.connectionErrorsCount || 0) > 0 || Number(dbPool.connectionAcquisitionTimeouts || 0) > 0) ? 'is-danger' : '') + '" dir="ltr">Pool: ' + Number(dbPool.poolErrorsCount || 0) + ' · Conn: ' + Number(dbPool.connectionErrorsCount !== undefined ? dbPool.connectionErrorsCount : (dbErrCounts.connectionErrorsCount || 0)) + ' · TO: ' + Number(dbPool.connectionAcquisitionTimeouts || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Active Database Sessions</span><span class="rg-hc-kv-v tabular-nums ' + (Number(dbConns.utilizationPct || 0) >= 80 ? 'is-danger' : '') + '">' + Number(dbConns.active || 0) + ' نشط · إجمالي ' + Number(dbConns.total || 0) + ' / ' + Number(dbConns.maxConnections || 0) + ' (' + Number(dbConns.utilizationPct || 0) + '%)</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Active Pool Queries / Tx</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbPool.activeQueries || 0) + ' queries · ' + Number(dbPool.activeTransactions || 0) + ' tx (Σ ' + Number(dbPool.totalQueriesExecuted || 0) + ')</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أداء الاستعلام (Avg / Max)</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbPerf.avgQueryTimeMs !== undefined ? dbPerf.avgQueryTimeMs : (dbPool.avgQueryTimeMs || 0)) + ' ms · Max: ' + Number(dbPerf.maxQueryTimeMs !== undefined ? dbPerf.maxQueryTimeMs : (dbPool.maxQueryTimeMs || 0)) + ' ms</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">التزامن والذروة (Semaphore)</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbPerf.concurrentRequests !== undefined ? dbPerf.concurrentRequests : (dbPool.concurrentRequests || 0)) + ' / Peak ' + Number(dbPerf.peakConcurrentRequests !== undefined ? dbPerf.peakConcurrentRequests : (dbPool.peakConcurrentRequests || 0)) + ' (Lim ' + Number(dbPool.queryConcurrencyLimit || 3) + ' · Heavy ' + Number(dbPool.heavyConcurrencyLimit || 2) + ')</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الاستعلامات البطيئة / المحاولات</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">Slow(&ge;' + Number(dbPerf.slowQueryThresholdMs || dbPool.slowQueryThresholdMs || 500) + 'ms): ' + Number(dbPerf.slowQueriesCount !== undefined ? dbPerf.slowQueriesCount : (dbPool.slowQueriesCount || 0)) + ' · Retries: ' + Number(dbPerf.retriedQueriesCount !== undefined ? dbPerf.retriedQueriesCount : (dbPool.retriedQueriesCount || 0)) + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الأخطاء / Timeouts / maxUses</span><span class="rg-hc-kv-v mono tabular-nums ' + ((Number(dbPerf.failedRequests || 0) > 0 || Number(dbPerf.timeoutCount || 0) > 0) ? 'is-warning' : '') + '" dir="ltr">Fail: ' + Number(dbPerf.failedRequests !== undefined ? dbPerf.failedRequests : (dbPool.failedRequests || 0)) + ' · TO: ' + Number(dbPerf.timeoutCount !== undefined ? dbPerf.timeoutCount : (dbPool.timeoutCount || 0)) + ' · maxUses=' + Number(dbPool.maxUses || 7500) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Pool Timeouts / Mode</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + (dbPool.serverlessMode ? 'Serverless' : 'Node') + (dbPool.poolerDetected ? '+Pooler' : '') + ' · idle ' + Number(dbPool.idleTimeoutMs || 10000) + 'ms · q ' + Number(dbPool.queryTimeoutMs || 30000) + 'ms</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">حالة الاستعلامات</span><span class="rg-hc-kv-v tabular-nums">انتظار ' + Number(dbConns.waiting || 0) + ' · Tx معلقة ' + Number(dbConns.idleInTransaction || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أطول استعلام نشط</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbConns.longestQueryMs || 0) + ' ms</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أخطاء SQL (7 أيام)</span><span class="rg-hc-kv-v tabular-nums ' + (Number(dbErrCounts.sqlErrors || 0) > 0 ? 'is-danger' : '') + '">' + Number(dbErrCounts.sqlErrors || 0) + '</span></div>' +
-                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أخطاء Transactions</span><span class="rg-hc-kv-v tabular-nums ' + (Number(dbErrCounts.txErrors || 0) > 0 ? 'is-danger' : '') + '">' + Number(dbErrCounts.txErrors || 0) + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أخطاء Transactions / Recovery</span><span class="rg-hc-kv-v mono tabular-nums ' + ((Number(dbErrCounts.txErrors || 0) > 0 || Number(dbPool.transactionFailures !== undefined ? dbPool.transactionFailures : (dbErrCounts.transactionFailures || 0)) > 0) ? 'is-danger' : '') + '" dir="ltr">TX Fails: ' + Number(dbPool.transactionFailures !== undefined ? dbPool.transactionFailures : (dbErrCounts.transactionFailures || 0)) + ' · Logs: ' + Number(dbErrCounts.txErrors || 0) + ' · Recov: ' + Number(dbPool.poolRecoveryCount !== undefined ? dbPool.poolRecoveryCount : (dbErrCounts.poolRecoveryCount || 0)) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">استهلاك القاعدة / Cache Hit</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbStats.dbSizeMb || 0) + ' MB · ' + Number(dbStats.cacheHitRatioPct || 0) + '%</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Commits / Rollbacks / Deadlocks</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbStats.commits || 0) + ' / ' + Number(dbStats.rollbacks || 0) + ' / ' + Number(dbStats.deadlocks || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">آخر اتصال ناجح</span><span class="rg-hc-kv-v mono" dir="ltr" style="font-size:11.5px;">' + escapeHtml(formatSettingDateTime(dbH.lastSuccessAt, ctx)) + '</span></div>' +
@@ -4574,7 +4582,7 @@
               '<div class="rg-hc-section-head">' +
                 '<div>' +
                   '<h4 class="rg-hc-section-title">2. Schema Integrity — تطابق الجداول والأعمدة</h4>' +
-                  '<p class="rg-hc-section-sub">مقارنة البنية الفعلية في Neon مع مخطط الكود (schemaSql.ts + Migrations)</p>' +
+                  '<p class="rg-hc-section-sub">مقارنة البنية الفعلية في ' + escapeHtml(dbProviderLabel) + ' مع مخطط الكود (schemaSql.ts + Migrations)</p>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
                   badgeHtml(scH.status || 'unknown') +
@@ -4594,7 +4602,7 @@
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">حالة Migrations</span><span class="rg-hc-kv-v tabular-nums ' + (pendingMigrations.length ? 'is-danger' : 'is-success') + '">' + Number(scH.appliedMigrationsCount || 0) + ' مطبق · ' + pendingMigrations.length + ' معلق</span></div>' +
               '</div>' +
               '<div class="rg-hc-subbox">' +
-                '<div class="rg-hc-subbox-head"><span>اختلافات Schema بين التطبيق وNeon (' + totalSchemaDiffs + ')</span></div>' +
+                '<div class="rg-hc-subbox-head"><span>اختلافات Schema بين التطبيق و' + escapeHtml(dbProviderLabel) + ' (' + totalSchemaDiffs + ')</span></div>' +
                 (totalSchemaDiffs > 0
                   ? '<div class="rg-hc-scroll-list">' +
                       missingTables.map(function (m) {
@@ -4613,7 +4621,7 @@
                         return '<div class="rg-hc-issue-row is-warning"><strong>Index مفقود: <span class="mono">' + escapeHtml(ix.index) + '</span> على <span class="mono">' + escapeHtml(ix.table) + '</span></strong><span class="rg-hc-code-refs">' + escapeHtml((ix.codeRefs || []).join(' · ')) + '</span></div>';
                       }).join('') +
                       extraCols.map(function (ec) {
-                        return '<div class="rg-hc-issue-row is-warning"><strong>عمود زائد في Neon: <span class="mono">' + escapeHtml(ec.table + '.' + ec.column) + '</span> (' + escapeHtml(ec.actualType) + ')</strong></div>';
+                        return '<div class="rg-hc-issue-row is-warning"><strong>عمود زائد في ' + escapeHtml(dbProviderLabel) + ': <span class="mono">' + escapeHtml(ec.table + '.' + ec.column) + '</span> (' + escapeHtml(ec.actualType) + ')</strong></div>';
                       }).join('') +
                       extraTables.filter(function (et) { return !et.isSampleTable; }).map(function (et) {
                         return '<div class="rg-hc-issue-row is-warning"><strong>جدول زائد: <span class="mono">' + escapeHtml(et.table) + '</span></strong><span>' + escapeHtml(et.note || '') + '</span></div>';
@@ -4622,7 +4630,7 @@
                         return '<div class="rg-hc-issue-row is-critical"><strong>Migration معلق: <span class="mono">' + escapeHtml(pm) + '</span></strong><span class="rg-hc-code-refs">backend/db.ts</span></div>';
                       }).join('') +
                     '</div>'
-                  : '<div style="font-size:12px;color:var(--text-muted);">' + (hasScanned && scH.totalTables > 0 ? 'جميع الجداول والأعمدة والقيود والـ Indexes والـ Migrations متطابقة مع الكود.' : 'بانتظار تنفيذ الفحص الفعلي لـ Neon PostgreSQL.') + '</div>') +
+                  : '<div style="font-size:12px;color:var(--text-muted);">' + (hasScanned && scH.totalTables > 0 ? 'جميع الجداول والأعمدة والقيود والـ Indexes والـ Migrations متطابقة مع الكود.' : 'بانتظار تنفيذ الفحص الفعلي لـ ' + escapeHtml(dbProviderLabel) + '.') + '</div>') +
                 (extraTables.filter(function (t) { return t.isSampleTable; }).length ? '<div style="font-size:11px;color:var(--text-muted);">ملاحظة: يوجد جدول Neon التجريبي (' + escapeHtml(extraTables.filter(function (t) { return t.isSampleTable; }).map(function (t) { return t.table; }).join(', ')) + ') ولا يؤثر على CRM.</div>' : '') +
               '</div>' +
               (appliedMigrations.length ? (
@@ -4642,7 +4650,7 @@
               '<div class="rg-hc-section-head">' +
                 '<div>' +
                   '<h4 class="rg-hc-section-title">3. Data Integrity — سلامة البيانات</h4>' +
-                  '<p class="rg-hc-section-sub">فحص البيانات ومقارنة الحجوزات والتمديدات بين Neon وRental Gate API (قراءة فقط)</p>' +
+                  '<p class="rg-hc-section-sub">فحص البيانات ومقارنة الحجوزات والتمديدات بين ' + escapeHtml(dbProviderLabel) + ' وRental Gate API (قراءة فقط)</p>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
                   badgeHtml(diH.status || 'unknown') +
@@ -4653,9 +4661,9 @@
               (diH.recommendedAction ? '<div class="rg-hc-alert-box is-warning"><div><strong>الإجراء الموصى به:</strong> ' + escapeHtml(diH.recommendedAction) + '</div></div>' : '') +
               ((diH.queryErrors && diH.queryErrors.length) ? '<div class="rg-hc-alert-box is-warning"><div><strong>تحذير استعلامات سلامة البيانات:</strong> ' + escapeHtml(diH.queryErrors.map(function (q) { return q.step + ': ' + q.message; }).join(' | ')) + '</div></div>' : '') +
               '<div class="rg-hc-kv-grid">' +
-                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الحجوزات: RG API / Neon</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + (rgCmp.rgTotalCount !== null && rgCmp.rgTotalCount !== undefined ? rgCmp.rgTotalCount : 'غير مفحوص') + ' / ' + Number(diCounts.reservations || 0) + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الحجوزات: RG API / ' + escapeHtml(dbProviderLabel) + '</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + (rgCmp.rgTotalCount !== null && rgCmp.rgTotalCount !== undefined ? rgCmp.rgTotalCount : 'غير مفحوص') + ' / ' + Number(diCounts.reservations || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">المتطابقة بين المصدرين</span><span class="rg-hc-kv-v tabular-nums">' + (rgCmp.matchedCount !== null && rgCmp.matchedCount !== undefined ? rgCmp.matchedCount : '-') + '</span></div>' +
-                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الحجوزات المفقودة في Neon</span><span class="rg-hc-kv-v tabular-nums ' + (Number(rgCmp.missingFromNeonCount || 0) > 0 ? 'is-danger' : '') + '">' + (rgCmp.missingFromNeonCount !== null && rgCmp.missingFromNeonCount !== undefined ? rgCmp.missingFromNeonCount : '-') + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الحجوزات المفقودة في القاعدة</span><span class="rg-hc-kv-v tabular-nums ' + (Number(rgCmp.missingFromNeonCount || 0) > 0 ? 'is-danger' : '') + '">' + (rgCmp.missingFromNeonCount !== null && rgCmp.missingFromNeonCount !== undefined ? rgCmp.missingFromNeonCount : '-') + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الحجوزات المكررة</span><span class="rg-hc-kv-v tabular-nums ' + ((diAnom.duplicateBookings || []).length ? 'is-danger' : 'is-success') + '">' + Number((diAnom.duplicateBookings || []).length) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">اختلاف بيانات وحالات</span><span class="rg-hc-kv-v tabular-nums ' + (Number(rgCmp.mismatchedFieldsCount || 0) > 0 ? 'is-warning' : '') + '">' + (rgCmp.mismatchedFieldsCount !== null && rgCmp.mismatchedFieldsCount !== undefined ? rgCmp.mismatchedFieldsCount : '-') + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أرقام RG المتبادلة (#)</span><span class="rg-hc-kv-v tabular-nums ' + ((diAnom.swappedRgNumbers || []).length ? 'is-warning' : '') + '">' + Number((diAnom.swappedRgNumbers || []).length) + '</span></div>' +
@@ -4671,7 +4679,7 @@
                   '<button type="button" class="btn btn-sm" id="hc-goto-integrity-btn">فتح لوحة معاينة الفروقات والموافقة</button>' +
                 '</div>' +
                 ((rgCmp.diffPreview && rgCmp.diffPreview.length)
-                  ? '<div class="table-wrap"><table class="rg-hc-table-mini"><thead><tr><th>رقم الحجز</th><th>النوع / الحقل</th><th>RG API</th><th>Neon</th></tr></thead><tbody>' +
+                  ? '<div class="table-wrap"><table class="rg-hc-table-mini"><thead><tr><th>رقم الحجز</th><th>النوع / الحقل</th><th>RG API</th><th>' + escapeHtml(dbProviderLabel) + '</th></tr></thead><tbody>' +
                       rgCmp.diffPreview.slice(0, 12).map(function (d) {
                         return '<tr><td class="mono">' + escapeHtml(d.reservationNumber || '-') + '</td><td>' + escapeHtml((d.type || '') + (d.fieldName ? (' · ' + d.fieldName) : '')) + '</td><td>' + escapeHtml(d.rgValue || '-') + '</td><td>' + escapeHtml(d.neonValue || '-') + '</td></tr>';
                       }).join('') +
@@ -4685,7 +4693,7 @@
               '<div class="rg-hc-section-head">' +
                 '<div>' +
                   '<h4 class="rg-hc-section-title">4. Sync Health — سلامة المزامنة</h4>' +
-                  '<p class="rg-hc-section-sub">RG API · Backend · Neon PostgreSQL · Apps Script / Sheets · Outbox</p>' +
+                  '<p class="rg-hc-section-sub">RG API · Backend · ' + escapeHtml(dbProviderLabel) + ' · Apps Script / Sheets · Outbox</p>' +
                 '</div>' +
                 '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
                   badgeHtml(syH.status || 'unknown') +
@@ -4720,10 +4728,10 @@
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">السجلات المسحوبة / الجديدة</span><span class="rg-hc-kv-v tabular-nums">' + Number((syWorker && syWorker.lastImportedCount) || (syH.latestSync && syH.latestSync.importedCount) || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الحجوزات المحدّثة / التمديدات</span><span class="rg-hc-kv-v tabular-nums">' + Number((syWorker && syWorker.lastUpdatedCount) || (syH.latestSync && syH.latestSync.updatedCount) || 0) + ' / ' + Number((syWorker && syWorker.lastExtensionsCount) || (syH.latestSync && syH.latestSync.extensionsCount) || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Transactional Outbox (مكتمل / Dead Letter / محجور)</span><span class="rg-hc-kv-v tabular-nums ' + (Number(syOutbox.failed || 0) > 0 ? 'is-danger' : 'is-success') + '">' + Number(syOutbox.completed || syOutbox.sent || 0) + ' / ' + Number(syOutbox.deadLetter !== undefined ? syOutbox.deadLetter : (syOutbox.failed || 0)) + ' <span style="font-size:11px;font-weight:500;">(من ' + Number(syOutbox.total || 0) + (Number(syOutbox.quarantinedBulkDelete || 0) > 0 ? (' · محجور ' + Number(syOutbox.quarantinedBulkDelete || 0)) : '') + ')</span></span></div>' +
-                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">دورة حياة Outbox (انتظار / معالجة / إعادة)</span><span class="rg-hc-kv-v tabular-nums">' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">دورة حياة Outbox (انتظار / معالجة / Retry Queue)</span><span class="rg-hc-kv-v tabular-nums">' +
                   Number((syOutbox.lifecycle && syOutbox.lifecycle.pending) !== undefined ? syOutbox.lifecycle.pending : (syOutbox.pending || 0)) + ' / ' +
                   Number((syOutbox.lifecycle && syOutbox.lifecycle.processing) !== undefined ? syOutbox.lifecycle.processing : (syOutbox.processing || 0)) + ' / ' +
-                  Number((syOutbox.lifecycle && syOutbox.lifecycle.retry) !== undefined ? syOutbox.lifecycle.retry : (syOutbox.retry || 0)) +
+                  Number(syOutbox.retryQueue !== undefined ? syOutbox.retryQueue : ((syOutbox.lifecycle && syOutbox.lifecycle.retry) !== undefined ? syOutbox.lifecycle.retry : (syOutbox.retry || 0))) +
                   ' <span style="font-size:11px;font-weight:500;">(فترة كتابة: ' + Number(syOutbox.lastDurationMs || 0) + ' ms)</span>' +
                 '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">تصنيف أخطاء Outbox النشطة</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr" style="font-size:11.5px;">' +
@@ -4828,7 +4836,7 @@
                 '<div class="rg-hc-subbox-head"><span>آخر مزامنة ناجحة لكل مصدر</span></div>' +
                 '<div class="rg-hc-source-grid">' +
                   '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Rental Gate API</span><span class="rg-hc-kv-v mono" dir="ltr" style="font-size:11.5px;">' + escapeHtml(formatSettingDateTime(sySources.rentalGateApi, ctx)) + '</span></div>' +
-                  '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Neon PostgreSQL</span><span class="rg-hc-kv-v mono" dir="ltr" style="font-size:11.5px;">' + escapeHtml(formatSettingDateTime(sySources.neonPostgres, ctx)) + '</span></div>' +
+                  '<div class="rg-hc-kv"><span class="rg-hc-kv-k">' + escapeHtml(dbProviderLabel) + '</span><span class="rg-hc-kv-v mono" dir="ltr" style="font-size:11.5px;">' + escapeHtml(formatSettingDateTime(sySources.primaryPostgres || sySources.layerbasePostgres || sySources.neonPostgres, ctx)) + '</span></div>' +
                   '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Google Apps Script / Sheets</span><span class="rg-hc-kv-v mono" dir="ltr" style="font-size:11.5px;">' + escapeHtml(formatSettingDateTime(sySources.googleAppsScriptSheets, ctx)) + '</span></div>' +
                 '</div>' +
               '</div>' +
@@ -5646,11 +5654,11 @@
               '</div>' +
               (gsSync.lastError ? '<div class="rg-hc-alert-box"><div><strong>آخر خطأ في Google Sheets Mirror:</strong> <span class="mono" dir="ltr">' + escapeHtml(gsSync.lastError) + '</span></div></div>' : '') +
               '<div class="rg-hc-subbox">' +
-                '<div class="rg-hc-subbox-head"><span>أزرار التحكم المؤجلة للمرحلة 3</span><span>Preview Locked</span></div>' +
-                '<p style="margin:0;font-size:12px;color:var(--text-secondary);">' + escapeHtml(sy.controlsLockedNote || '') + '</p>' +
-                '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
-                  '<button type="button" class="btn btn-sm" disabled>إيقاف مزامنة Google Sheets مؤقتاً (Phase 3)</button>' +
-                  '<button type="button" class="btn btn-sm" disabled>استئناف مزامنة Google Sheets (Phase 3)</button>' +
+                '<div class="rg-hc-subbox-head"><span>التحكم في Google Sheets Mirror</span><span>' + (gsSync.paused ? 'PAUSED' : 'ACTIVE') + '</span></div>' +
+                '<p style="margin:0;font-size:12px;color:var(--text-secondary);">' + escapeHtml(sy.controlsLockedNote || 'يمكنك إيقاف أو استئناف Google Sheets Mirror فوراً بأمان دون حذف سجلات Outbox.') + '</p>' +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">' +
+                  '<button type="button" class="btn btn-sm btn-danger" id="obp-pause-sheets-btn"' + (gsSync.paused ? ' disabled' : '') + '>إيقاف مزامنة Google Sheets مؤقتاً</button>' +
+                  '<button type="button" class="btn btn-sm btn-primary" id="obp-resume-sheets-btn"' + (!gsSync.paused ? ' disabled' : '') + '>استئناف مزامنة Google Sheets</button>' +
                 '</div>' +
               '</div>' +
             '</div>' +
@@ -5659,7 +5667,7 @@
               '<div class="rg-hc-section-head">' +
                 '<div>' +
                   '<h4 class="rg-hc-section-title">مزامنة Rental Gate API (تبقى مستقلة تماماً)</h4>' +
-                  '<p class="rg-hc-section-sub">تعمل عبر Neon PostgreSQL بشكل مستقل ولا تتأثر بإيقاف مرآة Google Sheets في المرحلة 3.</p>' +
+                  '<p class="rg-hc-section-sub">تعمل عبر PostgreSQL بشكل مستقل ولا تتأثر بإيقاف مرآة Google Sheets.</p>' +
                 '</div>' +
                 '<span class="rg-hc-status-badge ' + (rgSync.autoSyncEnabled ? 'is-healthy' : 'is-warning') + '">' + (rgSync.autoSyncEnabled ? 'AUTO SYNC ON' : 'MANUAL') + '</span>' +
               '</div>' +
@@ -5790,6 +5798,38 @@
           if (Number.isFinite(idx) && items[idx]) openPayloadInspector(items[idx]);
         });
       });
+
+      var pauseSheetsBtn = hostEl.querySelector('#obp-pause-sheets-btn');
+      if (pauseSheetsBtn) {
+        pauseSheetsBtn.addEventListener('click', function () {
+          runWithLock(pauseSheetsBtn, 'obp:pauseSheetsMirror', async function () {
+            var res = await root.RGApi.callApi('pauseSheetsMirror', { _spamChecked: true });
+            if (!res || !res.success) {
+              if (ctx && ctx.toast) ctx.toast((res && res.message) || 'تعذر إيقاف Google Sheets Mirror.', 'error');
+              return;
+            }
+            if (res.data && res.data.controlStatus) state.syncData = res.data.controlStatus;
+            renderPreviewPanel();
+            if (ctx && ctx.toast) ctx.toast('تم إيقاف Google Sheets Mirror مؤقتاً بأمان.');
+          });
+        });
+      }
+
+      var resumeSheetsBtn = hostEl.querySelector('#obp-resume-sheets-btn');
+      if (resumeSheetsBtn) {
+        resumeSheetsBtn.addEventListener('click', function () {
+          runWithLock(resumeSheetsBtn, 'obp:resumeSheetsMirror', async function () {
+            var res = await root.RGApi.callApi('resumeSheetsMirror', { _spamChecked: true });
+            if (!res || !res.success) {
+              if (ctx && ctx.toast) ctx.toast((res && res.message) || 'تعذر استئناف Google Sheets Mirror.', 'error');
+              return;
+            }
+            if (res.data && res.data.controlStatus) state.syncData = res.data.controlStatus;
+            renderPreviewPanel();
+            if (ctx && ctx.toast) ctx.toast('تم استئناف Google Sheets Mirror بنجاح.');
+          });
+        });
+      }
 
       if (root.RGCrmDropdowns && typeof root.RGCrmDropdowns.enhanceAll === 'function') {
         root.RGCrmDropdowns.enhanceAll(hostEl);

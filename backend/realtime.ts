@@ -63,8 +63,8 @@ export function isDirectPgListenAllowed(connectionString?: string): boolean {
   if (!clean || !/^postgres(ql)?:\/\//i.test(clean)) {
     return false;
   }
-  if (/(?:-pooler\.|pgbouncer=true|pooler\.)/i.test(clean) && process.env.PG_LISTEN_FORCE !== '1') {
-    // PgBouncer / Neon transaction poolers do not support persistent LISTEN/NOTIFY and pin pooler connections
+  if (/(?:-pooler\.|pgbouncer=true|pooler\.|pooler=true|:(?:6432|6543)(?:\/|\?|$))/i.test(clean) && process.env.PG_LISTEN_FORCE !== '1') {
+    // PgBouncer / Layerbase / Neon transaction poolers do not support persistent LISTEN/NOTIFY and pin pooler connections
     return false;
   }
   return true;

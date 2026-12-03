@@ -1,5 +1,5 @@
 import { crmCore, type AuthSession } from './auth.js';
-import type { DbExecutor } from './db.js';
+import { runBoundedPromises, type DbExecutor } from './db.js';
 import { redactSensitiveText } from './logger.js';
 import {
   classifyOutboxPreviewItem,
@@ -287,9 +287,9 @@ export async function getOutboxCleanupPreview(
       FROM sheets_mirror_outbox
     `;
 
-    const [summaryQ, sizeQ, coreCountsQ] = await Promise.all([
-      queryOptionalReadOnly(executor, summarySql, [olderThanDays]),
-      queryOptionalReadOnly(
+    const [summaryQ, sizeQ, coreCountsQ] = await runBoundedPromises([
+      () => queryOptionalReadOnly(executor, summarySql, [olderThanDays]),
+      () => queryOptionalReadOnly(
         executor,
         `SELECT
           CASE WHEN to_regclass('public.sheets_mirror_outbox') IS NOT NULL
@@ -301,7 +301,7 @@ export async function getOutboxCleanupPreview(
             ELSE 0::bigint
           END AS table_heap_bytes`
       ),
-      queryOptionalReadOnly(
+      () => queryOptionalReadOnly(
         executor,
         `SELECT
           (SELECT COUNT(*)::int FROM reservations WHERE deleted_at IS NULL) AS reservations_cnt,
@@ -312,7 +312,7 @@ export async function getOutboxCleanupPreview(
           (SELECT COUNT(*)::int FROM customer_notes WHERE deleted_at IS NULL) AS customer_notes_cnt,
           (SELECT COUNT(*)::int FROM notifications WHERE deleted_at IS NULL) AS notifications_cnt`
       )
-    ]);
+    ], 2);
 
     let effectiveSummaryQ = summaryQ;
     if (!summaryQ.ok) {
@@ -359,8 +359,8 @@ export async function getOutboxCleanupPreview(
     runState.currentStep = 'breakdown';
     runState.lastTable = 'sheets_mirror_outbox';
 
-    const [breakdownQ, facetsQ] = await Promise.all([
-      queryOptionalReadOnly(
+    const [breakdownQ, facetsQ] = await runBoundedPromises([
+      () => queryOptionalReadOnly(
         executor,
         `SELECT
           COALESCE(NULLIF(action, ''), 'unknown') AS action,
@@ -399,13 +399,13 @@ export async function getOutboxCleanupPreview(
         ORDER BY total_cnt DESC`,
         [olderThanDays]
       ),
-      queryOptionalReadOnly(
+      () => queryOptionalReadOnly(
         executor,
         `SELECT
           ARRAY(SELECT DISTINCT action FROM sheets_mirror_outbox WHERE COALESCE(action, '') <> '' ORDER BY action) AS actions,
           ARRAY(SELECT DISTINCT entity_type FROM sheets_mirror_outbox WHERE COALESCE(entity_type, '') <> '' ORDER BY entity_type) AS entity_types`
       )
-    ]);
+    ], 2);
 
     if (!breakdownQ.ok && breakdownQ.error) {
       queryErrors.push({ step: 'breakdown', tableName: 'sheets_mirror_outbox', message: breakdownQ.error, durationMs: breakdownQ.durationMs });
@@ -884,14 +884,14 @@ export async function getSheetsSyncControlStatus(
 ) {
   assertDeveloperPreviewAccess(session);
 
-  const [serverCfg, rgDiag, secretDiag] = await Promise.all([
-    resolveServerConfig(executor),
-    Promise.resolve(getRgTokenDiagnostics()),
-    Promise.resolve(getSyncSecretDiagnostics())
-  ]);
+  const [serverCfg, rgDiag, secretDiag] = await runBoundedPromises([
+    () => resolveServerConfig(executor),
+    () => Promise.resolve(getRgTokenDiagnostics()),
+    () => Promise.resolve(getSyncSecretDiagnostics())
+  ], 2);
 
-  const [settingsQ, workerQ, checkpointsQ, logsQ, outboxQ] = await Promise.all([
-    queryOptionalReadOnly(
+  const [settingsQ, workerQ, checkpointsQ, logsQ, outboxQ] = await runBoundedPromises([
+    () => queryOptionalReadOnly(
       executor,
       `SELECT key, value, updated_at FROM settings WHERE key = ANY($1::text[])`,
       [[
@@ -909,19 +909,19 @@ export async function getSheetsSyncControlStatus(
         'sheets_mirror_pause_reason'
       ]]
     ),
-    queryOptionalReadOnly(
+    () => queryOptionalReadOnly(
       executor,
       `SELECT * FROM sync_worker_state ORDER BY (id = 'primary') DESC, updated_at DESC LIMIT 1`
     ),
-    queryOptionalReadOnly(executor, `SELECT * FROM sync_checkpoints ORDER BY updated_at DESC`),
-    queryOptionalReadOnly(
+    () => queryOptionalReadOnly(executor, `SELECT * FROM sync_checkpoints ORDER BY updated_at DESC`),
+    () => queryOptionalReadOnly(
       executor,
       `SELECT id, triggered_by_name, status, imported_count, updated_count, extensions_count, pages_fetched, error_message, duration_ms, started_at, finished_at
        FROM sync_log
        ORDER BY started_at DESC
        LIMIT 5`
     ),
-    queryOptionalReadOnly(
+    () => queryOptionalReadOnly(
       executor,
       `SELECT
         COUNT(*)::int AS total_cnt,
@@ -936,7 +936,7 @@ export async function getSheetsSyncControlStatus(
         (SELECT last_error FROM sheets_mirror_outbox WHERE COALESCE(last_error, '') <> '' ORDER BY updated_at DESC LIMIT 1) AS latest_error_text
       FROM sheets_mirror_outbox`
     )
-  ]);
+  ], 2);
 
   const settingsMap: Record<string, string> = {};
   for (const row of settingsQ.rows) {
@@ -986,7 +986,7 @@ export async function getSheetsSyncControlStatus(
     databaseConnected: workerQ.ok || settingsQ.ok,
     generatedAt: new Date().toISOString(),
     controlsLockedNote:
-      'أزرار الإيقاف المؤقت والاستئناف في مرحلة المعاينة (Phase 2 Preview) للعرض والقراءة فقط — سيتم تفعيلها فعلياً بعد اعتماد المرحلة 3.',
+      'يمكنك إيقاف أو استئناف Google Sheets Mirror مؤقتاً بأمان دون التأثير على مزامنة Rental Gate API أو حذف أي سجلات في Outbox.',
     rentalGateSync: {
       independentFromSheetsMirror: true,
       autoSyncEnabled,
@@ -1051,6 +1051,65 @@ export async function getSheetsSyncControlStatus(
       !logsQ.ok && logsQ.error ? { step: 'sync_log', message: logsQ.error } : null,
       !outboxQ.ok && outboxQ.error ? { step: 'outbox_summary', message: outboxQ.error } : null
     ].filter(Boolean)
+  };
+}
+
+export async function setSheetsMirrorPausedState(
+  executor: DbExecutor,
+  session: AuthSession,
+  paused: boolean,
+  reason = ''
+) {
+  assertDeveloperPreviewAccess(session);
+
+  const actorName = str(session.user?.name || session.user?.username || session.user?.id || 'DEVELOPER');
+  const nowIso = new Date().toISOString();
+  const cleanReason = str(reason).slice(0, 240);
+
+  await executor.withTransaction(async (tx) => {
+    const entries: Array<[string, string]> = [
+      ['sheets_mirror_paused', paused ? 'true' : 'false'],
+      ['sheets_mirror_paused_at', paused ? nowIso : ''],
+      ['sheets_mirror_paused_by', paused ? actorName : ''],
+      ['sheets_mirror_pause_reason', paused ? cleanReason : '']
+    ];
+    for (const [k, v] of entries) {
+      await tx.query(
+        `INSERT INTO settings (key, value, updated_by, updated_at)
+         VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (key) DO UPDATE SET
+           value = EXCLUDED.value,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()`,
+        [k, v, actorName]
+      );
+    }
+
+    await tx.query(
+      `INSERT INTO activity_log (
+         id, employee_id, employee_name, employee_role, action_type, entity_type, entity_id,
+         details, changes, log_date, log_time, created_at
+       ) VALUES ($1,$2,$3,$4,$5,'Settings','sheets_mirror_paused',$6,'[]'::jsonb,$7,$8,$9::timestamptz)`,
+      [
+        `ACT_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+        str(session.user?.id),
+        actorName,
+        str(session.role || 'developer'),
+        paused ? 'PAUSE_SHEETS_MIRROR' : 'RESUME_SHEETS_MIRROR',
+        paused
+          ? `تم إيقاف Google Sheets Mirror مؤقتاً بواسطة المبرمج${cleanReason ? ` (${cleanReason})` : ''} دون حذف سجلات Outbox.`
+          : 'تم استئناف Google Sheets Mirror بواسطة المبرمج دون فقدان أي سجلات من Outbox.',
+        nowIso.slice(0, 10),
+        nowIso.slice(11, 19),
+        nowIso
+      ]
+    ).catch(() => undefined);
+  });
+
+  const controlStatus = await getSheetsSyncControlStatus(executor, session);
+  return {
+    paused,
+    controlStatus
   };
 }
 

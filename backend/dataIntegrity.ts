@@ -1,5 +1,5 @@
 import { crmCore, generateId, requireApiAccess, type AuthSession } from './auth.js';
-import { ensureDbExecutor, runWithSavepoint, type DbExecutor } from './db.js';
+import { ensureDbExecutor, runBoundedPromises, runWithSavepoint, type DbExecutor } from './db.js';
 import { logBackendError } from './logger.js';
 import {
   buildRgAuthHeaders,
@@ -688,15 +688,15 @@ export async function getDataIntegrityStatus(
   requireApiAccess(session);
   const safeExec = ensureDbExecutor(executor);
   const limit = Math.min(50, Math.max(1, Number(payload.limit || 15) || 15));
-  const [runsRes, issuesRes, actionsRes] = await Promise.all([
-    safeExec.query(`SELECT * FROM data_integrity_runs ORDER BY started_at DESC LIMIT $1`, [limit]),
-    safeExec.query(
+  const [runsRes, issuesRes, actionsRes] = await runBoundedPromises([
+    () => safeExec.query(`SELECT * FROM data_integrity_runs ORDER BY started_at DESC LIMIT $1`, [limit]),
+    () => safeExec.query(
       `SELECT * FROM data_integrity_issues
        WHERE resolution_status = 'open'
        ORDER BY updated_at DESC LIMIT 100`
     ),
-    safeExec.query(`SELECT * FROM data_integrity_actions ORDER BY created_at DESC LIMIT 30`)
-  ]);
+    () => safeExec.query(`SELECT * FROM data_integrity_actions ORDER BY created_at DESC LIMIT 30`)
+  ], 2);
   return {
     runs: runsRes.rows,
     openIssues: issuesRes.rows,

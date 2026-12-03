@@ -11,12 +11,16 @@ import {
   sanitizePostgresConnectionString
 } from '../backend/db.js';
 import {
+  auditCoreTableDuplicates,
+  auditPostgres19AndLayerbaseCompatibility,
   buildSafeBatchInsertSql,
+  checkExtensionAvailability,
   compareSourceAndTargetCounts,
   computeBackupChecksum,
   computeTableTopologicalOrder,
   inspectPostgresSchemaAndCounts,
   quoteIdent,
+  runPreMigrationOrphanChecks,
   verifyBackupSnapshotIntegrity
 } from '../backend/pgMigration.js';
 
@@ -25,11 +29,15 @@ const { Pool } = pg;
 function parseCliArgs(argv: string[]) {
   const mode = argv.includes('--migrate')
     ? 'migrate'
-    : argv.includes('--backup-source')
-      ? 'backup-source'
-      : argv.includes('--verify')
-        ? 'verify'
-        : 'inspect-source';
+    : argv.includes('--dry-run')
+      ? 'dry-run'
+      : argv.includes('--audit')
+        ? 'audit'
+        : argv.includes('--backup-source')
+          ? 'backup-source'
+          : argv.includes('--verify')
+            ? 'verify'
+            : 'inspect-source';
 
   const getArg = (flag: string) => {
     const idx = argv.indexOf(flag);
@@ -42,7 +50,13 @@ function parseCliArgs(argv: string[]) {
       getArg('--source') || process.env.SOURCE_DATABASE_URL || ''
     ),
     targetUrl: sanitizePostgresConnectionString(
-      getArg('--target') || process.env.TARGET_DATABASE_URL || process.env.DATABASE_URL || ''
+      getArg('--direct-target') ||
+        getArg('--target') ||
+        process.env.TARGET_DIRECT_DATABASE_URL ||
+        process.env.TARGET_DATABASE_URL ||
+        process.env.DIRECT_DATABASE_URL ||
+        process.env.DATABASE_URL ||
+        ''
     ),
     backupPath: getArg('--backup-file'),
     batchSize: Math.max(50, Math.min(500, Number(getArg('--batch-size') || 200) || 200))
@@ -166,55 +180,56 @@ async function runVerificationSuite(
   }
 
   // Foreign key orphan audit on core parent-child relations
-  const fkChecks = [
-    {
-      name: 'extensions.reservation_id -> reservations.id',
-      sql: `SELECT COUNT(*)::int AS cnt FROM extensions e LEFT JOIN reservations r ON r.id = e.reservation_id WHERE COALESCE(e.reservation_id, '') <> '' AND r.id IS NULL`
-    },
-    {
-      name: 'follow_ups.reservation_id -> reservations.id',
-      sql: `SELECT COUNT(*)::int AS cnt FROM follow_ups f LEFT JOIN reservations r ON r.id = f.reservation_id WHERE COALESCE(f.reservation_id, '') <> '' AND r.id IS NULL`
-    },
-    {
-      name: 'customer_notes.customer_id -> customers.id',
-      sql: `SELECT COUNT(*)::int AS cnt FROM customer_notes n LEFT JOIN customers c ON c.id = n.customer_id WHERE COALESCE(n.customer_id, '') <> '' AND c.id IS NULL`
-    },
-    {
-      name: 'customer_note_history.note_id -> customer_notes.id',
-      sql: `SELECT COUNT(*)::int AS cnt FROM customer_note_history h LEFT JOIN customer_notes n ON n.id = h.note_id WHERE COALESCE(h.note_id, '') <> '' AND n.id IS NULL`
-    },
-    {
-      name: 'kb_branches.company_id -> kb_companies.id',
-      sql: `SELECT COUNT(*)::int AS cnt FROM kb_branches b LEFT JOIN kb_companies c ON c.id = b.company_id WHERE COALESCE(b.company_id, '') <> '' AND c.id IS NULL`
-    }
-  ];
-
-  const fkResults: Array<{ name: string; orphanCount: number }> = [];
-  for (const chk of fkChecks) {
-    try {
-      const r = await targetExec.query<{ cnt: number }>(chk.sql);
-      fkResults.push({ name: chk.name, orphanCount: Number(r.rows?.[0]?.cnt || 0) });
-    } catch {
-      // Ignore if optional table absent
-    }
-  }
+  const fkResults = await runPreMigrationOrphanChecks(targetExec);
+  const duplicateAudits = await auditCoreTableDuplicates(targetPool);
+  const pgTrgmStatus = await checkExtensionAvailability(targetPool, 'pg_trgm');
+  const compatibilityAudit = auditPostgres19AndLayerbaseCompatibility(targetInspection);
 
   let countComparison: ReturnType<typeof compareSourceAndTargetCounts> | null = null;
+  let schemaParity: {
+    missingTablesOnTarget: string[];
+    indexesSource: number;
+    indexesTarget: number;
+    triggersSource: number;
+    triggersTarget: number;
+    functionsSource: number;
+    functionsTarget: number;
+    sequencesSource: number;
+    sequencesTarget: number;
+  } | null = null;
+
   if (sourcePool) {
     const sourceInspection = await inspectPostgresSchemaAndCounts(sourcePool);
     countComparison = compareSourceAndTargetCounts(
       sourceInspection.rowCounts,
       targetInspection.rowCounts
     );
+    const targetTableSet = new Set(targetInspection.tables);
+    schemaParity = {
+      missingTablesOnTarget: sourceInspection.tables.filter((t) => !targetTableSet.has(t)),
+      indexesSource: sourceInspection.indexesCount,
+      indexesTarget: targetInspection.indexesCount,
+      triggersSource: sourceInspection.triggers.length,
+      triggersTarget: targetInspection.triggers.length,
+      functionsSource: sourceInspection.functions.length,
+      functionsTarget: targetInspection.functions.length,
+      sequencesSource: sourceInspection.sequences.length,
+      sequencesTarget: targetInspection.sequences.length
+    };
   }
 
   return {
+    targetPgVersion: targetInspection.pgVersion,
     targetTablesCount: targetInspection.tables.length,
     targetTotalRows: targetInspection.totalRows,
     rowCounts: targetInspection.rowCounts,
     selectErrors,
     txWriteRollbackOk,
     fkResults,
+    duplicateAudits,
+    pgTrgmStatus,
+    compatibilityAudit,
+    schemaParity,
     countComparison
   };
 }
@@ -229,6 +244,7 @@ async function main() {
     const sourcePool = new Pool(buildPgPoolConfig(args.sourceUrl, { maxPoolSize: 2, queryTimeoutMs: 60000 }));
     try {
       const report = await inspectPostgresSchemaAndCounts(sourcePool);
+      const compatibility = auditPostgres19AndLayerbaseCompatibility(report);
       console.log(JSON.stringify({
         mode: 'inspect-source',
         source: maskUrl(args.sourceUrl),
@@ -236,13 +252,71 @@ async function main() {
         databaseName: report.databaseName,
         tablesCount: report.tables.length,
         indexesCount: report.indexesCount,
+        extensionsCount: report.extensions.length,
+        triggersCount: report.triggers.length,
+        functionsCount: report.functions.length,
+        constraintsCount: report.constraints.length,
         foreignKeysCount: report.foreignKeys.length,
         sequencesCount: report.sequences.length,
         totalRows: report.totalRows,
-        rowCounts: report.rowCounts
+        rowCounts: report.rowCounts,
+        compatibility
       }, null, 2));
     } finally {
       await sourcePool.end().catch(() => undefined);
+    }
+    return;
+  }
+
+  if (args.mode === 'audit' || args.mode === 'dry-run') {
+    if (!args.sourceUrl) {
+      throw new Error('SOURCE_DATABASE_URL (or --source) is required for --audit / --dry-run.');
+    }
+    const sourcePool = new Pool(buildPgPoolConfig(args.sourceUrl, { maxPoolSize: 2, queryTimeoutMs: 60000 }));
+    const targetPool = args.targetUrl && args.targetUrl !== args.sourceUrl
+      ? new Pool(buildPgPoolConfig(args.targetUrl, { maxPoolSize: 2, queryTimeoutMs: 60000 }))
+      : undefined;
+    try {
+      const sourceReport = await inspectPostgresSchemaAndCounts(sourcePool);
+      const sourceCompat = auditPostgres19AndLayerbaseCompatibility(sourceReport);
+      const sourceOrphans = await runPreMigrationOrphanChecks(sourcePool);
+      const sourceDuplicates = await auditCoreTableDuplicates(sourcePool);
+      const orderedTables = computeTableTopologicalOrder(
+        sourceReport.tables,
+        sourceReport.foreignKeys
+      );
+      const targetReport = targetPool ? await inspectPostgresSchemaAndCounts(targetPool) : null;
+      const targetTrgm = targetPool ? await checkExtensionAvailability(targetPool, 'pg_trgm') : null;
+
+      console.log(JSON.stringify({
+        mode: args.mode,
+        readOnly: true,
+        source: maskUrl(args.sourceUrl),
+        target: args.targetUrl && targetPool ? maskUrl(args.targetUrl) : null,
+        sourcePgVersion: sourceReport.pgVersion,
+        targetPgVersion: targetReport?.pgVersion || null,
+        compatibilityAudit: sourceCompat,
+        extensions: sourceReport.extensions,
+        triggersCount: sourceReport.triggers.length,
+        functionsCount: sourceReport.functions.length,
+        constraintsCount: sourceReport.constraints.length,
+        indexesCount: sourceReport.indexesCount,
+        sequencesCount: sourceReport.sequences.length,
+        orderedTables,
+        totalRowsToCopy: sourceReport.totalRows,
+        rowCounts: sourceReport.rowCounts,
+        sourceOrphans,
+        sourceDuplicates,
+        targetPgTrgm: targetTrgm
+      }, null, 2));
+
+      const hasDuplicates = sourceDuplicates.some((d) => d.duplicateCount > 0);
+      if (!sourceCompat.compatible || hasDuplicates) {
+        process.exitCode = 1;
+      }
+    } finally {
+      await sourcePool.end().catch(() => undefined);
+      if (targetPool) await targetPool.end().catch(() => undefined);
     }
     return;
   }
@@ -310,6 +384,10 @@ async function main() {
     const snapshot = JSON.parse(fs.readFileSync(backup.outPath, 'utf8'));
 
     // 2. Apply schema cleanly on target (non-destructive CREATE IF NOT EXISTS / migrations)
+    const trgmPreCheck = await checkExtensionAvailability(targetPool, 'pg_trgm');
+    if (!trgmPreCheck.installed && trgmPreCheck.available) {
+      await targetPool.query(`CREATE EXTENSION IF NOT EXISTS pg_trgm`).catch(() => undefined);
+    }
     const targetExec = createPgExecutor(targetPool);
     await ensureSchemaInitialized(targetExec);
     const targetInspectionBefore = await inspectPostgresSchemaAndCounts(targetPool);
