@@ -407,8 +407,8 @@ export async function runDataIntegrityCheck(
            finished_at = NOW(),
            error_message = COALESCE(NULLIF(error_message, ''), 'STALE_RUN_TIMEOUT')
        WHERE status = 'running'
-         AND started_at < NOW() - ($1 || ' minutes')::interval`,
-      [String(STALE_RUN_TIMEOUT_MINUTES)]
+         AND started_at < NOW() - ($1::int * INTERVAL '1 minute')`,
+      [STALE_RUN_TIMEOUT_MINUTES]
     );
 
     const activeQ = await tx.query(

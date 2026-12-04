@@ -604,7 +604,7 @@ export async function saveKbCompany(executor: DbExecutor, session: AuthSession, 
 
   return executor.withTransaction(async (tx) => {
     const dupCheck = await tx.query<{ id: string }>(
-      `SELECT id FROM kb_companies WHERE normalized_name = $1 AND deleted_at IS NULL AND ($2 = '' OR id <> $2) LIMIT 1`,
+      `SELECT id FROM kb_companies WHERE normalized_name = $1::text AND deleted_at IS NULL AND ($2::text = '' OR id <> $2::text) LIMIT 1`,
       [normalizedName, id]
     );
     if (dupCheck.rows.length) {
@@ -1058,7 +1058,7 @@ export async function saveKbBranch(executor: DbExecutor, session: AuthSession, p
     const companyName = str(compRes.rows[0].name);
 
     const dupRes = await tx.query<{ id: string }>(
-      `SELECT id FROM kb_branches WHERE normalized_key = $1 AND deleted_at IS NULL AND ($2 = '' OR id <> $2) LIMIT 1`,
+      `SELECT id FROM kb_branches WHERE normalized_key = $1::text AND deleted_at IS NULL AND ($2::text = '' OR id <> $2::text) LIMIT 1`,
       [normalizedKey, id]
     );
     if (dupRes.rows.length) {
@@ -1262,7 +1262,7 @@ export async function saveKbPolicy(executor: DbExecutor, session: AuthSession, p
 
   return executor.withTransaction(async (tx) => {
     const dupRes = await tx.query<{ id: string }>(
-      `SELECT id FROM kb_policies WHERE normalized_key = $1 AND deleted_at IS NULL AND ($2 = '' OR id <> $2) LIMIT 1`,
+      `SELECT id FROM kb_policies WHERE normalized_key = $1::text AND deleted_at IS NULL AND ($2::text = '' OR id <> $2::text) LIMIT 1`,
       [normalizedKey, id]
     );
     if (dupRes.rows.length) {
@@ -1482,7 +1482,7 @@ export async function saveKbFaq(executor: DbExecutor, session: AuthSession, payl
 
   return executor.withTransaction(async (tx) => {
     const dupRes = await tx.query<{ id: string }>(
-      `SELECT id FROM kb_faqs WHERE normalized_key = $1 AND deleted_at IS NULL AND ($2 = '' OR id <> $2) LIMIT 1`,
+      `SELECT id FROM kb_faqs WHERE normalized_key = $1::text AND deleted_at IS NULL AND ($2::text = '' OR id <> $2::text) LIMIT 1`,
       [normalizedKey, id]
     );
     if (dupRes.rows.length) {
@@ -1692,7 +1692,7 @@ export async function saveKbQuickReply(executor: DbExecutor, session: AuthSessio
 
   return executor.withTransaction(async (tx) => {
     const dupRes = await tx.query<{ id: string }>(
-      `SELECT id FROM kb_quick_replies WHERE normalized_key = $1 AND deleted_at IS NULL AND ($2 = '' OR id <> $2) LIMIT 1`,
+      `SELECT id FROM kb_quick_replies WHERE normalized_key = $1::text AND deleted_at IS NULL AND ($2::text = '' OR id <> $2::text) LIMIT 1`,
       [normalizedKey, id]
     );
     if (dupRes.rows.length) {

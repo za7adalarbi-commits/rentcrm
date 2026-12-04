@@ -245,22 +245,22 @@ export async function upsertCustomersFromReservationsTx(
               await tx.query(
                 `UPDATE customers
                  SET full_name = CASE
-                       WHEN $2::boolean THEN COALESCE(NULLIF($3, ''), full_name)
-                       WHEN full_name IN ('', 'عميل') AND $3 NOT IN ('', 'عميل') THEN $3
+                       WHEN $2::boolean THEN COALESCE(NULLIF($3::text, ''), full_name)
+                       WHEN full_name IN ('', 'عميل') AND $3::text NOT IN ('', 'عميل') THEN $3::text
                        ELSE full_name
                      END,
-                     phone = COALESCE(NULLIF(phone, ''), $4),
-                     country_code = COALESCE(NULLIF(country_code, ''), $5),
-                     normalized_phone = COALESCE(NULLIF(normalized_phone, ''), $6),
-                     email = COALESCE(NULLIF(email, ''), $7),
-                     id_number = COALESCE(NULLIF(id_number, ''), $8),
-                     id_type = COALESCE(NULLIF(id_type, ''), $9),
+                     phone = COALESCE(NULLIF(phone, ''), $4::text),
+                     country_code = COALESCE(NULLIF(country_code, ''), $5::text),
+                     normalized_phone = COALESCE(NULLIF(normalized_phone, ''), $6::text),
+                     email = COALESCE(NULLIF(email, ''), $7::text),
+                     id_number = COALESCE(NULLIF(id_number, ''), $8::text),
+                     id_type = COALESCE(NULLIF(id_type, ''), $9::text),
                      status = CASE
                        WHEN status_override = TRUE OR status = 'محظور' THEN status
-                       ELSE $10
+                       ELSE $10::text
                      END,
                      updated_at = GREATEST(updated_at, $11::timestamptz)
-                 WHERE id = $1`,
+                 WHERE id = $1::text`,
                 [existingRowId, overwrite, d.fullName, d.phone, d.countryCode, d.normalizedPhone, d.email, d.idNumber, d.idType, st, nowIso]
               );
             } else {

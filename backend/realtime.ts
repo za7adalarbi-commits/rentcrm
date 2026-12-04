@@ -127,10 +127,10 @@ export async function publishPgNotify(executor: DbExecutor | null | undefined, e
         version: event.version || 0,
         instanceId: state.instanceId
       });
-      await executor.query(`SELECT pg_notify($1, $2)`, [PG_CHANNEL, compact]);
+      await executor.query(`SELECT pg_notify($1::text, $2::text)`, [PG_CHANNEL, compact]);
       return;
     }
-    await executor.query(`SELECT pg_notify($1, $2)`, [PG_CHANNEL, payloadStr]);
+    await executor.query(`SELECT pg_notify($1::text, $2::text)`, [PG_CHANNEL, payloadStr]);
   } catch {
     // Graceful no-op for mock executors or transient notification failures
   }

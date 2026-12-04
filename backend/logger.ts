@@ -63,7 +63,15 @@ export async function logBackendError(
   const rawStack = err instanceof Error && err.stack ? err.stack : '';
   const message = redactSensitiveText(rawMessage);
   const stack = redactSensitiveText(rawStack).slice(0, 2000);
-  const safeMeta = sanitizeLogMeta(meta || {});
+  const rawErr: any = err && typeof err === 'object' ? err : null;
+  const enrichedMeta: Record<string, any> = { ...(meta || {}) };
+  if (rawErr?.code && !enrichedMeta.pgCode) {
+    enrichedMeta.pgCode = String(rawErr.code);
+  }
+  if (rawErr?.pgSqlSnippet && !enrichedMeta.sqlSnippet) {
+    enrichedMeta.sqlSnippet = String(rawErr.pgSqlSnippet);
+  }
+  const safeMeta = sanitizeLogMeta(enrichedMeta);
 
   try {
     console.error(JSON.stringify({

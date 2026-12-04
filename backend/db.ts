@@ -196,6 +196,11 @@ interface GlobalPgPoolState {
   poolErrorsCount: number;
   lastPoolError: string;
   lastPoolErrorAt: string;
+  sqlErrorsCount: number;
+  lastSqlError: string;
+  lastSqlErrorCode: string;
+  lastSqlErrorQuery: string;
+  lastSqlErrorAt: string;
   connectionErrorsCount: number;
   lastConnectionErrorAt: string;
   transactionFailures: number;
@@ -238,6 +243,11 @@ function getPgSingletonState(): GlobalPgPoolState {
       poolErrorsCount: 0,
       lastPoolError: '',
       lastPoolErrorAt: '',
+      sqlErrorsCount: 0,
+      lastSqlError: '',
+      lastSqlErrorCode: '',
+      lastSqlErrorQuery: '',
+      lastSqlErrorAt: '',
       connectionErrorsCount: 0,
       lastConnectionErrorAt: '',
       transactionFailures: 0,
@@ -259,6 +269,11 @@ function getPgSingletonState(): GlobalPgPoolState {
   if (typeof s.timeoutCount !== 'number') s.timeoutCount = 0;
   if (typeof s.slowQueriesCount !== 'number') s.slowQueriesCount = 0;
   if (typeof s.retriedQueriesCount !== 'number') s.retriedQueriesCount = 0;
+  if (typeof s.sqlErrorsCount !== 'number') s.sqlErrorsCount = 0;
+  if (typeof s.lastSqlError !== 'string') s.lastSqlError = '';
+  if (typeof s.lastSqlErrorCode !== 'string') s.lastSqlErrorCode = '';
+  if (typeof s.lastSqlErrorQuery !== 'string') s.lastSqlErrorQuery = '';
+  if (typeof s.lastSqlErrorAt !== 'string') s.lastSqlErrorAt = '';
   if (typeof s.connectionErrorsCount !== 'number') s.connectionErrorsCount = 0;
   if (typeof s.lastConnectionErrorAt !== 'string') s.lastConnectionErrorAt = '';
   if (typeof s.transactionFailures !== 'number') s.transactionFailures = 0;
@@ -289,20 +304,63 @@ function isConnectionPgError(err: any, phase: 'idle' | 'connect' | 'query'): boo
   return /max_client_conn|too many clients|connection timeout|timeout exceeded when trying to connect|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|Connection terminated|getaddrinfo/i.test(msg);
 }
 
-function recordPgPoolError(state: GlobalPgPoolState, err: any, phase: 'idle' | 'connect' | 'query'): void {
+function isSqlPgError(err: any, phase: 'idle' | 'connect' | 'query'): boolean {
+  if (phase !== 'query') return false;
+  if (isConnectionPgError(err, phase)) return false;
+  const code = String(err?.code || '').toUpperCase();
+  if (/^(?:42|22|23|25|0A|XX)/.test(code)) return true;
+  const msg = String(err?.message || err || '');
+  return /could not determine data type of parameter|inconsistent types deduced|syntax error|column .* does not exist|relation .* does not exist|violates .* constraint|invalid input syntax|there is no parameter \$\d+/i.test(msg);
+}
+
+function recordPgPoolError(state: GlobalPgPoolState, err: any, phase: 'idle' | 'connect' | 'query', sql = ''): void {
   const msg = redactPgErrorMessage(err);
   const code = String(err?.code || '');
   const nowIso = new Date().toISOString();
-  state.poolErrorsCount += 1;
-  state.lastPoolError = msg;
-  state.lastPoolErrorAt = nowIso;
+  const isConn = isConnectionPgError(err, phase);
+  const isSql = isSqlPgError(err, phase);
+  const sqlSnippet = sql ? redactSqlForLog(sql) : '';
+
+  if (err && typeof err === 'object' && sqlSnippet && !(err as any).pgSqlSnippet) {
+    try {
+      (err as any).pgSqlSnippet = sqlSnippet;
+    } catch {
+      // Ignore frozen error objects
+    }
+  }
+
+  if (isSql) {
+    state.sqlErrorsCount += 1;
+    state.lastSqlError = msg;
+    state.lastSqlErrorCode = code || 'SQL_ERROR';
+    state.lastSqlErrorQuery = sqlSnippet;
+    state.lastSqlErrorAt = nowIso;
+    if (sqlSnippet) {
+      console.error(JSON.stringify({
+        level: 'error',
+        ts: nowIso,
+        context: 'pg_query',
+        action: 'sql_error',
+        pgCode: code || 'SQL_ERROR',
+        message: msg,
+        sql: sqlSnippet
+      }));
+    }
+  }
+
+  // Only record actual pool / transport / connection errors under poolErrorsCount & lastPoolError
+  if (phase !== 'query' || isConn) {
+    state.poolErrorsCount += 1;
+    state.lastPoolError = msg;
+    state.lastPoolErrorAt = nowIso;
+  }
 
   const isTimeoutErr = /timeout|ETIMEDOUT|Query read timeout|statement timeout/i.test(`${msg} ${code}`);
   if (isTimeoutErr) {
     state.timeoutCount += 1;
   }
 
-  if (isConnectionPgError(err, phase)) {
+  if (isConn) {
     state.connectionErrorsCount += 1;
     state.lastConnectionErrorAt = nowIso;
   }
@@ -744,6 +802,11 @@ export interface PoolMetricsSnapshot {
   poolErrorsCount: number;
   lastPoolError: string;
   lastPoolErrorAt: string;
+  sqlErrorsCount: number;
+  lastSqlError: string;
+  lastSqlErrorCode: string;
+  lastSqlErrorQuery: string;
+  lastSqlErrorAt: string;
   connectionErrorsCount: number;
   lastConnectionErrorAt: string;
   transactionFailures: number;
@@ -812,6 +875,11 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
       poolErrorsCount: 0,
       lastPoolError: '',
       lastPoolErrorAt: '',
+      sqlErrorsCount: 0,
+      lastSqlError: '',
+      lastSqlErrorCode: '',
+      lastSqlErrorQuery: '',
+      lastSqlErrorAt: '',
       connectionErrorsCount: 0,
       lastConnectionErrorAt: '',
       transactionFailures: 0,
@@ -878,6 +946,11 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
     poolErrorsCount: state.poolErrorsCount,
     lastPoolError: state.lastPoolError,
     lastPoolErrorAt: state.lastPoolErrorAt,
+    sqlErrorsCount: state.sqlErrorsCount,
+    lastSqlError: state.lastSqlError,
+    lastSqlErrorCode: state.lastSqlErrorCode,
+    lastSqlErrorQuery: state.lastSqlErrorQuery,
+    lastSqlErrorAt: state.lastSqlErrorAt,
     connectionErrorsCount: state.connectionErrorsCount,
     lastConnectionErrorAt: state.lastConnectionErrorAt,
     transactionFailures: state.transactionFailures,
@@ -995,7 +1068,7 @@ function createExecutorFromPoolResolver(
             return res;
           } catch (err: any) {
             if (telemetryState) {
-              recordPgPoolError(telemetryState, err, 'query');
+              recordPgPoolError(telemetryState, err, 'query', text);
             }
             throw err;
           } finally {
@@ -1072,7 +1145,7 @@ function createExecutorFromPoolResolver(
                   if (!isSpAttemptOutsideTx && !/^\s*(SAVEPOINT|RELEASE\s+SAVEPOINT)\b/i.test(String(text || ''))) {
                     txAborted = true;
                     if (telemetryState) {
-                      recordPgPoolError(telemetryState, qErr, 'query');
+                      recordPgPoolError(telemetryState, qErr, 'query', text);
                     }
                   } else {
                     qOk = true;
@@ -1764,16 +1837,16 @@ export async function ensureNotificationsSchemaAndIndexes(executor: DbClient): P
       if (firstDeleted && !grpRows[0].deleted_at) {
         await executor.query(
           `UPDATE notifications
-           SET deleted_at = $2,
-               deleted_by_id = COALESCE(NULLIF(deleted_by_id, ''), $3),
-               is_read = CASE WHEN $4 THEN TRUE ELSE is_read END,
+           SET deleted_at = $2::timestamptz,
+               deleted_by_id = COALESCE(NULLIF(deleted_by_id, ''), $3::text),
+               is_read = CASE WHEN $4::boolean THEN TRUE ELSE is_read END,
                updated_at = NOW()
-           WHERE id = $1`,
+           WHERE id = $1::text`,
           [keepId, firstDeleted.deleted_at, String(firstDeleted.deleted_by_id || ''), anyRead]
         );
       } else if (anyRead && !grpRows[0].is_read) {
         await executor.query(
-          `UPDATE notifications SET is_read = TRUE, updated_at = NOW() WHERE id = $1`,
+          `UPDATE notifications SET is_read = TRUE, updated_at = NOW() WHERE id = $1::text`,
           [keepId]
         );
       }
@@ -2943,10 +3016,10 @@ export async function normalizeSwappedRgReservationNumbers(client: DbClient): Pr
       await runWithSavepoint(client, `norm_rg_${targetNum}`, async () => {
         await client.query(
           `UPDATE reservations
-           SET reservation_number = $2,
-               reference_number = CASE WHEN COALESCE(reference_number, '') IN ('', $2) AND $3 <> '' THEN $3 ELSE reference_number END,
+           SET reservation_number = $2::text,
+               reference_number = CASE WHEN COALESCE(reference_number, '') IN ('', $2::text) AND $3::text <> '' THEN $3::text ELSE reference_number END,
                updated_at = NOW()
-           WHERE id = $1`,
+           WHERE id = $1::text`,
           [c.id, targetNum, targetRef]
         );
         const crmChildTables = ['assignments', 'follow_ups', 'follow_up_history', 'problems', 'issues', 'problem_updates', 'customer_notes'];
@@ -3380,14 +3453,20 @@ export async function runLifecycleAndNationalIdMaintenance(
 
       let finalResNum = curResNum;
       if (targetResNum && targetResNum !== curResNum && !usedResNumbers.has(targetResNum)) {
-        await executor.query(`UPDATE reservations SET reservation_number = $2 WHERE id = $1`, [r.id, targetResNum]);
+        await executor.query(`UPDATE reservations SET reservation_number = $2::text WHERE id = $1::text`, [r.id, targetResNum]);
         const childTables = ['extensions', 'assignments', 'follow_ups', 'follow_up_history', 'problems', 'problem_updates'];
         for (const tbl of childTables) {
-          const condCol = tbl === 'problem_updates' ? '' : 'reservation_id = $1 OR ';
-          await executor.query(
-            `UPDATE ${tbl} SET reservation_number = $2 WHERE ${condCol}reservation_number = $3`,
-            tbl === 'problem_updates' ? [targetResNum, curResNum] : [r.id, targetResNum, curResNum]
-          );
+          if (tbl === 'problem_updates') {
+            await executor.query(
+              `UPDATE problem_updates SET reservation_number = $1::text WHERE reservation_number = $2::text`,
+              [targetResNum, curResNum]
+            );
+          } else {
+            await executor.query(
+              `UPDATE ${tbl} SET reservation_number = $2::text WHERE reservation_id = $1::text OR reservation_number = $3::text`,
+              [r.id, targetResNum, curResNum]
+            );
+          }
         }
         if (curResNum) usedResNumbers.delete(curResNum);
         usedResNumbers.add(targetResNum);
@@ -3398,7 +3477,7 @@ export async function runLifecycleAndNationalIdMaintenance(
         targetRefNum = '';
       }
       if (targetRefNum !== curRefNum) {
-        await executor.query(`UPDATE reservations SET reference_number = $2 WHERE id = $1`, [r.id, targetRefNum]);
+        await executor.query(`UPDATE reservations SET reference_number = $2::text WHERE id = $1::text`, [r.id, targetRefNum]);
       }
     }
   } catch {
@@ -3529,6 +3608,29 @@ export function resetSchemaInitFlagForTesting(): void {
   state.schemaInitialized = false;
   state.schemaInitPromise = null;
   resetGatewayClientStateForTesting();
+}
+
+export function resetPoolTelemetryForTesting(): void {
+  const state = getPgSingletonState();
+  state.poolErrorsCount = 0;
+  state.lastPoolError = '';
+  state.lastPoolErrorAt = '';
+  state.sqlErrorsCount = 0;
+  state.lastSqlError = '';
+  state.lastSqlErrorCode = '';
+  state.lastSqlErrorQuery = '';
+  state.lastSqlErrorAt = '';
+  state.connectionErrorsCount = 0;
+  state.lastConnectionErrorAt = '';
+  state.timeoutCount = 0;
+}
+
+export function recordPgErrorForTesting(
+  err: any,
+  phase: 'idle' | 'connect' | 'query',
+  sql = ''
+): void {
+  recordPgPoolError(getPgSingletonState(), err, phase, sql);
 }
 
 export async function checkDatabaseHealth(): Promise<{

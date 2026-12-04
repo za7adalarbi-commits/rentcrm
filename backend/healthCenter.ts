@@ -34,6 +34,13 @@ import {
 export type HealthStatus = 'unknown' | 'healthy' | 'warning' | 'critical';
 export type HealthSectionKey = 'database_health' | 'schema_integrity' | 'data_integrity' | 'sync_health';
 
+export interface HealthStatusReason {
+  severity: 'critical' | 'warning' | 'info';
+  checkKey: string;
+  summary: string;
+  detail?: string;
+}
+
 export interface ExpectedColumnSpec {
   name: string;
   dataType: string;
@@ -618,6 +625,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
   };
   let lastSuccessAt = connected ? new Date().toISOString() : '';
   let lastConnectionError: any = null;
+  let lastSqlError: any = null;
   let active24hCount = 0;
   let activeTxErrors = 0;
   let recentUnresolvedErrors: any[] = [];
@@ -675,11 +683,16 @@ async function collectDatabaseHealth(executor: DbExecutor) {
            LIMIT 20`
         )),
         () => capDb('error_logs', () => executor.query(
+          `SELECT id, context, action, message, stack, meta, created_at
+           FROM error_logs
+           ORDER BY created_at DESC
+           LIMIT 30`
+        ).catch(() => executor.query(
           `SELECT id, context, action, message, stack, created_at
            FROM error_logs
            ORDER BY created_at DESC
            LIMIT 30`
-        )),
+        ))),
         () => capDb('error_summary', () => executor.query<{
           total_24h: number;
           total_7d: number;
@@ -764,13 +777,19 @@ async function collectDatabaseHealth(executor: DbExecutor) {
       recentErrors = (errQ.rows || []).map((e) => {
         const cleanMsg = redactSensitiveText(e.message);
         const cleanStack = redactSensitiveText(e.stack);
-        const isTx = /transaction is aborted|25P02|deadlock|ROLLBACK/i.test(cleanMsg);
-        const isSql = /column |relation |syntax error|constraint|type |postgres|sql/i.test(cleanMsg);
+        const parsedMeta = parseJsonSafe<Record<string, any>>(e.meta, {});
+        const pgCode = str(parsedMeta?.pgCode);
+        const sqlSnippet = redactSensitiveText(parsedMeta?.sqlSnippet || '');
+        const isTx = /transaction is aborted|25P02|deadlock|ROLLBACK/i.test(cleanMsg) || pgCode === '25P02' || pgCode === '40P01';
+        const isConn = /max_client_conn|ECONN|ETIMEDOUT|Connection terminated|timeout exceeded when trying to connect|ENOTFOUND|57P01|53300/i.test(cleanMsg);
+        const isSql = !isConn && (Boolean(pgCode) || Boolean(sqlSnippet) || /42P18|42P01|42703|42601|could not determine data type|column |relation |syntax error|constraint|type |postgres|sql/i.test(cleanMsg));
         return {
           id: str(e.id),
           context: str(e.context),
           action: str(e.action),
-          category: isTx ? 'transaction' : (isSql ? 'sql' : 'runtime'),
+          category: isTx ? 'transaction' : (isConn ? 'connection' : (isSql ? 'sql' : 'runtime')),
+          pgCode,
+          sqlSnippet,
           message: cleanMsg,
           stack: cleanStack,
           createdAt: e.created_at instanceof Date ? e.created_at.toISOString() : str(e.created_at)
@@ -778,7 +797,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
       });
 
       lastConnectionError =
-        recentErrors.find((e) => /connect|timeout|pool|max_client_conn|DATABASE|25P02|sql/i.test(`${e.context} ${e.message}`)) ||
+        recentErrors.find((e) => e.category === 'connection' || /max_client_conn|ECONN|ETIMEDOUT|Connection terminated|timeout exceeded when trying to connect|pool_connection/i.test(`${e.context} ${e.action} ${e.message}`)) ||
         (poolMetrics.lastPoolError
           ? {
               id: 'POOL_LAST_ERR',
@@ -790,6 +809,34 @@ async function collectDatabaseHealth(executor: DbExecutor) {
               createdAt: poolMetrics.lastPoolErrorAt || ''
             }
           : null);
+      lastSqlError =
+        (poolMetrics.lastSqlError
+          ? {
+              id: 'PG_LAST_SQL_ERR',
+              context: 'pg_sql',
+              action: 'query',
+              category: 'sql',
+              code: str(poolMetrics.lastSqlErrorCode),
+              query: redactSensitiveText(poolMetrics.lastSqlErrorQuery || ''),
+              message: redactSensitiveText(poolMetrics.lastSqlError),
+              createdAt: poolMetrics.lastSqlErrorAt || ''
+            }
+          : null) ||
+        (() => {
+          const found = recentErrors.find((e) => e.category === 'sql' || e.category === 'transaction');
+          return found
+            ? {
+                id: found.id,
+                context: found.context,
+                action: found.action,
+                category: found.category,
+                code: found.pgCode || '',
+                query: found.sqlSnippet || '',
+                message: found.message,
+                createdAt: found.createdAt
+              }
+            : null;
+        })();
       const prevCleanRaw = prevOkQ.rows?.[0]?.finished_at;
       const prevCleanMs = prevCleanRaw ? new Date(prevCleanRaw).getTime() : 0;
       if (!lastSuccessAt && prevCleanRaw) {
@@ -900,63 +947,120 @@ async function collectDatabaseHealth(executor: DbExecutor) {
           ? `تنبيه: استخدام Connection Pool مرتفع (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · خامل: ${poolMetrics.idleCount} · انتظار: ${poolMetrics.waitingCount}).`
           : '')));
 
-  let status: HealthStatus = 'healthy';
+  const dbStatusReasons: HealthStatusReason[] = [];
   if (!connected) {
+    dbStatusReasons.push({
+      severity: 'critical',
+      checkKey: 'db_connectivity',
+      summary: 'تعذر الاتصال بقاعدة بيانات PostgreSQL',
+      detail: probeError || 'DATABASE_PING_FAILED'
+    });
+  } else {
+    if (poolMetrics.poolExhausted || poolMetrics.connectionAcquisitionTimeouts > 0 || dbSessionUtilizationPct >= 95) {
+      dbStatusReasons.push({
+        severity: 'critical',
+        checkKey: 'pool_exhaustion',
+        summary: `تشبع حرج في اتصالات قاعدة البيانات (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · إشغال الخادم ${dbSessionUtilizationPct}%)`,
+        detail: connectionWarning || `timeouts=${poolMetrics.connectionAcquisitionTimeouts}`
+      });
+    } else if (poolMetrics.poolNearLimit || poolMetrics.waitingCount > 0 || dbSessionUtilizationPct >= 80) {
+      dbStatusReasons.push({
+        severity: 'warning',
+        checkKey: 'pool_pressure',
+        summary: `ضغط مرتفع على Connection Pool (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · انتظار ${poolMetrics.waitingCount})`,
+        detail: connectionWarning || undefined
+      });
+    }
+    if (dbStats.deadlocks > 0) {
+      dbStatusReasons.push({ severity: 'critical', checkKey: 'deadlocks', summary: `تم رصد ${dbStats.deadlocks} Deadlock في PostgreSQL` });
+    }
+    if (activityStats.idleInTransaction > 2) {
+      dbStatusReasons.push({ severity: 'warning', checkKey: 'idle_in_transaction', summary: `توجد ${activityStats.idleInTransaction} جلسات عالقة في Idle in Transaction` });
+    }
+    if (activeTxErrors > 0) {
+      dbStatusReasons.push({ severity: 'warning', checkKey: 'transaction_errors', summary: `توجد ${activeTxErrors} أخطاء معاملات (25P02 / Deadlock) منذ آخر فحص سليم` });
+    }
+    if (poolMetrics.sqlErrorsCount > 0) {
+      dbStatusReasons.push({
+        severity: 'warning',
+        checkKey: 'sql_errors',
+        summary: `رُصدت ${poolMetrics.sqlErrorsCount} أخطاء استعلام SQL في هذه النسخة${poolMetrics.lastSqlErrorCode ? ` (${poolMetrics.lastSqlErrorCode})` : ''}`,
+        detail: poolMetrics.lastSqlErrorQuery ? `${poolMetrics.lastSqlError} | SQL: ${poolMetrics.lastSqlErrorQuery}` : poolMetrics.lastSqlError
+      });
+    }
+    if (poolMetrics.poolErrorsCount > 0) {
+      dbStatusReasons.push({
+        severity: 'warning',
+        checkKey: 'pool_errors',
+        summary: `رُصدت ${poolMetrics.poolErrorsCount} أخطاء اتصال Pool`,
+        detail: poolMetrics.lastPoolError || undefined
+      });
+    }
+    if (latencyMs > 5000) {
+      dbStatusReasons.push({ severity: 'critical', checkKey: 'db_latency', summary: `بطء حرج في زمن استجابة قاعدة البيانات (${latencyMs}ms)` });
+    } else if (latencyMs > 800) {
+      dbStatusReasons.push({ severity: 'warning', checkKey: 'db_latency', summary: `ارتفاع زمن استجابة قاعدة البيانات (${latencyMs}ms)` });
+    }
+    if (dbStats.cacheHitRatioPct < 90) {
+      dbStatusReasons.push({ severity: 'warning', checkKey: 'cache_hit', summary: `انخفاض نسبة Cache Hit إلى ${dbStats.cacheHitRatioPct}%` });
+    }
+    if (queryErrors.length > 0) {
+      dbStatusReasons.push({
+        severity: 'warning',
+        checkKey: 'monitor_queries',
+        summary: `تعذر تنفيذ ${queryErrors.length} من استعلامات مراقبة القاعدة`,
+        detail: queryErrors.map((q) => `${q.step}: ${q.message}`).join(' | ')
+      });
+    }
+    if (active24hCount > 0 && activeTxErrors === 0) {
+      dbStatusReasons.push({
+        severity: 'warning',
+        checkKey: 'recent_server_errors',
+        summary: `رُصد ${active24hCount} خطأ حديث في error_logs بعد آخر فحص سليم`,
+        detail: recentUnresolvedErrors[0]?.message || undefined
+      });
+    }
+    if (probeError) {
+      dbStatusReasons.push({ severity: 'warning', checkKey: 'probe_error', summary: probeError });
+    }
+  }
+
+  let status: HealthStatus = 'healthy';
+  if (dbStatusReasons.some((r) => r.severity === 'critical')) {
     status = 'critical';
-  } else if (
-    activityStats.idleInTransaction > 2 ||
-    poolMetrics.waitingCount > 0 ||
-    poolMetrics.connectionAcquisitionTimeouts > 0 ||
-    poolMetrics.poolExhausted ||
-    dbSessionUtilizationPct >= 80 ||
-    dbStats.deadlocks > 0 ||
-    activeTxErrors > 0 ||
-    latencyMs > 2500
-  ) {
-    status =
-      latencyMs > 5000 ||
-      dbStats.deadlocks > 0 ||
-      poolMetrics.connectionAcquisitionTimeouts > 0 ||
-      poolMetrics.poolExhausted ||
-      dbSessionUtilizationPct >= 95
-        ? 'critical'
-        : 'warning';
-  } else if (
-    active24hCount > 0 ||
-    poolMetrics.poolErrorsCount > 0 ||
-    poolMetrics.poolNearLimit ||
-    latencyMs > 800 ||
-    dbStats.cacheHitRatioPct < 90 ||
-    queryErrors.length > 0 ||
-    Boolean(probeError)
-  ) {
+  } else if (dbStatusReasons.some((r) => r.severity === 'warning')) {
     status = 'warning';
   }
 
   const checkedAt = new Date().toISOString();
   const latestFailure = probeError
     ? { message: probeError, at: checkedAt, category: 'connection' }
-    : (recentUnresolvedErrors[0] || null);
+    : (recentUnresolvedErrors[0] || (lastSqlError ? { message: lastSqlError.message, at: lastSqlError.createdAt || checkedAt, category: 'sql' } : null));
   const errorCategory = !connected
     ? 'connection'
-    : (poolMetrics.connectionAcquisitionTimeouts > 0 || poolMetrics.poolExhausted
+    : (poolMetrics.connectionAcquisitionTimeouts > 0 || poolMetrics.poolExhausted || poolMetrics.poolErrorsCount > 0
       ? 'connection'
       : (activeTxErrors > 0
         ? 'transaction'
-        : (queryErrors.length > 0 ? 'query' : (active24hCount > 0 || poolMetrics.poolErrorsCount > 0 ? 'runtime' : 'none'))));
+        : (poolMetrics.sqlErrorsCount > 0 || queryErrors.length > 0
+          ? 'sql'
+          : (active24hCount > 0 ? 'runtime' : 'none'))));
   const providerInfo = getDatabaseProviderInfo();
   const recommendedAction = !connected
     ? `تحقق من متغير DATABASE_URL واتصال خادم ${providerInfo.label}.`
     : (connectionWarning
       ? connectionWarning
-      : (activeTxErrors > 0
-        ? 'راجع سجل أخطاء المعاملات (25P02 / Deadlock) وأعد تشغيل الاستعلام المتأثر.'
-        : (active24hCount > 0
-          ? 'تم رصد أخطاء حديثة في الخادم بعد آخر فحص؛ راجع أحدث السجلات أسفل البطاقة.'
-          : '')));
+      : (poolMetrics.sqlErrorsCount > 0
+        ? 'راجع تفاصيل آخر استعلام SQL وكود الخطأ وأضف التحديد الصريح للأنواع (::text / ::int / ::timestamptz).'
+        : (activeTxErrors > 0
+          ? 'راجع سجل أخطاء المعاملات (25P02 / Deadlock) وأعد تشغيل الاستعلام المتأثر.'
+          : (active24hCount > 0
+            ? 'تم رصد أخطاء حديثة في الخادم بعد آخر فحص؛ راجع أحدث السجلات أسفل البطاقة.'
+            : ''))));
 
   return {
     status,
+    statusReasons: dbStatusReasons,
     checkedAt,
     connected,
     latencyMs,
@@ -967,6 +1071,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     probeError,
     queryErrors,
     pool: poolMetrics,
+    sqlErrorsCount: poolMetrics.sqlErrorsCount,
     performance: {
       avgQueryTimeMs: poolMetrics.avgQueryTimeMs,
       maxQueryTimeMs: poolMetrics.maxQueryTimeMs,
@@ -996,6 +1101,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     recentErrors,
     lastSuccessAt,
     lastConnectionError,
+    lastSqlError,
     lastSuccessfulCheck: lastSuccessAt,
     latestFailure,
     errorCategory,
@@ -1005,7 +1111,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
         : providerInfo.provider === 'neon'
           ? 'neon_postgresql'
           : 'postgresql',
-    errorCount: active24hCount + queryErrors.length + poolMetrics.connectionAcquisitionTimeouts + (probeError ? 1 : 0),
+    errorCount: active24hCount + queryErrors.length + poolMetrics.sqlErrorsCount + poolMetrics.connectionAcquisitionTimeouts + (probeError ? 1 : 0),
     recommendedAction,
     repairHistory: []
   };
@@ -1105,10 +1211,47 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
     queryErrors[0] ||
     null;
 
+  const schemaStatusReasons: HealthStatusReason[] = [];
+  if (queryErrors.some((e) => e.step === 'tables' || e.step === 'columns')) {
+    schemaStatusReasons.push({
+      severity: 'critical',
+      checkKey: 'schema_inspection',
+      summary: 'تعذر قراءة بيانات الجداول أو الأعمدة من information_schema',
+      detail: queryErrors.map((q) => `${q.step}: ${q.message}`).join(' | ')
+    });
+  } else if (queryErrors.length > 0) {
+    schemaStatusReasons.push({
+      severity: 'warning',
+      checkKey: 'schema_inspection',
+      summary: `تعذر بعض استعلامات فحص Schema (${queryErrors.length})`,
+      detail: queryErrors.map((q) => `${q.step}: ${q.message}`).join(' | ')
+    });
+  }
+  if (diff.missingTables.length > 0) {
+    schemaStatusReasons.push({ severity: 'critical', checkKey: 'missing_tables', summary: `توجد ${diff.missingTables.length} جداول مفقودة في قاعدة البيانات`, detail: diff.missingTables.map((t) => t.table).join(', ') });
+  }
+  if (diff.missingColumns.length > 0) {
+    schemaStatusReasons.push({ severity: 'critical', checkKey: 'missing_columns', summary: `يوجد ${diff.missingColumns.length} عموداً مفقوداً في قاعدة البيانات`, detail: diff.missingColumns.slice(0, 8).map((c) => `${c.table}.${c.column}`).join(', ') });
+  }
+  if (diff.pendingMigrations.length > 0) {
+    schemaStatusReasons.push({ severity: 'warning', checkKey: 'pending_migrations', summary: `توجد ${diff.pendingMigrations.length} ترقيات Schema معلقة`, detail: diff.pendingMigrations.join(', ') });
+  }
+  if (diff.constraintMismatches.length > 0) {
+    const hasPkMismatch = diff.constraintMismatches.some((c) => c.constraintType === 'PRIMARY KEY');
+    schemaStatusReasons.push({ severity: hasPkMismatch ? 'critical' : 'warning', checkKey: 'constraint_mismatches', summary: `اختلاف في ${diff.constraintMismatches.length} قيود/علاقات (Constraints)` });
+  }
+  if (diff.typeMismatches.length > 0) {
+    schemaStatusReasons.push({ severity: 'warning', checkKey: 'type_mismatches', summary: `اختلاف في أنواع ${diff.typeMismatches.length} أعمدة` });
+  }
+  if (diff.missingIndexes.length > 0) {
+    schemaStatusReasons.push({ severity: 'warning', checkKey: 'missing_indexes', summary: `يوجد ${diff.missingIndexes.length} فهرس (Index) غير منشأ` });
+  }
+
   return {
     checkedAt,
     ...diff,
     status: finalStatus,
+    statusReasons: schemaStatusReasons,
     queryErrors,
     lastSuccessfulCheck: finalStatus === 'healthy' ? checkedAt : '',
     latestFailure: schemaLatestFailure,
@@ -1334,6 +1477,10 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
     }
   }
 
+  const failedSteps = new Set(queryErrors.map((q) => q.step));
+  const criticalQuerySteps = queryErrors.filter((q) => ['counts', 'duplicates', 'orphan_extensions', 'orphan_children'].includes(q.step));
+  const nonCriticalQuerySteps = queryErrors.filter((q) => !['counts', 'duplicates', 'orphan_extensions', 'orphan_children'].includes(q.step));
+
   const duplicateCount = (dupSrcQ.rows || []).length;
   const swappedCount = (swappedRgQ.rows || []).length;
   const orphanExtensions = num(orphanExtQ.rows?.[0]?.cnt, 0);
@@ -1349,28 +1496,174 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
   const missingFromNeonCnt = num(rgComparison.missingFromNeonCount, 0);
   const mismatchedFieldsCnt = num(rgComparison.mismatchedFieldsCount, 0);
   const hasIncompleteRgEndpoints = Array.isArray(rgComparison.incompleteEndpoints) && rgComparison.incompleteEndpoints.length > 0;
+  const openIssuesBySeverity = (() => {
+    const sev = { critical: 0, high: 0, medium: 0, low: 0 };
+    for (const r of (openDiSeverityQ.rows || []) as Array<{ severity: string; cnt: number }>) {
+      const k = str(r.severity).toLowerCase();
+      if (k === 'critical' || k === 'high' || k === 'medium' || k === 'low') {
+        sev[k] += num(r.cnt, 0);
+      } else {
+        sev.medium += num(r.cnt, 0);
+      }
+    }
+    return sev;
+  })();
+
+  const statusReasons: HealthStatusReason[] = [];
+  if (criticalQuerySteps.length > 0) {
+    statusReasons.push({
+      severity: 'critical',
+      checkKey: 'critical_queries_failed',
+      summary: `تعذر تنفيذ ${criticalQuerySteps.length} استعلام فحص حرج لسلامة البيانات — لا يمكن اعتماد الحالة السليمة بدونها`,
+      detail: criticalQuerySteps.map((q) => `${q.step}: ${q.message}`).join(' | ')
+    });
+  }
+  if (nonCriticalQuerySteps.length > 0) {
+    statusReasons.push({
+      severity: 'warning',
+      checkKey: 'secondary_queries_failed',
+      summary: `تعذر تنفيذ ${nonCriticalQuerySteps.length} استعلام فحص ثانوي لسلامة البيانات`,
+      detail: nonCriticalQuerySteps.map((q) => `${q.step}: ${q.message}`).join(' | ')
+    });
+  }
+  if (duplicateCount > 0) {
+    statusReasons.push({
+      severity: 'critical',
+      checkKey: 'duplicate_bookings',
+      summary: `تم رصد ${duplicateCount} حجز مكرر حسب source_reservation_id`
+    });
+  }
+  if (orphanExtensions > 0) {
+    statusReasons.push({
+      severity: 'critical',
+      checkKey: 'orphan_extensions',
+      summary: `يوجد ${orphanExtensions} تمديد غير مرتبط بحجز فعلي`
+    });
+  }
+  if (orphanChildrenTotal > 0) {
+    statusReasons.push({
+      severity: 'critical',
+      checkKey: 'orphan_children',
+      summary: `توجد ${orphanChildrenTotal} سجلات فرعية يتيمة (متابعات/تعيينات/ملاحظات غير مرتبطة)`
+    });
+  }
+  if (missingFromNeonCnt > 5) {
+    statusReasons.push({
+      severity: 'critical',
+      checkKey: 'missing_from_db',
+      summary: `يوجد ${missingFromNeonCnt} حجزاً في Rental Gate غير موجود في قاعدة البيانات`
+    });
+  } else if (missingFromNeonCnt > 0) {
+    statusReasons.push({
+      severity: 'warning',
+      checkKey: 'missing_from_db',
+      summary: `يوجد ${missingFromNeonCnt} حجوزات مفقودة في قاعدة البيانات مقارنة بـ Rental Gate`
+    });
+  }
+  if (openIssuesBySeverity.critical > 0) {
+    statusReasons.push({
+      severity: 'critical',
+      checkKey: 'open_critical_integrity_issues',
+      summary: `توجد ${openIssuesBySeverity.critical} تعارضات سلامة بيانات حرجة مفتوحة (من أصل ${openDiIssues} تعارضاً)`
+    });
+  } else if (openDiIssues > 0) {
+    statusReasons.push({
+      severity: 'warning',
+      checkKey: 'open_integrity_issues',
+      summary: `توجد ${openDiIssues} تعارضات سلامة بيانات مفتوحة بانتظار المراجعة`
+    });
+  }
+  if (swappedCount > 0) {
+    statusReasons.push({ severity: 'warning', checkKey: 'swapped_rg_numbers', summary: `يوجد ${swappedCount} سجل بأرقام RG متبادلة` });
+  }
+  if (extCounterMismatchCount > 0) {
+    statusReasons.push({ severity: 'warning', checkKey: 'extension_count_mismatches', summary: `اختلاف عداد التمديدات في ${extCounterMismatchCount} حجز` });
+  }
+  if (dualLifecycleFlagsCount > 0) {
+    statusReasons.push({ severity: 'warning', checkKey: 'dual_lifecycle_flags', summary: `تعارض أعلام الإلغاء والرفض معاً في ${dualLifecycleFlagsCount} حجز` });
+  }
+  if (mismatchedFieldsCnt > 0 && openDiIssues === 0) {
+    statusReasons.push({ severity: 'warning', checkKey: 'mismatched_fields', summary: `رُصد ${mismatchedFieldsCnt} اختلافاً في الحقول بين Rental Gate والقاعدة` });
+  }
+  if (missingPhoneCount > 0) {
+    statusReasons.push({ severity: 'warning', checkKey: 'missing_customer_phone', summary: `يوجد ${missingPhoneCount} عميل بدون رقم جوال إلزامي` });
+  }
+  if (hasIncompleteRgEndpoints) {
+    statusReasons.push({
+      severity: 'warning',
+      checkKey: 'incomplete_rg_endpoints',
+      summary: 'لم تكتمل جميع صفحات Rental Gate أثناء المقارنة الحية',
+      detail: (rgComparison.incompleteEndpoints || []).join(' | ')
+    });
+  }
+  if (rgComparison.error) {
+    statusReasons.push({ severity: 'warning', checkKey: 'rg_compare_error', summary: `تعذر إكمال المقارنة الحية مع Rental Gate: ${rgComparison.error}` });
+  }
+  if (!rgComparison.checkedLive && !latestDi && statusReasons.every((r) => r.severity === 'info')) {
+    statusReasons.push({ severity: 'warning', checkKey: 'unscanned_rg_baseline', summary: 'لم يُنفذ بعد أي فحص مقارنة مع Rental Gate API (قراءة فقط)' });
+  }
+  if (missingIdNumberCount > 0 || missingEmailCount > 0) {
+    statusReasons.push({
+      severity: 'info',
+      checkKey: 'customer_optional_gaps',
+      summary: `حقول مصدر اختيارية غير متوفرة من RG API (هوية: ${missingIdNumberCount} · بريد: ${missingEmailCount}) — لا تؤثر على صحة البيانات`
+    });
+  }
+
+  const diChecks = {
+    duplicateBookings: {
+      status: failedSteps.has('duplicates') ? 'critical' : (duplicateCount > 0 ? 'critical' : 'healthy'),
+      count: failedSteps.has('duplicates') ? null : duplicateCount,
+      failedQuery: failedSteps.has('duplicates')
+    },
+    swappedRgNumbers: {
+      status: failedSteps.has('swapped_rg_numbers') ? 'warning' : (swappedCount > 0 ? 'warning' : 'healthy'),
+      count: failedSteps.has('swapped_rg_numbers') ? null : swappedCount,
+      failedQuery: failedSteps.has('swapped_rg_numbers')
+    },
+    orphanExtensions: {
+      status: failedSteps.has('orphan_extensions') ? 'critical' : (orphanExtensions > 0 ? 'critical' : 'healthy'),
+      count: failedSteps.has('orphan_extensions') ? null : orphanExtensions,
+      failedQuery: failedSteps.has('orphan_extensions')
+    },
+    orphanChildren: {
+      status: failedSteps.has('orphan_children') ? 'critical' : (orphanChildrenTotal > 0 ? 'critical' : 'healthy'),
+      count: failedSteps.has('orphan_children') ? null : orphanChildrenTotal,
+      failedQuery: failedSteps.has('orphan_children')
+    },
+    extensionCountMismatches: {
+      status: failedSteps.has('extensions_count_mismatches_total') ? 'warning' : (extCounterMismatchCount > 0 ? 'warning' : 'healthy'),
+      count: extCounterMismatchCount,
+      failedQuery: failedSteps.has('extensions_count_mismatches_total')
+    },
+    dualLifecycleFlags: {
+      status: failedSteps.has('dual_lifecycle_flags') ? 'warning' : (dualLifecycleFlagsCount > 0 ? 'warning' : 'healthy'),
+      count: dualLifecycleFlagsCount,
+      failedQuery: failedSteps.has('dual_lifecycle_flags')
+    },
+    customerPhoneRequired: {
+      status: failedSteps.has('incomplete_customers') ? 'warning' : (missingPhoneCount > 0 ? 'warning' : 'healthy'),
+      count: missingPhoneCount
+    },
+    openIntegrityIssues: {
+      status: openIssuesBySeverity.critical > 0 ? 'critical' : (openDiIssues > 0 ? 'warning' : 'healthy'),
+      total: openDiIssues,
+      bySeverity: openIssuesBySeverity
+    },
+    rgLiveComparison: {
+      status: rgComparison.error || hasIncompleteRgEndpoints
+        ? 'warning'
+        : (missingFromNeonCnt > 5 ? 'critical' : (missingFromNeonCnt > 0 || mismatchedFieldsCnt > 0 ? 'warning' : (rgComparison.checkedLive || latestDi ? 'healthy' : 'warning'))),
+      checkedLive: Boolean(rgComparison.checkedLive),
+      missingFromNeonCount: rgComparison.missingFromNeonCount,
+      mismatchedFieldsCount: rgComparison.mismatchedFieldsCount
+    }
+  };
 
   let status: HealthStatus = 'healthy';
-  if (
-    duplicateCount > 0 ||
-    swappedCount > 0 ||
-    orphanExtensions > 0 ||
-    orphanChildrenTotal > 0 ||
-    missingFromNeonCnt > 0
-  ) {
-    status = (duplicateCount > 0 || missingFromNeonCnt > 5 || orphanChildrenTotal > 0) ? 'critical' : 'warning';
-  } else if (
-    extCounterMismatchCount > 0 ||
-    dualLifecycleFlagsCount > 0 ||
-    openDiIssues > 0 ||
-    mismatchedFieldsCnt > 0 ||
-    missingPhoneCount > 0 ||
-    hasIncompleteRgEndpoints ||
-    Boolean(rgComparison.error) ||
-    queryErrors.length > 0
-  ) {
-    status = 'warning';
-  } else if (!rgComparison.checkedLive && !latestDi) {
+  if (statusReasons.some((r) => r.severity === 'critical')) {
+    status = 'critical';
+  } else if (statusReasons.some((r) => r.severity === 'warning')) {
     status = 'warning';
   }
 
@@ -1386,10 +1679,16 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
     (rgComparison.error ? 1 : 0);
   const diErrorCategory = rgComparison.error
     ? (/401|403|NO_RG_TOKEN/i.test(rgComparison.error) ? 'rg_auth' : 'rg_sync_compare')
-    : (duplicateCount > 0 || orphanExtensions > 0 || orphanChildrenTotal > 0 ? 'data_anomaly' : 'none');
+    : (criticalQuerySteps.length > 0
+      ? 'query_failed'
+      : (duplicateCount > 0 || orphanExtensions > 0 || orphanChildrenTotal > 0 || openIssuesBySeverity.critical > 0
+        ? 'data_anomaly'
+        : 'none'));
 
   return {
     status,
+    statusReasons,
+    checks: diChecks,
     checkedAt: diCheckedAt,
     queryErrors,
     lastSuccessfulCheck: latestDi?.finished_at
@@ -1397,15 +1696,17 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       : (status === 'healthy' ? diCheckedAt : ''),
     latestFailure: rgComparison.error
       ? { message: rgComparison.error, at: diCheckedAt }
-      : (queryErrors[0] || null),
+      : (queryErrors[0] || (statusReasons.find((r) => r.severity !== 'info') ? { message: statusReasons.find((r) => r.severity !== 'info')!.summary, at: diCheckedAt } : null)),
     errorCategory: diErrorCategory,
     affectedComponent: 'data_integrity',
     errorCount: diTotalErrors,
     recommendedAction: /401|403|NO_RG_TOKEN/i.test(str(rgComparison.error))
       ? 'تحقق من صلاحية توكن Rental Gate (RG_TOKEN) في الإعدادات أو متغيرات البيئة ثم أعد الفحص.'
-      : (openDiIssues > 0
-        ? 'راجع الفروقات المفتوحة واعتمد الإصلاحات من لوحة سلامة البيانات.'
-        : ''),
+      : (criticalQuerySteps.length > 0
+        ? 'أصلح أخطاء استعلامات فحص سلامة البيانات وأعد الفحص الشامل.'
+        : (openDiIssues > 0
+          ? 'راجع الفروقات المفتوحة واعتمد الإصلاحات من لوحة سلامة البيانات.'
+          : '')),
     repairHistory: latestDi ? [latestDi] : [],
     counts: {
       reservations: num(counts.reservations_cnt, 0),
@@ -1443,18 +1744,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       extensionCountMismatchesTotal: extCounterMismatchCount,
       dualLifecycleFlagsCount,
       openIntegrityIssuesCount: openDiIssues,
-      openIssuesBySeverity: (() => {
-        const sev = { critical: 0, high: 0, medium: 0, low: 0 };
-        for (const r of (openDiSeverityQ.rows || []) as Array<{ severity: string; cnt: number }>) {
-          const k = str(r.severity).toLowerCase();
-          if (k === 'critical' || k === 'high' || k === 'medium' || k === 'low') {
-            sev[k] += num(r.cnt, 0);
-          } else {
-            sev.medium += num(r.cnt, 0);
-          }
-        }
-        return sev;
-      })()
+      openIssuesBySeverity
     },
     latestIntegrityRun: latestDi ? {
       id: str(latestDi.id),
@@ -2116,8 +2406,42 @@ async function collectSyncHealth(
     critical: tenPointChecks.filter((c) => c.status === 'critical').length
   };
 
+  const syncStatusReasons: HealthStatusReason[] = [];
+  if (consecutiveErrors >= 3) {
+    syncStatusReasons.push({ severity: 'critical', checkKey: 'worker_errors', summary: `فشل عامل المزامنة ${consecutiveErrors} مرات متتالية`, detail: str(w?.last_error) || undefined });
+  } else if (consecutiveErrors > 0) {
+    syncStatusReasons.push({ severity: 'warning', checkKey: 'worker_errors', summary: `فشل آخر تشغيل لعامل المزامنة (${consecutiveErrors} خطأ متتالي)`, detail: str(w?.last_error) || undefined });
+  }
+  if (rgAuthFailedLive) {
+    syncStatusReasons.push({ severity: 'critical', checkKey: 'rg_auth', summary: `فشل مصادقة Rental Gate API الحية: ${str(liveChecks.rentalGateAuth?.message)}` });
+  }
+  if (liveOutboxAuthValid === false || (activeAuthErrors > 0 && liveOutboxAuthValid !== true)) {
+    syncStatusReasons.push({ severity: 'critical', checkKey: 'outbox_auth', summary: `مشكلة مصادقة Outbox مع GAS (${activeAuthErrors} سجلات مرفوضة بـ UNAUTHORIZED)` });
+  }
+  if (actualFrozenTestPassed === false) {
+    syncStatusReasons.push({ severity: 'critical', checkKey: 'frozen_rows_protection', summary: 'فشل اختبار حماية الصفوف المجمدة في Google Apps Script' });
+  } else if (frozenRowsErrorCount > 0) {
+    syncStatusReasons.push({ severity: 'warning', checkKey: 'frozen_rows_errors', summary: `توجد ${frozenRowsErrorCount} عمليات Outbox متأثرة بخطأ الصفوف المجمدة` });
+  }
+  if (failedOutbox > 0) {
+    syncStatusReasons.push({ severity: 'warning', checkKey: 'outbox_dead_letter', summary: `يوجد ${failedOutbox} سجلاً في Dead Letter بانتظار المراجعة أو إعادة المعالجة` });
+  }
+  if (retryWithErrors > 0) {
+    syncStatusReasons.push({ severity: 'warning', checkKey: 'outbox_retry', summary: `توجد ${retryWithErrors} عمليات Outbox في قائمة إعادة المحاولة` });
+  }
+  if (gasAuthFailedLive) {
+    syncStatusReasons.push({ severity: failedOutbox > 0 ? 'critical' : 'warning', checkKey: 'gas_direct_auth', summary: `فشل التحقق المباشر من SYNC_API_SECRET في GAS: ${str(liveChecks.gasMirrorAuth?.message)}` });
+  }
+  if (deploySkewWarning) {
+    syncStatusReasons.push({ severity: 'warning', checkKey: 'gas_deploy_skew', summary: deploySkewWarning });
+  }
+  if (queryErrors.length > 0) {
+    syncStatusReasons.push({ severity: 'warning', checkKey: 'sync_queries', summary: `تعذر ${queryErrors.length} من استعلامات فحص المزامنة`, detail: queryErrors.map((q) => `${q.step}: ${q.message}`).join(' | ') });
+  }
+
   return {
     status,
+    statusReasons: syncStatusReasons,
     checkedAt: syncCheckedAt,
     queryErrors,
     liveChecks,
@@ -2126,9 +2450,9 @@ async function collectSyncHealth(
     lastSuccessfulCheck: lastSuccessBySource.rentalGateApi || lastSuccessBySource.primaryPostgres || lastSuccessBySource.neonPostgres || '',
     lastSuccessfulUpsert: {
       at: lastUpsertAt,
-      outboxId: str(lastUpsertRow?.id),
-      entityId: str(lastUpsertRow?.entity_id),
-      correlationId: str(lastUpsertRow?.correlation_id),
+      outboxId: str(lastUpsertRow?.id || (sheetsCp?.meta as any)?.lastUpsertOutboxId),
+      entityId: str(lastUpsertRow?.entity_id || (sheetsCp?.meta as any)?.lastUpsertEntityId),
+      correlationId: str(lastUpsertRow?.correlation_id || (sheetsCp?.meta as any)?.lastUpsertCorrelationId),
       batchId: str(lastUpsertRow?.batch_id)
     },
     tenPointChecks,
@@ -2889,7 +3213,9 @@ export async function testOutboxSingleUpsertAction(
     {
       reservationNumber: str(payload.reservationNumber),
       reservationId: str(payload.reservationId),
-      reservationPayload: payload.reservationPayload
+      reservationPayload: payload.reservationPayload,
+      isolatedTest: payload.isolatedTest === true,
+      verifyReceiptWithGas: payload.verifyReceiptWithGas !== false
     },
     fetchFn
   );

@@ -82,7 +82,7 @@ function createAutoSyncMockExecutor(): DbExecutor & {
   }
 
   async function runQuery<T extends Record<string, any> = any>(sqlRaw: string, params: any[] = []): Promise<QueryResult<T>> {
-    const sql = sqlRaw.replace(/\s+/g, ' ').trim();
+    const sql = sqlRaw.replace(/(\$\d+)::[a-z_]+(?:\[\])?/gi, '$1').replace(/\s+/g, ' ').trim();
 
     if (sql.startsWith('SAVEPOINT ') || sql.startsWith('RELEASE SAVEPOINT ') || sql.startsWith('ROLLBACK TO SAVEPOINT ')) {
       return { rows: [], rowCount: 0 };

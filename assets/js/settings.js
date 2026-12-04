@@ -4408,6 +4408,23 @@
 
       var orphanTotal = Number(diOrphChild.followUps || 0) + Number(diOrphChild.assignments || 0) + Number(diOrphChild.customerNotes || 0);
 
+      function renderStatusReasonsBox(sec) {
+        var reasons = Array.isArray(sec && sec.statusReasons) ? sec.statusReasons : [];
+        if (!reasons.length) return '';
+        return '<div class="rg-hc-subbox" style="margin-bottom:8px;">' +
+          '<div class="rg-hc-subbox-head"><span>أسباب الحالة وتشخيص الفحص (' + reasons.length + ')</span></div>' +
+          '<div class="rg-hc-scroll-list">' +
+            reasons.map(function (rs) {
+              var cls = rs.severity === 'critical' ? 'is-critical' : (rs.severity === 'warning' ? 'is-warning' : '');
+              return '<div class="rg-hc-issue-row ' + cls + '">' +
+                '<div><strong>[' + escapeHtml(rs.severity || 'info') + '] ' + escapeHtml(rs.summary || '') + '</strong></div>' +
+                (rs.detail ? ('<div class="mono" dir="ltr" style="font-size:11px;overflow-wrap:anywhere;">' + escapeHtml(rs.detail) + '</div>') : '') +
+              '</div>';
+            }).join('') +
+          '</div>' +
+        '</div>';
+      }
+
       hostEl.innerHTML =
         '<div class="rg-hc-shell">' +
           '<div class="rg-hc-banner ' + ((STATUS_META[overallStatus] && STATUS_META[overallStatus].cls) || 'is-unknown') + '" id="hc-overall-banner">' +
@@ -4528,6 +4545,7 @@
               (dbH.connectionWarning ? '<div class="rg-hc-alert-box ' + (dbPool.poolExhausted ? '' : 'is-warning') + '"><div><strong>تحذير الاتصالات والحد الآمن:</strong> ' + escapeHtml(dbH.connectionWarning) + '</div></div>' : '') +
               (dbH.recommendedAction && dbH.recommendedAction !== dbH.connectionWarning ? '<div class="rg-hc-alert-box is-warning"><div><strong>الإجراء الموصى به:</strong> ' + escapeHtml(dbH.recommendedAction) + '</div></div>' : '') +
               ((dbH.queryErrors && dbH.queryErrors.length) ? '<div class="rg-hc-alert-box is-warning"><div><strong>تعذر بعض استعلامات المراقبة:</strong> ' + escapeHtml(dbH.queryErrors.map(function (q) { return q.step + ': ' + q.message; }).join(' | ')) + '</div></div>' : '') +
+              renderStatusReasonsBox(dbH) +
               '<div class="rg-hc-kv-grid">' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">حالة الاتصال بـ ' + escapeHtml(dbProviderLabel) + '</span><span class="rg-hc-kv-v ' + (dbH.connected ? 'is-success' : 'is-danger') + '">' + (hasScanned && dbH.checkedAt ? (dbH.connected ? 'متصل' : 'غير متصل') : '-') + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">زمن الاستجابة</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + (dbH.checkedAt ? (Number(dbH.latencyMs || 0) + ' ms') : '-') + '</span></div>' +
@@ -4544,12 +4562,13 @@
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Pool Timeouts / Mode</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + (dbPool.serverlessMode ? 'Serverless' : 'Node') + (dbPool.poolerDetected ? '+Pooler' : '') + ' · idle ' + Number(dbPool.idleTimeoutMs || 10000) + 'ms · q ' + Number(dbPool.queryTimeoutMs || 30000) + 'ms</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">حالة الاستعلامات</span><span class="rg-hc-kv-v tabular-nums">انتظار ' + Number(dbConns.waiting || 0) + ' · Tx معلقة ' + Number(dbConns.idleInTransaction || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أطول استعلام نشط</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbConns.longestQueryMs || 0) + ' ms</span></div>' +
-                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أخطاء SQL (7 أيام)</span><span class="rg-hc-kv-v tabular-nums ' + (Number(dbErrCounts.sqlErrors || 0) > 0 ? 'is-danger' : '') + '">' + Number(dbErrCounts.sqlErrors || 0) + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أخطاء SQL (الحالي / 7 أيام)</span><span class="rg-hc-kv-v mono tabular-nums ' + ((Number(dbH.sqlErrorsCount || dbPool.sqlErrorsCount || 0) > 0 || Number(dbErrCounts.sqlErrors || 0) > 0) ? 'is-danger' : '') + '" dir="ltr">Now: ' + Number(dbH.sqlErrorsCount || dbPool.sqlErrorsCount || 0) + ' · 7d: ' + Number(dbErrCounts.sqlErrors || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">أخطاء Transactions / Recovery</span><span class="rg-hc-kv-v mono tabular-nums ' + ((Number(dbErrCounts.txErrors || 0) > 0 || Number(dbPool.transactionFailures !== undefined ? dbPool.transactionFailures : (dbErrCounts.transactionFailures || 0)) > 0) ? 'is-danger' : '') + '" dir="ltr">TX Fails: ' + Number(dbPool.transactionFailures !== undefined ? dbPool.transactionFailures : (dbErrCounts.transactionFailures || 0)) + ' · Logs: ' + Number(dbErrCounts.txErrors || 0) + ' · Recov: ' + Number(dbPool.poolRecoveryCount !== undefined ? dbPool.poolRecoveryCount : (dbErrCounts.poolRecoveryCount || 0)) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">استهلاك القاعدة / Cache Hit</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbStats.dbSizeMb || 0) + ' MB · ' + Number(dbStats.cacheHitRatioPct || 0) + '%</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">Commits / Rollbacks / Deadlocks</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + Number(dbStats.commits || 0) + ' / ' + Number(dbStats.rollbacks || 0) + ' / ' + Number(dbStats.deadlocks || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">آخر اتصال ناجح</span><span class="rg-hc-kv-v mono" dir="ltr" style="font-size:11.5px;">' + escapeHtml(formatSettingDateTime(dbH.lastSuccessAt, ctx)) + '</span></div>' +
-                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">آخر خطأ اتصال</span><span class="rg-hc-kv-v" style="font-size:11.5px;">' + escapeHtml(dbH.lastConnectionError ? (dbH.lastConnectionError.message || '').slice(0, 70) : (dbPool.lastPoolError ? dbPool.lastPoolError.slice(0, 70) : 'لا يوجد')) + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">آخر خطأ اتصال (Pool)</span><span class="rg-hc-kv-v" style="font-size:11.5px;">' + escapeHtml(dbH.lastConnectionError ? (dbH.lastConnectionError.message || '').slice(0, 70) : (dbPool.lastPoolError ? dbPool.lastPoolError.slice(0, 70) : 'لا يوجد')) + '</span></div>' +
+                '<div class="rg-hc-kv"><span class="rg-hc-kv-k">آخر خطأ SQL / استعلام</span><span class="rg-hc-kv-v mono" dir="ltr" style="font-size:11px;overflow-wrap:anywhere;">' + escapeHtml(dbH.lastSqlError ? ((dbH.lastSqlError.code ? ('[' + dbH.lastSqlError.code + '] ') : '') + (dbH.lastSqlError.message || '').slice(0, 90) + (dbH.lastSqlError.query ? (' | ' + dbH.lastSqlError.query.slice(0, 90)) : '')) : 'لا يوجد') + '</span></div>' +
               '</div>' +
               (dbPool.concurrencyFormulaNote ? ('<div style="font-size:11px;color:var(--text-muted);margin:6px 0 8px;">' + escapeHtml(dbPool.concurrencyFormulaNote) + '</div>') : '') +
               '<div class="rg-hc-subbox">' +
@@ -4590,6 +4609,7 @@
                 '</div>' +
               '</div>' +
               ((scH.queryErrors && scH.queryErrors.length) ? '<div class="rg-hc-alert-box is-warning"><div><strong>ملاحظة استعلام Schema:</strong> ' + escapeHtml(scH.queryErrors.map(function (q) { return q.step + ': ' + q.message; }).join(' | ')) + '</div></div>' : '') +
+              renderStatusReasonsBox(scH) +
               '<div class="rg-hc-kv-grid">' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">إجمالي الجداول (فعلي / متوقع)</span><span class="rg-hc-kv-v tabular-nums">' + Number(scH.totalTables || 0) + ' / ' + Number(scH.expectedTables || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">إجمالي الأعمدة (فعلي / متوقع)</span><span class="rg-hc-kv-v tabular-nums">' + Number(scH.totalColumns || 0) + ' / ' + Number(scH.expectedColumns || 0) + '</span></div>' +
@@ -4660,6 +4680,7 @@
               (rgCmp.error ? '<div class="rg-hc-alert-box is-warning"><div><strong>تعذر مقارنة RG API الحية:</strong> ' + escapeHtml(rgCmp.error) + '</div></div>' : '') +
               (diH.recommendedAction ? '<div class="rg-hc-alert-box is-warning"><div><strong>الإجراء الموصى به:</strong> ' + escapeHtml(diH.recommendedAction) + '</div></div>' : '') +
               ((diH.queryErrors && diH.queryErrors.length) ? '<div class="rg-hc-alert-box is-warning"><div><strong>تحذير استعلامات سلامة البيانات:</strong> ' + escapeHtml(diH.queryErrors.map(function (q) { return q.step + ': ' + q.message; }).join(' | ')) + '</div></div>' : '') +
+              renderStatusReasonsBox(diH) +
               '<div class="rg-hc-kv-grid">' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">الحجوزات: RG API / ' + escapeHtml(dbProviderLabel) + '</span><span class="rg-hc-kv-v mono tabular-nums" dir="ltr">' + (rgCmp.rgTotalCount !== null && rgCmp.rgTotalCount !== undefined ? rgCmp.rgTotalCount : 'غير مفحوص') + ' / ' + Number(diCounts.reservations || 0) + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">المتطابقة بين المصدرين</span><span class="rg-hc-kv-v tabular-nums">' + (rgCmp.matchedCount !== null && rgCmp.matchedCount !== undefined ? rgCmp.matchedCount : '-') + '</span></div>' +
@@ -4720,6 +4741,7 @@
               })() +
               (syH.recommendedAction ? '<div class="rg-hc-alert-box is-warning"><div><strong>الإجراء الموصى به:</strong> ' + escapeHtml(syH.recommendedAction) + '</div></div>' : '') +
               ((syH.queryErrors && syH.queryErrors.length) ? '<div class="rg-hc-alert-box is-warning"><div><strong>تحذير استعلام المزامنة:</strong> ' + escapeHtml(syH.queryErrors.map(function (q) { return q.step + ': ' + q.message; }).join(' | ')) + '</div></div>' : '') +
+              renderStatusReasonsBox(syH) +
               '<div class="rg-hc-kv-grid">' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">حالة المزامنة الحالية</span><span class="rg-hc-kv-v">' + escapeHtml(syWorker ? (syWorker.isSyncing ? 'قيد التنفيذ' : syWorker.status) : 'غير متوفر') + '</span></div>' +
                 '<div class="rg-hc-kv"><span class="rg-hc-kv-k">آخر مزامنة ناجحة</span><span class="rg-hc-kv-v mono" dir="ltr" style="font-size:11.5px;">' + escapeHtml(formatSettingDateTime(syWorker && syWorker.lastSuccessAt, ctx)) + '</span></div>' +
@@ -5081,7 +5103,7 @@
       if (testOutboxUpsertBtn) {
         testOutboxUpsertBtn.addEventListener('click', function () {
           runWithLock(testOutboxUpsertBtn, 'hc:testOutboxUpsert', async function () {
-            var res = await root.RGApi.callApi('testOutboxSingleUpsert', {});
+            var res = await root.RGApi.callApi('testOutboxSingleUpsert', { isolatedTest: true });
             if (res && res.success && res.data) {
               var d = res.data;
               var summaryMsg = d.ok

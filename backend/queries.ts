@@ -311,7 +311,7 @@ async function recordSyncTombstone(
       const ids = cleanIds.map(() => generateId('TMB'));
       await client.query(
         `INSERT INTO sync_tombstones (id, entity_type, entity_id, meta, deleted_at)
-         SELECT u.id, $2, u.entity_id, $3::jsonb, NOW()
+         SELECT u.id, $2::text, u.entity_id, $3::jsonb, NOW()
          FROM unnest($1::text[], $4::text[]) AS u(id, entity_id)`,
         [ids, entityType, metaJson, cleanIds]
       );
@@ -2068,8 +2068,8 @@ export async function getReservationDetails(
   const [extRes, asnRes, fuRes, fuhRes, prbRes, notesRes, noteStatuses] = await runBoundedPromises([
     () => executor.query(
       `SELECT * FROM extensions
-       WHERE reservation_id = $1 OR reservation_number = $2
-          OR ($3 <> '' AND source_reservation_id = $3)
+       WHERE reservation_id = $1::text OR reservation_number = $2::text
+          OR ($3::text <> '' AND source_reservation_id = $3::text)
        ORDER BY sequence_number ASC, start_date ASC`,
       [reservation.id, reservation.reservationNumber, reservation.sourceReservationId]
     ),
@@ -3487,9 +3487,9 @@ export async function createProblem(executor: DbExecutor, session: AuthSession, 
         await tx.query(
           `UPDATE reservations
            SET has_problem = TRUE,
-               priority = CASE WHEN $2 = 'مرتفع' THEN 'مرتفع' ELSE priority END,
+               priority = CASE WHEN $2::text = 'مرتفع' THEN 'مرتفع' ELSE priority END,
                updated_at = $3::timestamptz
-           WHERE id = $1`,
+           WHERE id = $1::text`,
           [resObj.id, prb.priority, nowIso]
         );
       }
@@ -3502,7 +3502,7 @@ export async function createProblem(executor: DbExecutor, session: AuthSession, 
             `UPDATE customers
              SET status = CASE WHEN status_override = FALSE AND status <> 'محظور' THEN 'لديه مشكلة' ELSE status END,
                  updated_at = $2::timestamptz
-             WHERE id = $1`,
+             WHERE id = $1::text`,
             [resolvedCustId, nowIso]
           ),
           undefined
@@ -3869,7 +3869,7 @@ export async function getProblemDetails(executor: DbExecutor, session: AuthSessi
     () => executor.query(`SELECT * FROM problem_updates WHERE problem_id = $1 ORDER BY created_at DESC`, [prbId]),
     () => executor.query(
       `SELECT * FROM customer_notes
-       WHERE deleted_at IS NULL AND (problem_id = $1 OR ($2 <> '' AND reservation_id = $2))
+       WHERE deleted_at IS NULL AND (problem_id = $1::text OR ($2::text <> '' AND reservation_id = $2::text))
        ORDER BY created_at DESC LIMIT 80`,
       [prbId, resId]
     ).catch(() => ({ rows: [] as any[] })),
@@ -4613,9 +4613,9 @@ export async function deleteNotification(executor: DbExecutor, session: AuthSess
         const personalRes = await tx.query<{ id: string }>(
           `UPDATE notifications
            SET deleted_at = NOW(),
-               deleted_by_id = $1,
+               deleted_by_id = $1::text,
                updated_at = NOW()
-           WHERE BTRIM(COALESCE(recipient_employee_id, '')) = $1
+           WHERE BTRIM(COALESCE(recipient_employee_id, '')) = $1::text
              AND deleted_at IS NULL
            RETURNING id`,
           [userId]
@@ -4630,15 +4630,15 @@ export async function deleteNotification(executor: DbExecutor, session: AuthSess
           () =>
             tx.query<{ id: string }>(
               `INSERT INTO notification_dismissals (notification_id, employee_id, deleted_at)
-               SELECT n.id, $1, NOW()
+               SELECT n.id, $1::text, NOW()
                FROM notifications n
                WHERE BTRIM(COALESCE(n.recipient_employee_id, '')) = ''
-                 AND (BTRIM(COALESCE(n.recipient_role, '')) = $2 OR BTRIM(COALESCE(n.recipient_role, '')) = 'all')
+                 AND (BTRIM(COALESCE(n.recipient_role, '')) = $2::text OR BTRIM(COALESCE(n.recipient_role, '')) = 'all')
                  AND n.deleted_at IS NULL
                  AND NOT EXISTS (
                    SELECT 1 FROM notification_dismissals nd
                    WHERE nd.notification_id = n.id
-                     AND BTRIM(COALESCE(nd.employee_id, '')) = $1
+                     AND BTRIM(COALESCE(nd.employee_id, '')) = $1::text
                      AND nd.deleted_at IS NOT NULL
                  )
                ON CONFLICT (notification_id, employee_id) DO UPDATE SET deleted_at = NOW()
@@ -4654,10 +4654,10 @@ export async function deleteNotification(executor: DbExecutor, session: AuthSess
         const personalRes = await tx.query<{ id: string }>(
           `UPDATE notifications
            SET deleted_at = NOW(),
-               deleted_by_id = $2,
+               deleted_by_id = $2::text,
                updated_at = NOW()
-           WHERE id = $1
-             AND BTRIM(COALESCE(recipient_employee_id, '')) = $2
+           WHERE id = $1::text
+             AND BTRIM(COALESCE(recipient_employee_id, '')) = $2::text
              AND deleted_at IS NULL
            RETURNING id`,
           [notifId, userId]
@@ -4672,16 +4672,16 @@ export async function deleteNotification(executor: DbExecutor, session: AuthSess
           () =>
             tx.query<{ id: string }>(
               `INSERT INTO notification_dismissals (notification_id, employee_id, deleted_at)
-               SELECT n.id, $2, NOW()
+               SELECT n.id, $2::text, NOW()
                FROM notifications n
-               WHERE n.id = $1
+               WHERE n.id = $1::text
                  AND BTRIM(COALESCE(n.recipient_employee_id, '')) = ''
-                 AND (BTRIM(COALESCE(n.recipient_role, '')) = $3 OR BTRIM(COALESCE(n.recipient_role, '')) = 'all')
+                 AND (BTRIM(COALESCE(n.recipient_role, '')) = $3::text OR BTRIM(COALESCE(n.recipient_role, '')) = 'all')
                  AND n.deleted_at IS NULL
                  AND NOT EXISTS (
                    SELECT 1 FROM notification_dismissals nd
                    WHERE nd.notification_id = n.id
-                     AND BTRIM(COALESCE(nd.employee_id, '')) = $2
+                     AND BTRIM(COALESCE(nd.employee_id, '')) = $2::text
                      AND nd.deleted_at IS NOT NULL
                  )
                ON CONFLICT (notification_id, employee_id) DO UPDATE SET deleted_at = NOW()
@@ -4988,13 +4988,13 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
       ).catch(() => undefined);
       await executor.query(
         `UPDATE sync_worker_state
-         SET status = $1,
-             auto_sync_enabled = $2,
-             interval_seconds = $3,
-             interval_value = $4,
-             interval_unit = $5,
+         SET status = $1::text,
+             auto_sync_enabled = $2::boolean,
+             interval_seconds = $3::int,
+             interval_value = $4::int,
+             interval_unit = $5::text,
              next_run_at = $6::timestamptz,
-             consecutive_errors = CASE WHEN $2 THEN consecutive_errors ELSE 0 END,
+             consecutive_errors = CASE WHEN $2::boolean THEN consecutive_errors ELSE 0 END,
              updated_at = NOW()
          WHERE id = 'primary'`,
         [nextStatus, finalCfg.enabled, finalCfg.intervalSeconds, finalCfg.value, finalCfg.unit, nextRunAt]
@@ -8824,9 +8824,9 @@ export async function getCustomerNotes(
     const pIdx = `$${params.length}::text`;
     clauses.push(`(cn.status_id = ${pIdx} OR cn.status_name = ${pIdx})`);
   }
-  if (noteTypeFilter) { params.push(noteTypeFilter); clauses.push(`cn.note_type = $${params.length}`); }
-  if (sourceSectionFilter) { params.push(sourceSectionFilter); clauses.push(`cn.source_section = $${params.length}`); }
-  if (assignedEmpFilter) { params.push(assignedEmpFilter); clauses.push(`cn.assigned_employee_id = $${params.length}`); }
+  if (noteTypeFilter) { params.push(noteTypeFilter); clauses.push(`cn.note_type = $${params.length}::text`); }
+  if (sourceSectionFilter) { params.push(sourceSectionFilter); clauses.push(`cn.source_section = $${params.length}::text`); }
+  if (assignedEmpFilter) { params.push(assignedEmpFilter); clauses.push(`cn.assigned_employee_id = $${params.length}::text`); }
   if (dateFrom) {
     params.push(dateFrom);
     clauses.push(`cn.created_at >= ($${params.length}::date)::timestamptz`);
@@ -9746,9 +9746,9 @@ export async function resumeAutoSync(
       `UPDATE sync_worker_state
        SET status = 'running',
            auto_sync_enabled = TRUE,
-           interval_seconds = $1,
-           interval_value = $2,
-           interval_unit = $3,
+           interval_seconds = $1::int,
+           interval_value = $2::int,
+           interval_unit = $3::text,
            next_run_at = $4::timestamptz,
            consecutive_errors = 0,
            paused_by = '',

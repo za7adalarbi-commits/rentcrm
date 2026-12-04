@@ -2980,7 +2980,7 @@ async function upsertSyncCheckpointSafe(
       `INSERT INTO sync_checkpoints (
          source, last_sync_at, last_successful_at, last_cursor, last_batch_count, last_status, last_error, meta, updated_at
        ) VALUES (
-         $1, NOW(), CASE WHEN $2 IN ('ok', 'success') THEN NOW() ELSE NULL END, $6, $3, $2, $4, $5::jsonb, NOW()
+         $1::text, NOW(), CASE WHEN $2::text IN ('ok', 'success') THEN NOW() ELSE NULL END, $6::text, $3::int, $2::text, $4::text, $5::jsonb, NOW()
        )
        ON CONFLICT (source) DO UPDATE SET
          last_sync_at = NOW(),
@@ -3680,6 +3680,7 @@ async function flushSheetsMirrorOutboxInternal(
         entityId: detail.entityId
       }
     ]);
+    const delayInt = Math.max(0, Math.round(delaySeconds));
     // Parameter order matches production diagnostics contract:
     // $1=id, $2=status, $3=retryCount, $4=delaySeconds, $5=last_error, $6=error_category, $7=history, $8=details, $9=correlationId, $10=batchId
     await safeExec.query(
@@ -3697,9 +3698,9 @@ async function flushSheetsMirrorOutboxInternal(
            correlation_id = COALESCE(NULLIF($9::text, ''), correlation_id),
            batch_id = COALESCE(NULLIF($10::text, ''), batch_id),
            error_history_json = COALESCE(error_history_json, '[]'::jsonb) || $7::jsonb,
-           next_retry_at = CASE WHEN $2::text IN ('failed', 'dead_letter') THEN NOW() ELSE NOW() + ($4::text || ' seconds')::interval END
+           next_retry_at = CASE WHEN $2::text IN ('failed', 'dead_letter') THEN NOW() ELSE NOW() + ($4::int * INTERVAL '1 second') END
        WHERE id = $1::text`,
-      [row.id, nextStatus, nextRetryCount, String(delaySeconds), detail.formattedMessage, cls.category, historyEntry, detailsPayload, correlationId, batchId]
+      [row.id, nextStatus, nextRetryCount, delayInt, detail.formattedMessage, cls.category, historyEntry, detailsPayload, correlationId, batchId]
     ).catch(async () => {
       await safeExec.query(
         `UPDATE sheets_mirror_outbox
@@ -3714,9 +3715,9 @@ async function flushSheetsMirrorOutboxInternal(
              worker_id = '',
              updated_at = NOW(),
              error_history_json = COALESCE(error_history_json, '[]'::jsonb) || $7::jsonb,
-             next_retry_at = CASE WHEN $2::text IN ('failed', 'dead_letter') THEN NOW() ELSE NOW() + ($4::text || ' seconds')::interval END
+             next_retry_at = CASE WHEN $2::text IN ('failed', 'dead_letter') THEN NOW() ELSE NOW() + ($4::int * INTERVAL '1 second') END
          WHERE id = $1::text`,
-        [row.id, nextStatus, nextRetryCount, String(delaySeconds), detail.formattedMessage, cls.category, historyEntry, detailsPayload]
+        [row.id, nextStatus, nextRetryCount, delayInt, detail.formattedMessage, cls.category, historyEntry, detailsPayload]
       ).catch(async () => {
         await safeExec.query(
           `UPDATE sheets_mirror_outbox
@@ -3726,10 +3727,10 @@ async function flushSheetsMirrorOutboxInternal(
                locked_at = NULL,
                worker_id = '',
                updated_at = NOW(),
-               error_history_json = COALESCE(error_history_json, '[]'::jsonb) || $7::jsonb,
-               next_retry_at = CASE WHEN $2::text IN ('failed', 'dead_letter') THEN NOW() ELSE NOW() + ($4::text || ' seconds')::interval END
+               error_history_json = COALESCE(error_history_json, '[]'::jsonb) || $6::jsonb,
+               next_retry_at = CASE WHEN $2::text IN ('failed', 'dead_letter') THEN NOW() ELSE NOW() + ($4::int * INTERVAL '1 second') END
            WHERE id = $1::text`,
-          [row.id, nextStatus, nextRetryCount, String(delaySeconds), detail.formattedMessage, cls.category, historyEntry]
+          [row.id, nextStatus, nextRetryCount, delayInt, detail.formattedMessage, historyEntry]
         ).catch(() => undefined);
       });
     });
@@ -3946,6 +3947,7 @@ async function flushSheetsMirrorOutboxInternal(
 
       // Check prior uncertain/timed-out rows against GAS receipt ledger BEFORE re-sending to prevent duplicates
       let rowsToDispatch = orderedRows;
+      let preVerifiedHasUpsert = false;
       if (shouldVerifyReceiptOnAbort) {
         const uncertainRows = orderedRows.filter(
           (r: any) => num(r.retry_count, 0) > 0 || str(r.error_category) === 'timeout' || /abort|timeout/i.test(str(r.last_error))
@@ -3954,23 +3956,42 @@ async function flushSheetsMirrorOutboxInternal(
           const alreadyApplied = await verifyOutboxReceiptInGas(safeExec, fetchFn, uncertainRows, correlationId, batchId, mirrorTimeoutMs, cachedGasConfig);
           if (alreadyApplied.size > 0) {
             const verifiedList = Array.from(alreadyApplied);
+            preVerifiedHasUpsert = uncertainRows.some((r: any) => alreadyApplied.has(str(r.id)) && str(r.action) === 'upsertReservation');
             await markIdsCompleted(verifiedList, batchId);
             cumulativeSent += verifiedList.length;
-            rowsToDispatch = orderedRows.filter((r: any) => !alreadyApplied.has(str(r.id)));
             lastCursor = verifiedList[verifiedList.length - 1] || lastCursor;
+            rowsToDispatch = orderedRows.filter((r: any) => !alreadyApplied.has(str(r.id)));
           }
         }
       }
 
       if (rowsToDispatch.length === 0) {
         batchesCompleted++;
+        const receiptAt = new Date().toISOString();
+        latestReceiptMeta = {
+          at: receiptAt,
+          batchId,
+          correlationId,
+          gasScriptVersion: '',
+          protectedMode: false,
+          count: cumulativeSent
+        };
         await upsertSyncCheckpointSafe(
           safeExec,
           'google_apps_script_sheets',
           'ok',
           cumulativeSent,
           '',
-          { lastBatchSucceeded: cumulativeSent, durationMs: Math.max(1, Date.now() - flushStartedMs), correlationId, batchId, verifiedByReceipt: true },
+          {
+            lastBatchSucceeded: cumulativeSent,
+            cumulativeSent,
+            batchesCompleted,
+            durationMs: Math.max(1, Date.now() - flushStartedMs),
+            correlationId,
+            batchId,
+            verifiedByReceipt: true,
+            ...(preVerifiedHasUpsert ? { lastSuccessfulUpsertAt: receiptAt } : {})
+          },
           lastCursor
         );
         await upsertSyncCheckpointSafe(
@@ -3979,7 +4000,30 @@ async function flushSheetsMirrorOutboxInternal(
           'ok',
           cumulativeSent,
           '',
-          { lastBatchSucceeded: cumulativeSent, correlationId, batchId, batchesCompleted },
+          {
+            lastBatchSucceeded: cumulativeSent,
+            cumulativeSent,
+            correlationId,
+            batchId,
+            batchesCompleted,
+            verifiedByReceipt: true,
+            ...(preVerifiedHasUpsert ? { lastSuccessfulUpsertAt: receiptAt } : {})
+          },
+          lastCursor
+        );
+        await upsertSyncCheckpointSafe(
+          safeExec,
+          'google_apps_script_outbox_receipt',
+          'ok',
+          cumulativeSent,
+          '',
+          {
+            receiptAt,
+            batchId,
+            correlationId,
+            receiptCount: cumulativeSent,
+            verifiedByReceipt: true
+          },
           lastCursor
         );
         if (claimedRows.length < batchLimit) break;
@@ -4292,11 +4336,46 @@ async function flushSheetsMirrorOutboxInternal(
             const verifiedApplied = await verifyOutboxReceiptInGas(safeExec, fetchFn, chunk.rows, correlationId, chunkBatchId, chunkTimeoutMs, cachedGasConfig);
             if (verifiedApplied.size > 0) {
               const confirmedIds = Array.from(verifiedApplied);
+              const recoveredHasUpsert = chunk.rows.some((r: any) => verifiedApplied.has(str(r.id)) && str(r.action) === 'upsertReservation');
               await markIdsCompleted(confirmedIds, chunkBatchId);
               cumulativeSent += confirmedIds.length;
               batchesCompleted++;
               lastCursor = confirmedIds[confirmedIds.length - 1] || lastCursor;
               remainingFailedRows = chunk.rows.filter((r: any) => !verifiedApplied.has(str(r.id)));
+              const recoveredAt = new Date().toISOString();
+              latestReceiptMeta = {
+                at: recoveredAt,
+                batchId: chunkBatchId,
+                correlationId,
+                gasScriptVersion: '',
+                protectedMode: false,
+                count: confirmedIds.length
+              };
+              await upsertSyncCheckpointSafe(safeExec, 'google_apps_script_sheets', remainingFailedRows.length === 0 ? 'ok' : 'warning', confirmedIds.length, '', {
+                lastBatchSucceeded: confirmedIds.length,
+                cumulativeSent,
+                batchesCompleted,
+                correlationId,
+                batchId: chunkBatchId,
+                verifiedByReceipt: true,
+                ...(recoveredHasUpsert ? { lastSuccessfulUpsertAt: recoveredAt } : {})
+              }, lastCursor);
+              await upsertSyncCheckpointSafe(safeExec, 'google_sheets_mirror', remainingFailedRows.length === 0 ? 'ok' : 'warning', cumulativeSent, '', {
+                lastBatchSucceeded: confirmedIds.length,
+                cumulativeSent,
+                batchesCompleted,
+                correlationId,
+                batchId: chunkBatchId,
+                verifiedByReceipt: true,
+                ...(recoveredHasUpsert ? { lastSuccessfulUpsertAt: recoveredAt } : {})
+              }, lastCursor);
+              await upsertSyncCheckpointSafe(safeExec, 'google_apps_script_outbox_receipt', 'ok', confirmedIds.length, '', {
+                receiptAt: recoveredAt,
+                batchId: chunkBatchId,
+                correlationId,
+                receiptCount: confirmedIds.length,
+                verifiedByReceipt: true
+              }, lastCursor);
             }
           }
 
@@ -4382,6 +4461,8 @@ export async function testOutboxSingleUpsert(
     reservationNumber?: string;
     reservationId?: string;
     reservationPayload?: Record<string, any>;
+    isolatedTest?: boolean;
+    verifyReceiptWithGas?: boolean;
   } = {},
   fetchFn: typeof fetch = fetch
 ): Promise<{
@@ -4394,12 +4475,15 @@ export async function testOutboxSingleUpsert(
   sent: number;
   failed: number;
   haltedByAuth: boolean;
+  receiptVerified: boolean;
+  isolatedTest: boolean;
   errorMessage: string;
   durationMs: number;
 }> {
   const startedMs = Date.now();
   const safeExec = ensureDbExecutor(executor);
   const correlationId = generateId('COR');
+  const isIsolated = opts.isolatedTest === true;
 
   const authCheck = await verifyGasMirrorAuth(safeExec, fetchFn);
   if (authCheck.authValid === false) {
@@ -4407,12 +4491,14 @@ export async function testOutboxSingleUpsert(
       ok: false,
       correlationId: authCheck.correlationId || correlationId,
       outboxId: '',
-      reservationNumber: str(opts.reservationNumber),
-      entityId: str(opts.reservationId),
+      reservationNumber: str(opts.reservationNumber || (isIsolated ? 'RG-HEALTH-TEST-1' : '')),
+      entityId: str(opts.reservationId || (isIsolated ? 'RES_HEALTH_TEST_1' : '')),
       outboxStatus: 'halted_auth',
       sent: 0,
       failed: 0,
       haltedByAuth: true,
+      receiptVerified: false,
+      isolatedTest: isIsolated,
       errorMessage: authCheck.message,
       durationMs: Math.max(1, Date.now() - startedMs)
     };
@@ -4422,49 +4508,75 @@ export async function testOutboxSingleUpsert(
   if (!sampleRes) {
     const resNumFilter = str(opts.reservationNumber);
     const resIdFilter = str(opts.reservationId);
-    const resQ = await safeExec.query(
-      resNumFilter
-        ? `SELECT * FROM reservations WHERE deleted_at IS NULL AND reservation_number = $1 LIMIT 1`
-        : (resIdFilter
-          ? `SELECT * FROM reservations WHERE deleted_at IS NULL AND id = $1 LIMIT 1`
-          : `SELECT * FROM reservations WHERE deleted_at IS NULL ORDER BY updated_at DESC NULLS LAST, created_at DESC LIMIT 1`),
-      resNumFilter ? [resNumFilter] : (resIdFilter ? [resIdFilter] : [])
-    ).catch(() => ({ rows: [] as any[] }));
-    const row = resQ.rows?.[0];
-    if (!row) {
-      return {
-        ok: false,
-        correlationId,
-        outboxId: '',
-        reservationNumber: resNumFilter,
-        entityId: resIdFilter,
-        outboxStatus: 'no_sample_reservation',
-        sent: 0,
-        failed: 0,
-        haltedByAuth: false,
-        errorMessage: 'NO_RESERVATION_FOUND: لا يوجد حجز نشط في Neon PostgreSQL لاختبار upsertReservation عبر Outbox.',
-        durationMs: Math.max(1, Date.now() - startedMs)
+    if (isIsolated && !resNumFilter && !resIdFilter) {
+      const nowIso = new Date().toISOString();
+      sampleRes = {
+        id: 'RES_HEALTH_TEST_1',
+        reservationNumber: 'RG-HEALTH-TEST-1',
+        sourceReservationId: 'RG-HEALTH-TEST-1',
+        referenceNumber: 'REF-HEALTH-TEST-1',
+        customerName: 'عميل اختبار صحة المزامنة',
+        customerPhone: '0500000000',
+        customerIdNumber: '',
+        carType: 'Test Sedan',
+        pickupBranch: 'Health Check Branch',
+        returnBranch: 'Health Check Branch',
+        pickupDate: nowIso.slice(0, 10),
+        returnDate: nowIso.slice(0, 10),
+        originalStatusAr: 'مكتمل',
+        internalStatus: 'completed',
+        totalAmount: 0,
+        extensionsCount: 0,
+        isIsolatedHealthTest: true,
+        updatedAt: nowIso
+      };
+    } else {
+      const resQ = await safeExec.query(
+        resNumFilter
+          ? `SELECT * FROM reservations WHERE deleted_at IS NULL AND reservation_number = $1::text LIMIT 1`
+          : (resIdFilter
+            ? `SELECT * FROM reservations WHERE deleted_at IS NULL AND id = $1::text LIMIT 1`
+            : `SELECT * FROM reservations WHERE deleted_at IS NULL ORDER BY updated_at DESC NULLS LAST, created_at DESC LIMIT 1`),
+        resNumFilter ? [resNumFilter] : (resIdFilter ? [resIdFilter] : [])
+      ).catch(() => ({ rows: [] as any[] }));
+      const row = resQ.rows?.[0];
+      if (!row) {
+        return {
+          ok: false,
+          correlationId,
+          outboxId: '',
+          reservationNumber: resNumFilter,
+          entityId: resIdFilter,
+          outboxStatus: 'no_sample_reservation',
+          sent: 0,
+          failed: 0,
+          haltedByAuth: false,
+          receiptVerified: false,
+          isolatedTest: isIsolated,
+          errorMessage: 'NO_RESERVATION_FOUND: لا يوجد حجز نشط في Neon PostgreSQL لاختبار upsertReservation عبر Outbox.',
+          durationMs: Math.max(1, Date.now() - startedMs)
+        };
+      }
+      sampleRes = {
+        id: str(row.id),
+        reservationNumber: str(row.reservation_number),
+        sourceReservationId: str(row.source_reservation_id || row.reservation_number),
+        referenceNumber: str(row.reference_number),
+        customerName: str(row.customer_name),
+        customerPhone: str(row.customer_phone),
+        customerIdNumber: str(row.customer_id_number),
+        carType: str(row.car_type),
+        pickupBranch: str(row.pickup_branch),
+        returnBranch: str(row.return_branch),
+        pickupDate: row.pickup_date instanceof Date ? row.pickup_date.toISOString() : str(row.pickup_date),
+        returnDate: row.return_date instanceof Date ? row.return_date.toISOString() : str(row.return_date),
+        originalStatusAr: str(row.original_status_ar),
+        internalStatus: str(row.internal_status),
+        totalAmount: num(row.total_amount, 0),
+        extensionsCount: num(row.extensions_count, 0),
+        updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : (str(row.updated_at) || new Date().toISOString())
       };
     }
-    sampleRes = {
-      id: str(row.id),
-      reservationNumber: str(row.reservation_number),
-      sourceReservationId: str(row.source_reservation_id || row.reservation_number),
-      referenceNumber: str(row.reference_number),
-      customerName: str(row.customer_name),
-      customerPhone: str(row.customer_phone),
-      customerIdNumber: str(row.customer_id_number),
-      carType: str(row.car_type),
-      pickupBranch: str(row.pickup_branch),
-      returnBranch: str(row.return_branch),
-      pickupDate: row.pickup_date instanceof Date ? row.pickup_date.toISOString() : str(row.pickup_date),
-      returnDate: row.return_date instanceof Date ? row.return_date.toISOString() : str(row.return_date),
-      originalStatusAr: str(row.original_status_ar),
-      internalStatus: str(row.internal_status),
-      totalAmount: num(row.total_amount, 0),
-      extensionsCount: num(row.extensions_count, 0),
-      updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : (str(row.updated_at) || new Date().toISOString())
-    };
   }
 
   const reservationNumber = str(sampleRes.reservationNumber || sampleRes.sourceReservationId || sampleRes.id);
@@ -4493,13 +4605,49 @@ export async function testOutboxSingleUpsert(
     correlationId
   });
 
+  let receiptVerified = Boolean(flushRes.sent > 0 && flushRes.receipt?.at);
+  if (flushRes.sent > 0 && opts.verifyReceiptWithGas !== false) {
+    try {
+      const rec = await verifyOutboxReceiptInGas(
+        safeExec,
+        fetchFn,
+        [{ id: outboxId, idempotency_key: idempotencyKey, entity_type: 'Reservation', entity_id: entityId, action: 'upsertReservation', payload: sampleRes }],
+        correlationId,
+        str(flushRes.batchId || correlationId),
+        10000
+      );
+      if (rec.has(outboxId)) receiptVerified = true;
+    } catch {
+      // Non-fatal if GAS endpoint doesn't implement verifyOutboxReceipt
+    }
+  }
+
   const rowQ = await safeExec.query<{ status: string; last_error: string }>(
-    `SELECT status, last_error FROM sheets_mirror_outbox WHERE id = $1 LIMIT 1`,
+    `SELECT status, last_error FROM sheets_mirror_outbox WHERE id = $1::text LIMIT 1`,
     [outboxId]
   ).catch(() => ({ rows: [] as Array<{ status: string; last_error: string }> }));
 
   const outboxStatus = str(rowQ.rows?.[0]?.status) || (flushRes.sent > 0 ? 'completed' : (flushRes.haltedByAuth ? 'dead_letter' : 'retry'));
   const ok = Boolean(flushRes.sent > 0 && !flushRes.haltedByAuth);
+  if (ok) {
+    const upsertAt = str(flushRes.receipt?.at) || new Date().toISOString();
+    await upsertSyncCheckpointSafe(
+      safeExec,
+      'google_sheets_mirror',
+      'ok',
+      flushRes.sent,
+      '',
+      {
+        lastSuccessfulUpsertAt: upsertAt,
+        lastUpsertOutboxId: outboxId,
+        lastUpsertEntityId: entityId,
+        lastUpsertReservationNumber: reservationNumber,
+        lastUpsertCorrelationId: flushRes.correlationId || correlationId,
+        receiptVerified
+      },
+      outboxId
+    );
+  }
   const errorMessage = ok
     ? ''
     : redactSensitiveText(flushRes.authError || rowQ.rows?.[0]?.last_error || `OUTBOX_UPSERT_TEST_FAILED:${flushRes.errorCategory || 'unknown'}`);
@@ -4514,6 +4662,8 @@ export async function testOutboxSingleUpsert(
     sent: flushRes.sent,
     failed: flushRes.failed,
     haltedByAuth: Boolean(flushRes.haltedByAuth),
+    receiptVerified,
+    isolatedTest: Boolean(sampleRes.isIsolatedHealthTest || isIsolated),
     errorMessage,
     durationMs: Math.max(1, Date.now() - startedMs)
   };
@@ -5634,12 +5784,12 @@ export async function acquireSyncDistributedLock(
     const res = await executor.query(
       `UPDATE sync_worker_state
        SET is_syncing = TRUE,
-           locked_by = $1,
-           lock_expires_at = NOW() + ($2::text || ' seconds')::interval,
+           locked_by = $1::text,
+           lock_expires_at = NOW() + ($2::int * INTERVAL '1 second'),
            updated_at = NOW()
        WHERE id = 'primary' AND (is_syncing = FALSE OR lock_expires_at IS NULL OR lock_expires_at < NOW())
        RETURNING id`,
-      [lockOwner, String(Math.max(30, Math.round(leaseSeconds)))]
+      [lockOwner, Math.max(30, Math.round(leaseSeconds))]
     );
     if (Array.isArray(res.rows) && res.rows.length === 0) {
       const verifyRow = await executor.query(
@@ -5747,25 +5897,25 @@ export async function recordWorkerSyncOutcome(
 
     await executor.query(
       `UPDATE sync_worker_state
-       SET status = $1,
+       SET status = $1::text,
            is_syncing = FALSE,
            locked_by = '',
            lock_expires_at = NULL,
-           auto_sync_enabled = $2,
-           interval_seconds = $3,
-           interval_value = $4,
-           interval_unit = $5,
+           auto_sync_enabled = $2::boolean,
+           interval_seconds = $3::int,
+           interval_value = $4::int,
+           interval_unit = $5::text,
            last_run_at = $6::timestamptz,
            last_success_at = COALESCE($7::timestamptz, last_success_at),
            next_run_at = $8::timestamptz,
-           last_duration_ms = $9,
-           last_imported_count = CASE WHEN $10 THEN $11 ELSE last_imported_count END,
-           last_updated_count = CASE WHEN $10 THEN $12 ELSE last_updated_count END,
-           last_extensions_count = CASE WHEN $10 THEN $13 ELSE last_extensions_count END,
-           error_count = error_count + $14,
-           consecutive_errors = $15,
-           last_error = $16,
-           last_trigger_type = $17,
+           last_duration_ms = $9::int,
+           last_imported_count = CASE WHEN $10::boolean THEN $11::int ELSE last_imported_count END,
+           last_updated_count = CASE WHEN $10::boolean THEN $12::int ELSE last_updated_count END,
+           last_extensions_count = CASE WHEN $10::boolean THEN $13::int ELSE last_extensions_count END,
+           error_count = error_count + $14::int,
+           consecutive_errors = $15::int,
+           last_error = $16::text,
+           last_trigger_type = $17::text,
            updated_at = NOW()
        WHERE id = 'primary'`,
       [
@@ -5792,13 +5942,13 @@ export async function recordWorkerSyncOutcome(
     await executor.query(
       `UPDATE sync_worker_state
        SET current_run_id = '',
-           last_successful_run_id = COALESCE(NULLIF($1, ''), last_successful_run_id),
-           api_response_ms = $2,
-           db_processing_ms = $3,
-           avg_duration_ms = $4,
-           failed_count = $5,
-           retry_count = $6,
-           remaining_count = $7,
+           last_successful_run_id = COALESCE(NULLIF($1::text, ''), last_successful_run_id),
+           api_response_ms = $2::int,
+           db_processing_ms = $3::int,
+           avg_duration_ms = $4::int,
+           failed_count = $5::int,
+           retry_count = $6::int,
+           remaining_count = $7::int,
            stop_requested_at = NULL
        WHERE id = 'primary'`,
       [
@@ -6697,12 +6847,12 @@ export async function pullFromRentalGateDirect(
           };
           await executor.query(
             `UPDATE sync_checkpoints
-             SET last_status = $2,
-                 last_successful_at = CASE WHEN $2 = 'success' THEN $3::timestamptz ELSE last_successful_at END,
-                 last_error = $4,
+             SET last_status = $2::text,
+                 last_successful_at = CASE WHEN $2::text = 'success' THEN $3::timestamptz ELSE last_successful_at END,
+                 last_error = $4::text,
                  meta = $5::jsonb,
                  updated_at = $3::timestamptz
-             WHERE source = 'rental_gate_direct'`,
+             WHERE source = $1::text`,
             [
               'rental_gate_direct',
               syncResult.status,

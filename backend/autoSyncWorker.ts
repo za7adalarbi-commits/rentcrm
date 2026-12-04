@@ -85,10 +85,10 @@ export async function runAutoSyncCycle(
 
   await executor.query(
     `UPDATE sync_worker_state
-     SET auto_sync_enabled = $1,
-         interval_seconds = $2,
-         interval_value = $3,
-         interval_unit = $4,
+     SET auto_sync_enabled = $1::boolean,
+         interval_seconds = $2::int,
+         interval_value = $3::int,
+         interval_unit = $4::text,
          worker_heartbeat_at = $5::timestamptz,
          updated_at = COALESCE(updated_at, NOW())
      WHERE id = 'primary'`,
