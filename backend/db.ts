@@ -551,9 +551,13 @@ export function buildPgPoolConfig(
 const foreignProbeSemaphore = createAsyncSemaphore(1);
 
 export async function testDatabaseConnection(connectionString: string): Promise<{ ok: true }> {
-  const clean = sanitizePostgresConnectionString(connectionString);
+  const raw = String(connectionString || '').trim();
+  const clean = sanitizePostgresConnectionString(raw);
   if (!clean || !/^postgres(ql)?:\/\//i.test(clean)) {
     throw new Error('VALIDATION_ERROR: صيغة رابط قاعدة بيانات PostgreSQL غير صالحة (يجب أن يبدأ بـ postgresql://).');
+  }
+  if (/(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(raw) || /(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(clean)) {
+    throw new Error('VALIDATION_ERROR: يرجى استبدال [YOUR-DATABASE-PASSWORD] بكلمة مرور قاعدة البيانات الفعلية قبل الاختبار أو الترحيل.');
   }
   const state = getPgSingletonState();
   const cleanKey = hashConnectionKey(clean);

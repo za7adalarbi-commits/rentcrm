@@ -84,7 +84,7 @@ export function normalizeMode(raw: unknown): FixedConnectionMode {
   if (val === 'neon' || val === 'gas' || val === 'sandbox') {
     return val;
   }
-  if (val === 'layerbase' || val === 'postgres' || val === 'postgresql') {
+  if (val === 'layerbase' || val === 'supabase' || val === 'postgres' || val === 'postgresql') {
     return 'neon';
   }
   return '';

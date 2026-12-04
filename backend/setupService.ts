@@ -184,6 +184,9 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
   if (inputDbUrl && !/^postgres(ql)?:\/\//i.test(inputDbUrl)) {
     throw new Error('VALIDATION_ERROR: رابط قاعدة بيانات PostgreSQL غير صالح — يجب أن يبدأ بـ postgresql:// أو postgres://.');
   }
+  if (inputDbUrl && /(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(inputDbUrl)) {
+    throw new Error('VALIDATION_ERROR: يرجى استبدال [YOUR-DATABASE-PASSWORD] بكلمة مرور قاعدة البيانات الفعلية (مع ترميز الرموز الخاصة عبر percent-encoding إن وُجدت).');
+  }
   const existingDbUrl = getDatabaseUrl();
   const nextDbUrl = payload.clearDatabaseUrl === true
     ? ''
