@@ -18,6 +18,8 @@ import {
   getDatabaseUrl,
   getDirectDatabaseUrl,
   isDatabaseConfigured,
+  isSupabaseApproved,
+  isSupabaseHostUrl,
   resetPoolForReconfig,
   testDatabaseConnection,
   type DatabaseTransportMode,
@@ -117,7 +119,7 @@ export async function getSetupCapabilities(
     hasRgToken,
     hasSyncSecret,
     hasEnvGasUrl: Boolean(String(process.env.GAS_WEBAPP_URL || '').trim()),
-    hasEnvDatabaseUrl: Boolean(String(process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.NEON_DATABASE_URL || '').trim()),
+    hasEnvDatabaseUrl: Boolean(String(process.env.DATABASE_URL || process.env.NEON_DATABASE_URL || process.env.POSTGRES_URL || '').trim()),
     hasVercelToken: Boolean(String(process.env.VERCEL_TOKEN || '').trim()),
     hasVercelProjectId: Boolean(String(process.env.VERCEL_PROJECT_ID || '').trim()),
     hasVercelDeployHook: Boolean(String(process.env.VERCEL_DEPLOY_HOOK_URL || '').trim()),
@@ -186,6 +188,9 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
   }
   if (inputDbUrl && /(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(inputDbUrl)) {
     throw new Error('VALIDATION_ERROR: يرجى استبدال [YOUR-DATABASE-PASSWORD] بكلمة مرور قاعدة البيانات الفعلية (مع ترميز الرموز الخاصة عبر percent-encoding إن وُجدت).');
+  }
+  if (inputDbUrl && !isSupabaseApproved() && isSupabaseHostUrl(inputDbUrl)) {
+    throw new Error('VALIDATION_ERROR: روابط Supabase غير معتمدة لهذا النظام — يرجى استخدام رابط Neon PostgreSQL.');
   }
   const existingDbUrl = getDatabaseUrl();
   const nextDbUrl = payload.clearDatabaseUrl === true

@@ -381,27 +381,66 @@ export function sanitizePostgresConnectionString(rawUrl: string): string {
   }
 }
 
+export function isSupabaseApproved(): boolean {
+  return String(process.env.PG_ALLOW_SUPABASE || '').trim() === '1';
+}
+
+export function isSupabaseHostUrl(rawUrl: string): boolean {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+  try {
+    const parsed = new URL(clean);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'supabase.co' ||
+      host === 'supabase.com' ||
+      host.endsWith('.supabase.co') ||
+      host.endsWith('.supabase.com')
+    );
+  } catch {
+    return /(?:^|[@./])supabase\.(?:co|com)(?:[:/?#]|$)/i.test(clean);
+  }
+}
+
+let warnedUnapprovedSupabaseUrl = false;
+function selectPreferredPostgresUrl(candidates: Array<string | undefined>): string {
+  let firstBlockedSupabaseUrl = '';
+  for (const raw of candidates) {
+    const sanitized = sanitizePostgresConnectionString(String(raw || '').trim());
+    if (!sanitized) continue;
+    if (!isSupabaseApproved() && isSupabaseHostUrl(sanitized)) {
+      if (!firstBlockedSupabaseUrl) {
+        firstBlockedSupabaseUrl = sanitized;
+      }
+      if (!warnedUnapprovedSupabaseUrl) {
+        warnedUnapprovedSupabaseUrl = true;
+        console.warn(
+          'Ignoring unapproved Supabase PostgreSQL URL in environment variables; Neon PostgreSQL is configured as primary database.'
+        );
+      }
+      continue;
+    }
+    return sanitized;
+  }
+  return firstBlockedSupabaseUrl;
+}
+
 export function getDatabaseUrl(): string {
-  return sanitizePostgresConnectionString(
-    String(
-      process.env.DATABASE_URL ||
-      process.env.POSTGRES_URL ||
-      process.env.NEON_DATABASE_URL ||
-      FIXED_SERVER_CONFIG.databaseUrl ||
-      ''
-    ).trim()
-  );
+  return selectPreferredPostgresUrl([
+    process.env.DATABASE_URL,
+    process.env.NEON_DATABASE_URL,
+    process.env.POSTGRES_URL,
+    FIXED_SERVER_CONFIG.databaseUrl
+  ]);
 }
 
 export function getDirectDatabaseUrl(): string {
-  return sanitizePostgresConnectionString(
-    String(
-      process.env.DIRECT_DATABASE_URL ||
-      process.env.POSTGRES_URL_NON_POOLING ||
-      process.env.LAYERBASE_DIRECT_DATABASE_URL ||
-      getDatabaseUrl()
-    ).trim()
-  );
+  return selectPreferredPostgresUrl([
+    process.env.DIRECT_DATABASE_URL,
+    process.env.POSTGRES_URL_NON_POOLING,
+    process.env.LAYERBASE_DIRECT_DATABASE_URL,
+    getDatabaseUrl()
+  ]);
 }
 
 export function getDatabaseTransportMode(): DatabaseTransportMode {
@@ -476,13 +515,16 @@ export function getDatabaseProviderInfo(connectionString?: string): {
   const urlStr = String(connectionString !== undefined ? connectionString : getDatabaseUrl()).trim();
   const forced = String(process.env.PG_PROVIDER || '').trim().toLowerCase();
   const pooler = isPoolerConnectionString(urlStr);
+  if (!isSupabaseApproved() && isSupabaseHostUrl(urlStr)) {
+    return { provider: 'unapproved_supabase', label: 'Supabase (غير معتمد — يلزم Neon PostgreSQL)', pooler, serverless };
+  }
   if (forced === 'layerbase' || /layerbase\.dev|layerbase\.com/i.test(urlStr)) {
     return { provider: 'layerbase', label: 'Layerbase Cloud PostgreSQL', pooler, serverless };
   }
   if (forced === 'neon' || /neon\.tech/i.test(urlStr)) {
     return { provider: 'neon', label: 'Neon PostgreSQL', pooler, serverless };
   }
-  if (forced === 'supabase' || /supabase\.com|supabase\.co/i.test(urlStr)) {
+  if (isSupabaseApproved() && (forced === 'supabase' || isSupabaseHostUrl(urlStr))) {
     return { provider: 'supabase', label: 'Supabase PostgreSQL', pooler, serverless };
   }
   return { provider: urlStr ? 'postgresql' : 'unconfigured', label: urlStr ? 'PostgreSQL' : 'غير مهيأ', pooler, serverless };
@@ -521,6 +563,11 @@ export function buildPgPoolConfig(
   opts: BuildPoolConfigOptions = {}
 ): pg.PoolConfig {
   const sanitized = sanitizePostgresConnectionString(connectionString);
+  if (sanitized && !isSupabaseApproved() && isSupabaseHostUrl(sanitized)) {
+    throw new Error(
+      'UNAPPROVED_DB_PROVIDER: Supabase PostgreSQL connections are disabled unless PG_ALLOW_SUPABASE=1 is explicitly approved. Configure Neon PostgreSQL in DATABASE_URL.'
+    );
+  }
   const envMax = parsePositiveIntEnv('PG_POOL_MAX');
   const max =
     opts.maxPoolSize ??
@@ -558,6 +605,9 @@ export async function testDatabaseConnection(connectionString: string): Promise<
   }
   if (/(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(raw) || /(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(clean)) {
     throw new Error('VALIDATION_ERROR: يرجى استبدال [YOUR-DATABASE-PASSWORD] بكلمة مرور قاعدة البيانات الفعلية قبل الاختبار أو الترحيل.');
+  }
+  if (!isSupabaseApproved() && isSupabaseHostUrl(clean)) {
+    throw new Error('UNAPPROVED_DB_PROVIDER: استخدام قاعدة بيانات Supabase محظور إلا بموافقة صريحة (PG_ALLOW_SUPABASE=1). يجب استخدام Neon PostgreSQL.');
   }
   const state = getPgSingletonState();
   const cleanKey = hashConnectionKey(clean);

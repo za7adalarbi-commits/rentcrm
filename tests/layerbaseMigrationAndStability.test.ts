@@ -5,6 +5,7 @@ import {
   createAsyncSemaphore,
   createPgExecutor,
   getDatabaseProviderInfo,
+  getDatabaseUrl,
   getDirectDatabaseUrl,
   getPoolMetrics,
   isIdempotentReadSql,
@@ -182,17 +183,22 @@ test('buildPgPoolConfig sets maxUses=7500 and getDatabaseProviderInfo detects La
     const neonInfo = getDatabaseProviderInfo('postgresql://u:p@ep-demo-pooler.us-east-1.aws.neon.tech/rentcrm?sslmode=require');
     assert.equal(neonInfo.provider, 'neon');
     assert.equal(neonInfo.label, 'Neon PostgreSQL');
+    assert.equal(neonInfo.pooler, true);
 
-    const supaDirectInfo = getDatabaseProviderInfo('postgresql://postgres:secret@db.bqpzffokguwhfttntuyi.supabase.co:5432/postgres');
-    assert.equal(supaDirectInfo.provider, 'supabase');
-    assert.equal(supaDirectInfo.label, 'Supabase PostgreSQL');
-    assert.equal(supaDirectInfo.pooler, false);
+    const unapprovedSupaUrl = 'postgresql://postgres:secret@db.example-unapproved.supabase.co:5432/postgres';
+    const blockedInfo = getDatabaseProviderInfo(unapprovedSupaUrl);
+    assert.equal(blockedInfo.provider, 'unapproved_supabase');
+    assert.throws(() => buildPgPoolConfig(unapprovedSupaUrl), /UNAPPROVED_DB_PROVIDER/);
 
-    const supaPoolerInfo = getDatabaseProviderInfo('postgresql://postgres.bqpzffokguwhfttntuyi:secret@aws-0-eu-central-1.pooler.supabase.com:6543/postgres');
-    assert.equal(supaPoolerInfo.provider, 'supabase');
-    assert.equal(supaPoolerInfo.label, 'Supabase PostgreSQL');
-    assert.equal(supaPoolerInfo.pooler, true);
+    process.env.DATABASE_URL = unapprovedSupaUrl;
+    process.env.NEON_DATABASE_URL = 'postgresql://u:p@ep-demo-pooler.us-east-1.aws.neon.tech/rentcrm?sslmode=require';
+    assert.equal(
+      getDatabaseUrl(),
+      'postgresql://u:p@ep-demo-pooler.us-east-1.aws.neon.tech/rentcrm?sslmode=require',
+      'Unapproved Supabase URL in DATABASE_URL must be skipped when NEON_DATABASE_URL is available'
+    );
   } finally {
+    delete process.env.NEON_DATABASE_URL;
     if (prevUrl === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = prevUrl;
     if (prevProvider === undefined) delete process.env.PG_PROVIDER;
@@ -783,15 +789,19 @@ test('slimOutboxMirrorItemPayload strips raw JSON blobs and AbortError preserves
 
 test('normalizeMode maps Layerbase aliases cleanly, getDirectDatabaseUrl prefers direct URL, and Health Center exposes primaryPostgres + layerbasePostgres + neonPostgres', async () => {
   assert.equal(normalizeMode('layerbase'), 'neon');
-  assert.equal(normalizeMode('supabase'), 'neon');
+  assert.equal(normalizeMode('supabase'), '');
   assert.equal(normalizeMode('postgres'), 'neon');
   assert.equal(normalizeMode('postgresql'), 'neon');
   assert.equal(normalizeMode('gas'), 'gas');
   assert.equal(normalizeMode('sandbox'), 'sandbox');
 
   await assert.rejects(
-    () => testDatabaseConnection('postgresql://postgres:[YOUR-DATABASE-PASSWORD]@db.bqpzffokguwhfttntuyi.supabase.co:5432/postgres'),
+    () => testDatabaseConnection('postgresql://postgres:[YOUR-DATABASE-PASSWORD]@ep-example-pooler.us-east-1.aws.neon.tech:5432/rentcrm'),
     /YOUR-DATABASE-PASSWORD/
+  );
+  await assert.rejects(
+    () => testDatabaseConnection('postgresql://postgres:actualSecret@db.example-unapproved.supabase.co:5432/postgres'),
+    /UNAPPROVED_DB_PROVIDER/
   );
 
   const prevDbUrl = process.env.DATABASE_URL;

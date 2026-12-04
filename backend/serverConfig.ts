@@ -34,8 +34,8 @@ function getPrimaryEncryptionSeed(): string {
     process.env.RG_ENCRYPTION_KEY ||
     process.env.DB_GATEWAY_HMAC_SECRET ||
     process.env.DATABASE_URL ||
-    process.env.POSTGRES_URL ||
     process.env.NEON_DATABASE_URL ||
+    process.env.POSTGRES_URL ||
     FIXED_SERVER_CONFIG.databaseUrl ||
     'RENTAL_GATE_CRM_LOCAL_KEY'
   ).trim();
@@ -50,8 +50,8 @@ function getDecryptionCandidateSeeds(extraLegacySeeds: string[] = []): string[] 
     getPrimaryEncryptionSeed(),
     process.env.DB_GATEWAY_HMAC_SECRET,
     process.env.DATABASE_URL,
-    process.env.POSTGRES_URL,
     process.env.NEON_DATABASE_URL,
+    process.env.POSTGRES_URL,
     FIXED_SERVER_CONFIG.databaseUrl,
     'RENTAL_GATE_CRM_LOCAL_KEY',
     ...(Array.isArray(extraLegacySeeds) ? extraLegacySeeds : [])
