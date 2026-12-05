@@ -890,7 +890,7 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
       poolExhaustionCount: 0,
       lastPoolExhaustionAt: '',
       poolUtilizationPct: gwUtilPct,
-      poolNearLimit: Boolean(gw.waitingCount > 0 || gwUtilPct >= 80),
+      poolNearLimit: Boolean(gw.waitingCount > 0 || (gw.maxPoolSize > 4 && gwUtilPct >= 80)),
       poolerDetected: false,
       serverlessMode,
       concurrencyFormulaNote
@@ -909,8 +909,8 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
   const poolNearLimit = Boolean(
     poolExhausted ||
       waitingCount > 0 ||
-      poolUtilizationPct >= 80 ||
-      state.connectionAcquisitionTimeouts > 0
+      state.connectionAcquisitionTimeouts > 0 ||
+      (maxPoolSize > 4 && poolUtilizationPct >= 80)
   );
 
   return {

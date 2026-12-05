@@ -608,12 +608,16 @@ async function collectDatabaseHealth(executor: DbExecutor) {
   let maxConnections = 0;
   let activityStats = { total: 0, active: 0, idle: 0, idleInTransaction: 0, waiting: 0, longestQueryMs: 0 };
   let dbStats = { commits: 0, rollbacks: 0, deadlocks: 0, cacheHitRatioPct: 100, dbSizeBytes: 0, dbSizeMb: 0 };
+  let dbTotalBlocks = 0;
   let slowQueries: any[] = [];
   let pgStatStatementsAvailable = false;
   let tableStats: any[] = [];
   let recentErrors: any[] = [];
+  let recentDbErrors: any[] = [];
   let errorCounts = {
     total24h: 0,
+    db24h: 0,
+    nonDb24h: 0,
     total7d: 0,
     sqlErrors: 0,
     txErrors: 0,
@@ -695,6 +699,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
         ))),
         () => capDb('error_summary', () => executor.query<{
           total_24h: number;
+          db_24h?: number;
           total_7d: number;
           sql_errs: number;
           tx_errs: number;
@@ -702,8 +707,23 @@ async function collectDatabaseHealth(executor: DbExecutor) {
         }>(
           `SELECT
              COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours')::int AS total_24h,
+             COUNT(*) FILTER (
+               WHERE created_at >= NOW() - INTERVAL '24 hours'
+                 AND NOT (COALESCE(message, '') ~* 'RG_API_HTTP_|verifyGasMirrorAuth|SYNC_API_SECRET' AND COALESCE(meta::text, '') !~* 'pgCode')
+                 AND (
+                   COALESCE(meta::text, '') ~* '"pgCode"|"sqlSnippet"'
+                   OR message ~* 'column .* does not exist|relation .* does not exist|syntax error|could not determine data type|42P18|42P01|42703|42601|psycopg|transaction is aborted|25P02|deadlock|serialization|max_client_conn|ECONN|ETIMEDOUT|Connection terminated|timeout exceeded when trying to connect|ENOTFOUND|57P01|53300'
+                 )
+             )::int AS db_24h,
              COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days')::int AS total_7d,
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days' AND (message ~* 'column |relation |syntax error|constraint|type |SQL|psycopg|pg|postgres'))::int AS sql_errs,
+             COUNT(*) FILTER (
+               WHERE created_at >= NOW() - INTERVAL '7 days'
+                 AND NOT (COALESCE(message, '') ~* 'RG_API_HTTP_|verifyGasMirrorAuth|SYNC_API_SECRET' AND COALESCE(meta::text, '') !~* 'pgCode')
+                 AND (
+                   COALESCE(meta::text, '') ~* '"pgCode"|"sqlSnippet"'
+                   OR message ~* 'column .* does not exist|relation .* does not exist|syntax error|constraint|could not determine data type|42P18|42P01|42703|42601|psycopg'
+                 )
+             )::int AS sql_errs,
              COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days' AND (message ~* 'transaction is aborted|25P02|deadlock|serialization|ROLLBACK'))::int AS tx_errs,
              COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days' AND (context ~* 'sync' OR action ~* 'sync|pull'))::int AS sync_errs
            FROM error_logs`
@@ -733,6 +753,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
         const hit = num(dRow.blks_hit, 0);
         const read = num(dRow.blks_read, 0);
         const totalBlk = hit + read;
+        dbTotalBlocks = totalBlk;
         const sizeBytes = num(dRow.db_size_bytes, 0);
         dbStats = {
           commits: num(dRow.xact_commit, 0),
@@ -759,30 +780,16 @@ async function collectDatabaseHealth(executor: DbExecutor) {
         };
       });
 
-      const es = errSummaryQ.rows?.[0];
-      if (es) {
-        errorCounts = {
-          total24h: num(es.total_24h, 0),
-          total7d: num(es.total_7d, 0),
-          sqlErrors: num(es.sql_errs, 0),
-          txErrors: num(es.tx_errs, 0),
-          syncErrors: num(es.sync_errs, 0),
-          activeSinceLastClean: 0,
-          transactionFailures: poolMetrics.transactionFailures,
-          connectionErrorsCount: poolMetrics.connectionErrorsCount,
-          poolRecoveryCount: poolMetrics.poolRecoveryCount
-        };
-      }
-
       recentErrors = (errQ.rows || []).map((e) => {
         const cleanMsg = redactSensitiveText(e.message);
         const cleanStack = redactSensitiveText(e.stack);
         const parsedMeta = parseJsonSafe<Record<string, any>>(e.meta, {});
         const pgCode = str(parsedMeta?.pgCode);
         const sqlSnippet = redactSensitiveText(parsedMeta?.sqlSnippet || '');
+        const isExternalApiOrGas = !pgCode && !sqlSnippet && /RG_API_HTTP_|rental\.?gate|verifyGasMirrorAuth|SYNC_API_SECRET|UNAUTHORIZED:/i.test(cleanMsg);
         const isTx = /transaction is aborted|25P02|deadlock|ROLLBACK/i.test(cleanMsg) || pgCode === '25P02' || pgCode === '40P01';
         const isConn = /max_client_conn|ECONN|ETIMEDOUT|Connection terminated|timeout exceeded when trying to connect|ENOTFOUND|57P01|53300/i.test(cleanMsg);
-        const isSql = !isConn && (Boolean(pgCode) || Boolean(sqlSnippet) || /42P18|42P01|42703|42601|could not determine data type|column |relation |syntax error|constraint|type |postgres|sql/i.test(cleanMsg));
+        const isSql = !isConn && !isExternalApiOrGas && (Boolean(pgCode) || Boolean(sqlSnippet) || /42P18|42P01|42703|42601|could not determine data type|column .* does not exist|relation .* does not exist|syntax error|constraint|psycopg|\bsql\b/i.test(cleanMsg));
         return {
           id: str(e.id),
           context: str(e.context),
@@ -795,6 +802,37 @@ async function collectDatabaseHealth(executor: DbExecutor) {
           createdAt: e.created_at instanceof Date ? e.created_at.toISOString() : str(e.created_at)
         };
       });
+
+      recentDbErrors = recentErrors.filter(
+        (e) => e.category === 'connection' || e.category === 'sql' || e.category === 'transaction'
+      );
+
+      const es = errSummaryQ.rows?.[0];
+      const fallbackDb24h = recentDbErrors.filter((e) => {
+        const ems = Date.parse(e.createdAt || '');
+        return Number.isFinite(ems) && Date.now() - ems <= 24 * 60 * 60 * 1000;
+      }).length;
+      const computedDb24h = es
+        ? (es.db_24h !== undefined ? num(es.db_24h, 0) : Math.min(num(es.total_24h, 0), fallbackDb24h))
+        : fallbackDb24h;
+      if (es) {
+        const total24hVal = num(es.total_24h, 0);
+        errorCounts = {
+          total24h: total24hVal,
+          db24h: computedDb24h,
+          nonDb24h: Math.max(0, total24hVal - computedDb24h),
+          total7d: num(es.total_7d, 0),
+          sqlErrors: num(es.sql_errs, 0),
+          txErrors: num(es.tx_errs, 0),
+          syncErrors: num(es.sync_errs, 0),
+          activeSinceLastClean: 0,
+          transactionFailures: poolMetrics.transactionFailures,
+          connectionErrorsCount: poolMetrics.connectionErrorsCount,
+          poolRecoveryCount: poolMetrics.poolRecoveryCount
+        };
+      } else {
+        errorCounts.db24h = fallbackDb24h;
+      }
 
       lastConnectionError =
         recentErrors.find((e) => e.category === 'connection' || /max_client_conn|ECONN|ETIMEDOUT|Connection terminated|timeout exceeded when trying to connect|pool_connection/i.test(`${e.context} ${e.action} ${e.message}`)) ||
@@ -843,15 +881,15 @@ async function collectDatabaseHealth(executor: DbExecutor) {
         lastSuccessAt = prevCleanRaw instanceof Date ? prevCleanRaw.toISOString() : str(prevCleanRaw);
       }
 
-      // Only unresolved/new errors after the previous clean health run should turn status into warning
+      // Only unresolved/new DB/SQL/TX/Connection errors after the previous clean health run turn Database Health to warning
       const prevBaselineMs = prevCleanMs > 0 ? prevCleanMs : 0;
       recentUnresolvedErrors = prevBaselineMs > 0
-        ? recentErrors.filter((e) => {
+        ? recentDbErrors.filter((e) => {
             const ems = Date.parse(e.createdAt || '');
             return Number.isFinite(ems) && ems > prevBaselineMs;
           })
-        : recentErrors;
-      active24hCount = prevBaselineMs > 0 ? recentUnresolvedErrors.length : errorCounts.total24h;
+        : recentDbErrors;
+      active24hCount = prevBaselineMs > 0 ? recentUnresolvedErrors.length : errorCounts.db24h;
       activeTxErrors = prevBaselineMs > 0
         ? recentUnresolvedErrors.filter((e) => e.category === 'transaction').length
         : errorCounts.txErrors;
@@ -1001,7 +1039,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     } else if (latencyMs > 800) {
       dbStatusReasons.push({ severity: 'warning', checkKey: 'db_latency', summary: `ارتفاع زمن استجابة قاعدة البيانات (${latencyMs}ms)` });
     }
-    if (dbStats.cacheHitRatioPct < 90) {
+    if (dbTotalBlocks >= 1000 && dbStats.cacheHitRatioPct < 90) {
       dbStatusReasons.push({ severity: 'warning', checkKey: 'cache_hit', summary: `انخفاض نسبة Cache Hit إلى ${dbStats.cacheHitRatioPct}%` });
     }
     if (queryErrors.length > 0) {
@@ -1016,7 +1054,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
       dbStatusReasons.push({
         severity: 'warning',
         checkKey: 'recent_server_errors',
-        summary: `رُصد ${active24hCount} خطأ حديث في error_logs بعد آخر فحص سليم`,
+        summary: `رُصد ${active24hCount} خطأ قاعدة بيانات/SQL حديث في error_logs بعد آخر فحص سليم`,
         detail: recentUnresolvedErrors[0]?.message || undefined
       });
     }
@@ -1099,6 +1137,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     tableStats,
     errorCounts,
     recentErrors,
+    recentDbErrors,
     lastSuccessAt,
     lastConnectionError,
     lastSqlError,
@@ -1508,6 +1547,8 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
     }
     return sev;
   })();
+  const severitySum = openIssuesBySeverity.critical + openIssuesBySeverity.high + openIssuesBySeverity.medium + openIssuesBySeverity.low;
+  const effectiveOpenDiIssues = Math.max(openDiIssues, severitySum);
 
   const statusReasons: HealthStatusReason[] = [];
   if (criticalQuerySteps.length > 0) {
@@ -1551,7 +1592,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
     statusReasons.push({
       severity: 'critical',
       checkKey: 'missing_from_db',
-      summary: `يوجد ${missingFromNeonCnt} حجزاً في Rental Gate غير موجود في قاعدة البيانات`
+      summary: `يوجد ${missingFromNeonCnt} حجزاً في Rental Gate غير موجود في قاعدة البيانات (RG=${num(rgComparison.rgTotalCount, 0)} · DB=${num(rgComparison.neonTotalCount, 0)})`
     });
   } else if (missingFromNeonCnt > 0) {
     statusReasons.push({
@@ -1564,13 +1605,13 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
     statusReasons.push({
       severity: 'critical',
       checkKey: 'open_critical_integrity_issues',
-      summary: `توجد ${openIssuesBySeverity.critical} تعارضات سلامة بيانات حرجة مفتوحة (من أصل ${openDiIssues} تعارضاً)`
+      summary: `توجد ${openIssuesBySeverity.critical} تعارضات سلامة بيانات حرجة مفتوحة (من أصل ${effectiveOpenDiIssues} تعارضاً)`
     });
-  } else if (openDiIssues > 0) {
+  } else if (effectiveOpenDiIssues > 0) {
     statusReasons.push({
       severity: 'warning',
       checkKey: 'open_integrity_issues',
-      summary: `توجد ${openDiIssues} تعارضات سلامة بيانات مفتوحة بانتظار المراجعة`
+      summary: `توجد ${effectiveOpenDiIssues} تعارضات سلامة بيانات مفتوحة بانتظار المراجعة`
     });
   }
   if (swappedCount > 0) {
@@ -1582,7 +1623,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
   if (dualLifecycleFlagsCount > 0) {
     statusReasons.push({ severity: 'warning', checkKey: 'dual_lifecycle_flags', summary: `تعارض أعلام الإلغاء والرفض معاً في ${dualLifecycleFlagsCount} حجز` });
   }
-  if (mismatchedFieldsCnt > 0 && openDiIssues === 0) {
+  if (mismatchedFieldsCnt > 0 && effectiveOpenDiIssues === 0) {
     statusReasons.push({ severity: 'warning', checkKey: 'mismatched_fields', summary: `رُصد ${mismatchedFieldsCnt} اختلافاً في الحقول بين Rental Gate والقاعدة` });
   }
   if (missingPhoneCount > 0) {
@@ -1646,8 +1687,8 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       count: missingPhoneCount
     },
     openIntegrityIssues: {
-      status: openIssuesBySeverity.critical > 0 ? 'critical' : (openDiIssues > 0 ? 'warning' : 'healthy'),
-      total: openDiIssues,
+      status: openIssuesBySeverity.critical > 0 ? 'critical' : (effectiveOpenDiIssues > 0 ? 'warning' : 'healthy'),
+      total: effectiveOpenDiIssues,
       bySeverity: openIssuesBySeverity
     },
     rgLiveComparison: {
@@ -1674,14 +1715,14 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
     orphanExtensions +
     orphanChildrenTotal +
     missingFromNeonCnt +
-    openDiIssues +
+    effectiveOpenDiIssues +
     queryErrors.length +
     (rgComparison.error ? 1 : 0);
   const diErrorCategory = rgComparison.error
     ? (/401|403|NO_RG_TOKEN/i.test(rgComparison.error) ? 'rg_auth' : 'rg_sync_compare')
     : (criticalQuerySteps.length > 0
       ? 'query_failed'
-      : (duplicateCount > 0 || orphanExtensions > 0 || orphanChildrenTotal > 0 || openIssuesBySeverity.critical > 0
+      : (duplicateCount > 0 || orphanExtensions > 0 || orphanChildrenTotal > 0 || openIssuesBySeverity.critical > 0 || missingFromNeonCnt > 5
         ? 'data_anomaly'
         : 'none'));
 
@@ -1704,9 +1745,11 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       ? 'تحقق من صلاحية توكن Rental Gate (RG_TOKEN) في الإعدادات أو متغيرات البيئة ثم أعد الفحص.'
       : (criticalQuerySteps.length > 0
         ? 'أصلح أخطاء استعلامات فحص سلامة البيانات وأعد الفحص الشامل.'
-        : (openDiIssues > 0
-          ? 'راجع الفروقات المفتوحة واعتمد الإصلاحات من لوحة سلامة البيانات.'
-          : '')),
+        : (missingFromNeonCnt > 5
+          ? `يوجد ${missingFromNeonCnt} حجزاً في Rental Gate غير موجود في قاعدة البيانات — راجع لوحة معاينة الفروقات أو شغّل المزامنة التزايدية.`
+          : (effectiveOpenDiIssues > 0
+            ? 'راجع الفروقات المفتوحة واعتمد الإصلاحات من لوحة سلامة البيانات.'
+            : ''))),
     repairHistory: latestDi ? [latestDi] : [],
     counts: {
       reservations: num(counts.reservations_cnt, 0),
@@ -1743,7 +1786,8 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       extensionCountMismatches: extMismatchQ.rows || [],
       extensionCountMismatchesTotal: extCounterMismatchCount,
       dualLifecycleFlagsCount,
-      openIntegrityIssuesCount: openDiIssues,
+      missingFromNeonCount: rgComparison.missingFromNeonCount,
+      openIntegrityIssuesCount: effectiveOpenDiIssues,
       openIssuesBySeverity
     },
     latestIntegrityRun: latestDi ? {
@@ -2193,9 +2237,11 @@ async function collectSyncHealth(
     : (frozenProtectionCp?.lastStatus === 'ok'
       ? true
       : (frozenProtectionCp?.lastStatus === 'error' ? false : null));
-  const protectedModeEnabled = actualFrozenTestPassed === true
-    ? true
-    : (frozenRowsErrorCount === 0 && actualFrozenTestPassed !== false);
+  const deleteRowCallsBlocked = actualFrozenTestPassed === true
+    ? Boolean((frozenProtectionCp?.meta as any)?.deleteRowCallsBlocked ?? true)
+    : Boolean((frozenProtectionCp?.meta as any)?.deleteRowCallsBlocked === true);
+  // Never claim protectedMode=true when actualFrozenTestPassed is null/unverified!
+  const protectedModeEnabled = actualFrozenTestPassed === true;
   const deploySkewWarning = liveChecks.gasMirrorAuth?.legacyGasScript
     ? str(liveChecks.gasMirrorAuth.message)
     : (gasAuthCp && gasAuthCp.lastStatus === 'warning' && /قديمة|verifyMirrorAuth/i.test(gasAuthCp.lastError)
@@ -2325,18 +2371,19 @@ async function collectSyncHealth(
       title: 'Frozen Rows Protection',
       status: actualFrozenTestPassed === false ? 'critical' : (frozenRowsErrorCount > 0 ? (actualFrozenTestPassed === true ? 'warning' : 'critical') : (actualFrozenTestPassed === true ? 'healthy' : 'warning')),
       summary: actualFrozenTestPassed === true
-        ? `protectedMode=true (تم التحقق باختبار GAS الفعلي) · أخطاء تاريخية=${frozenRowsErrorCount}`
+        ? `protectedMode=true · deleteRowCallsBlocked=${deleteRowCallsBlocked} (تم التحقق باختبار GAS الفعلي) · أخطاء تاريخية=${frozenRowsErrorCount}`
         : (frozenRowsErrorCount > 0
           ? `protectedMode=false · تم رصد ${frozenRowsErrorCount} خطأ صفوف مجمدة (non-frozen rows) — أعد نشر Database.gs وNeonSync.gs وشغّل اختبار الحماية الفعلي`
-          : 'شغّل اختبار حماية الصفوف المجمدة الفعلي (verifyFrozenRowsProtection) للتحقق من protectedMode.'),
+          : 'protectedMode=false (غير مختبر بعد) · شغّل اختبار حماية الصفوف المجمدة الفعلي (verifyFrozenRowsProtection) للتحقق.'),
       recommendation: actualFrozenTestPassed === true && frozenRowsErrorCount > 0
         ? 'نجح الاختبار الفعلي لحماية الصفوف المجمدة — يمكنك إعادة معالجة فئة الصفوف المجمدة تدريجياً (دفعة 8).'
-        : (frozenRowsErrorCount > 0 ? 'حدّث Google Apps Script وشغّل اختبار حماية الصفوف المجمدة الفعلي قبل إعادة المعالجة.' : ''),
+        : (actualFrozenTestPassed !== true ? 'حدّث Google Apps Script وشغّل اختبار حماية الصفوف المجمدة الفعلي (verifyFrozenRowsProtection).' : ''),
       metrics: {
         frozenRowsErrorCount,
         protectedMode: protectedModeEnabled,
+        codeGuardOnly: true,
         actualFrozenTestPassed,
-        deleteRowCallsBlocked: Boolean((frozenProtectionCp?.meta as any)?.deleteRowCallsBlocked ?? (actualFrozenTestPassed === true)),
+        deleteRowCallsBlocked,
         checkedAt: str(frozenProtectionCp?.lastSyncAt || '')
       }
     },
@@ -2602,9 +2649,10 @@ async function collectSyncHealth(
       },
       frozenRowsProtection: {
         protectedMode: protectedModeEnabled,
+        codeGuardOnly: true,
         actualTestPassed: actualFrozenTestPassed,
         frozenRowsErrorCount,
-        deleteRowCallsBlocked: Boolean((frozenProtectionCp?.meta as any)?.deleteRowCallsBlocked ?? (actualFrozenTestPassed === true)),
+        deleteRowCallsBlocked,
         checkedAt: str(frozenProtectionCp?.lastSyncAt || ''),
         correlationId: str((frozenProtectionCp?.meta as any)?.correlationId || ''),
         gasScriptVersion: str((frozenProtectionCp?.meta as any)?.gasScriptVersion || gasVersionStr)

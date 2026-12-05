@@ -491,3 +491,198 @@ test('4. Isolated Upsert test & AbortError receipt recovery persist lastSuccessf
   assert.equal(outboxRows.get('OBX_ABORT_1')?.status, 'completed');
   assert.ok(checkpoints.get('google_sheets_mirror')?.meta?.lastSuccessfulUpsertAt, 'AbortError receipt recovery must persist lastSuccessfulUpsertAt');
 });
+
+test('5. Database Health stays healthy on unrelated RG_API_HTTP_404 logs & cold small cache, and poolNearLimit ignores zero-wait PG_POOL_MAX=3', async () => {
+  resetPoolTelemetryForTesting();
+  const prevPoolMax = process.env.PG_POOL_MAX;
+  process.env.PG_POOL_MAX = '3';
+  try {
+    const m = getPoolMetrics();
+    if (m.waitingCount === 0 && m.connectionAcquisitionTimeouts === 0 && !m.poolExhausted) {
+      assert.equal(m.poolNearLimit, false, 'Zero-wait PG_POOL_MAX=3 must NOT trigger poolNearLimit');
+    }
+
+    const runs: any[] = [];
+    const exec = createMockExecutor(async (sql, params = []) => {
+      if (sql.includes('INSERT INTO health_center_runs')) {
+        runs.unshift({
+          id: params[0], scope: params[1], overall_status: params[2], triggered_by_id: params[3],
+          triggered_by_name: params[4], duration_ms: params[5], summary_json: params[6], sections_json: params[7],
+          error_message: '', started_at: params[8], finished_at: params[9]
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes('FROM health_center_runs')) {
+        return { rows: runs, rowCount: runs.length };
+      }
+      if (sql.includes('SELECT 1 AS ok')) {
+        return { rows: [{ ok: 1, pg_version: 'PostgreSQL 17.7', db_name: 'neondb' }], rowCount: 1 };
+      }
+      if (sql.includes("current_setting('max_connections')")) {
+        return { rows: [{ max_conn: 100 }], rowCount: 1 };
+      }
+      if (sql.includes('FROM pg_stat_activity') && sql.includes('GROUP BY 1, 2')) {
+        return { rows: [{ state: 'idle', wait_event_type: null, cnt: 2, max_dur_ms: 0 }], rowCount: 1 };
+      }
+      if (sql.includes('FROM pg_stat_database')) {
+        // Cold small compute: 400 blocks total with 80% cache hit -> should NOT trigger cache_hit warning
+        return { rows: [{ xact_commit: '100', xact_rollback: '0', blks_hit: '320', blks_read: '80', deadlocks: '0', db_size_bytes: '2097152' }], rowCount: 1 };
+      }
+      if (sql.includes('FROM error_logs') && sql.includes('total_24h')) {
+        return { rows: [{ total_24h: 358, db_24h: 0, total_7d: 358, sql_errs: 0, tx_errs: 0, sync_errs: 358 }], rowCount: 1 };
+      }
+      if (sql.includes('FROM error_logs')) {
+        return {
+          rows: [
+            {
+              id: 'ERR_RG_404',
+              context: 'worker/scheduled',
+              action: 'sync',
+              message: 'RG_API_HTTP_404 (/reservations/filter): Not Found',
+              stack: '',
+              meta: {},
+              created_at: new Date().toISOString()
+            }
+          ],
+          rowCount: 1
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    const scan = await runDatabaseHealthCenterScan(exec, makeSession(), {
+      section: 'database_health',
+      compareWithRg: false
+    });
+    const dbh = scan.sections.database_health;
+    assert.equal(dbh.status, 'healthy');
+    assert.equal(dbh.errorCounts.total24h, 358);
+    assert.equal(dbh.errorCounts.db24h, 0);
+    assert.equal(dbh.errorCounts.nonDb24h, 358);
+    assert.equal(dbh.recentDbErrors.length, 0);
+    assert.equal(dbh.statusReasons.length, 0);
+  } finally {
+    if (prevPoolMax === undefined) delete process.env.PG_POOL_MAX;
+    else process.env.PG_POOL_MAX = prevPoolMax;
+    resetPoolTelemetryForTesting();
+  }
+});
+
+test('6. Data Integrity cleanly separates 0-anomaly healthy state vs CRITICAL missingFromNeonCount > 5', async () => {
+  const execMissing = createMockExecutor(async (sql, params = []) => {
+    if (sql.includes('INSERT INTO health_center_runs')) return { rows: [], rowCount: 1 };
+    if (sql.includes('FROM health_center_runs')) return { rows: [], rowCount: 0 };
+    if (sql.includes('FROM settings')) {
+      return {
+        rows: [
+          { key: 'rg_api_token', value: 'valid_test_rg_token_123456' },
+          { key: 'rg_api_base_url', value: 'https://api.rentalgate.net/api' }
+        ],
+        rowCount: 2
+      };
+    }
+    if (sql.includes('reservations_cnt')) {
+      return { rows: [{ reservations_cnt: 1, customers_cnt: 1, extensions_cnt: 0, follow_ups_cnt: 0, problems_cnt: 0, notes_cnt: 0, active_notifs_cnt: 0 }], rowCount: 1 };
+    }
+    if (sql.includes('missing_id')) {
+      return { rows: [{ missing_id: 0, missing_phone: 0, missing_email: 0 }], rowCount: 1 };
+    }
+    if (sql.includes('SELECT id, source_reservation_id, reservation_number')) {
+      return {
+        rows: [{
+          id: 'R1', source_reservation_id: '500', reservation_number: 'RG-500',
+          reference_number: 'REF500', internal_status: 'active', original_status_code: 'ACTIVE',
+          original_status_ar: 'نشط', is_source_cancelled: false, is_source_rejected: false,
+          customer_name: 'A', customer_phone: '050', start_date: '2026-12-01', end_date: '2026-12-05',
+          car_name: 'Car', company_name: 'Co', extensions_count: 0
+        }],
+        rowCount: 1
+      };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+
+  const rgRows = Array.from({ length: 8 }, (_, idx) => ({
+    id: 500 + idx,
+    reservationNumber: `RG-${500 + idx}`,
+    referenceNumber: `REF${500 + idx}`,
+    status: 'ACTIVE',
+    customerName: 'A',
+    customerPhone: '0500000000',
+    fromDate: '2026-12-01',
+    toDate: '2026-12-05'
+  }));
+  const mockRgFetch = (async (input: any) => {
+    const u = String(input);
+    if (u.includes('reservations/filter')) {
+      return new Response(JSON.stringify({ content: rgRows, totalElements: rgRows.length, totalPages: 1, last: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ content: [], totalElements: 0, totalPages: 1, last: true }), { status: 200 });
+  }) as typeof fetch;
+
+  const scan = await runDatabaseHealthCenterScan(execMissing, makeSession(), {
+    section: 'data_integrity',
+    compareWithRg: true,
+    fetchFn: mockRgFetch
+  });
+  const di = scan.sections.data_integrity;
+  assert.equal(di.status, 'critical');
+  assert.equal(di.anomalies.missingFromNeonCount, 7);
+  assert.equal(di.rgComparison.missingFromNeonCount, 7);
+  assert.equal(di.checks.rgLiveComparison.status, 'critical');
+  assert.ok(di.statusReasons.some((r: any) => r.checkKey === 'missing_from_db' && r.summary.includes('RG=8 · DB=1')));
+});
+
+test('7. Frozen Rows Protection never sets protectedMode=true when actualTestPassed is null', async () => {
+  const execUnverified = createMockExecutor(async (sql, params = []) => {
+    if (sql.includes('INSERT INTO health_center_runs')) return { rows: [], rowCount: 1 };
+    if (sql.includes('FROM health_center_runs')) return { rows: [], rowCount: 0 };
+    if (sql.includes('FROM sync_worker_state') && sql.includes("id = 'primary'")) {
+      return { rows: [{ id: 'primary', status: 'running', is_syncing: false, auto_sync_enabled: true, consecutive_errors: 0 }], rowCount: 1 };
+    }
+    if (sql.includes('FROM sheets_mirror_outbox')) {
+      return {
+        rows: [{
+          sent_cnt: 10, pending_cnt: 0, processing_cnt: 0, retry_cnt: 0, retry_with_error_cnt: 0,
+          failed_cnt: 0, permanent_failed_cnt: 0, quarantined_bulk_cnt: 0,
+          missing_idempotency_cnt: 0, missing_idempotency_total_cnt: 0, stale_processing_cnt: 0,
+          failed_attempts_cnt: 0, total_cnt: 10
+        }],
+        rowCount: 1
+      };
+    }
+    return { rows: [], rowCount: 0 };
+  });
+
+  const scan = await runDatabaseHealthCenterScan(execUnverified, makeSession(), {
+    section: 'sync_health',
+    testLiveConnections: false
+  });
+  const fp = scan.sections.sync_health.outbox.frozenRowsProtection;
+  assert.equal(fp.actualTestPassed, null);
+  assert.equal(fp.protectedMode, false, 'Unverified frozen rows check must report protectedMode=false');
+  assert.equal(fp.deleteRowCallsBlocked, false);
+  assert.equal(fp.codeGuardOnly, true);
+  assert.equal(scan.sections.sync_health.checks.frozen_rows_protection.status, 'warning');
+});
+
+test('8. testOutboxSingleUpsert does not enqueue rows when GAS is unconfigured, and settings.js bundle includes diagnostic reasons & rgComparison', async () => {
+  let insertedOutbox = false;
+  const execNoGas = createMockExecutor(async (sql) => {
+    if (sql.includes('INSERT INTO sheets_mirror_outbox')) {
+      insertedOutbox = true;
+    }
+    return { rows: [], rowCount: 0 };
+  });
+  const res = await testOutboxSingleUpsert(execNoGas, { isolatedTest: true });
+  assert.equal(res.ok, false);
+  assert.equal(res.outboxStatus, 'not_configured');
+  assert.equal(insertedOutbox, false, 'Must NOT insert test rows into sheets_mirror_outbox when GAS is unconfigured');
+
+  const settingsSrc = fs.readFileSync(path.join(process.cwd(), 'assets/js/settings.js'), 'utf8');
+  assert.ok(settingsSrc.includes('statusReasons: diH.statusReasons || []'));
+  assert.ok(settingsSrc.includes('rgComparison: {'));
+  assert.ok(settingsSrc.includes('missingFromNeonCount:'));
+  assert.ok(settingsSrc.includes('Unverified (لم يُختبر)'));
+});
+

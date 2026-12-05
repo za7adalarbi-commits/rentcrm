@@ -4136,6 +4136,9 @@
       var scH = secs.schema_integrity || {};
       var diH = secs.data_integrity || {};
       var syH = secs.sync_health || {};
+      var dbPool = dbH.pool || {};
+      var rgCmp = diH.rgComparison || {};
+      var syOb = syH.outbox || {};
       var bundle = {
         generatedAt: new Date().toISOString(),
         overallStatus: rep && rep.hasScanned ? rep.overallStatus : 'unknown',
@@ -4143,13 +4146,31 @@
         errorDigest: (rep && rep.errorDigest) || { active: [], historical: [], resolved: [], counts: { active: 0, historical: 0, resolved: 0 } },
         databaseHealth: {
           status: dbH.status,
+          statusReasons: dbH.statusReasons || [],
+          recommendedAction: dbH.recommendedAction || '',
+          latencyMs: dbH.latencyMs || 0,
           probeError: dbH.probeError || '',
           queryErrors: dbH.queryErrors || [],
           lastConnectionError: dbH.lastConnectionError || null,
-          recentErrors: (dbH.recentErrors || []).slice(0, 15)
+          lastSqlError: dbH.lastSqlError || null,
+          errorCounts: dbH.errorCounts || {},
+          pool: {
+            totalCount: dbPool.totalCount || 0,
+            idleCount: dbPool.idleCount || 0,
+            waitingCount: dbPool.waitingCount || 0,
+            maxPoolSize: dbPool.maxPoolSize || 0,
+            poolUtilizationPct: dbPool.poolUtilizationPct || 0,
+            poolNearLimit: Boolean(dbPool.poolNearLimit),
+            poolExhausted: Boolean(dbPool.poolExhausted),
+            connectionAcquisitionTimeouts: dbPool.connectionAcquisitionTimeouts || 0,
+            sqlErrorsCount: dbPool.sqlErrorsCount || 0,
+            poolErrorsCount: dbPool.poolErrorsCount || 0
+          },
+          recentDbErrors: (dbH.recentDbErrors || dbH.recentErrors || []).slice(0, 15)
         },
         schemaIntegrity: {
           status: scH.status,
+          statusReasons: scH.statusReasons || [],
           queryErrors: scH.queryErrors || [],
           missingTables: scH.missingTables || [],
           missingColumns: scH.missingColumns || [],
@@ -4161,22 +4182,42 @@
         },
         dataIntegrity: {
           status: diH.status,
+          errorCount: diH.errorCount || 0,
+          statusReasons: diH.statusReasons || [],
+          recommendedAction: diH.recommendedAction || '',
+          checks: diH.checks || {},
           queryErrors: diH.queryErrors || [],
-          rgError: (diH.rgComparison && diH.rgComparison.error) || '',
+          rgError: rgCmp.error || '',
+          rgComparison: {
+            checkedLive: Boolean(rgCmp.checkedLive),
+            rgTotalCount: rgCmp.rgTotalCount !== undefined ? rgCmp.rgTotalCount : null,
+            neonTotalCount: rgCmp.neonTotalCount !== undefined ? rgCmp.neonTotalCount : null,
+            matchedCount: rgCmp.matchedCount !== undefined ? rgCmp.matchedCount : null,
+            missingFromNeonCount: rgCmp.missingFromNeonCount !== undefined ? rgCmp.missingFromNeonCount : null,
+            extraInNeonCount: rgCmp.extraInNeonCount !== undefined ? rgCmp.extraInNeonCount : null,
+            mismatchedFieldsCount: rgCmp.mismatchedFieldsCount !== undefined ? rgCmp.mismatchedFieldsCount : null,
+            incompleteEndpoints: rgCmp.incompleteEndpoints || [],
+            diffPreview: (rgCmp.diffPreview || []).slice(0, 10)
+          },
           anomalies: diH.anomalies || {}
         },
         syncHealth: {
           status: syH.status,
+          statusReasons: syH.statusReasons || [],
+          recommendedAction: syH.recommendedAction || '',
           queryErrors: syH.queryErrors || [],
           liveChecks: syH.liveChecks || null,
           tenPointSummary: syH.tenPointSummary || null,
           tenPointChecks: syH.tenPointChecks || [],
+          frozenRowsProtection: syOb.frozenRowsProtection || null,
+          directGasAuth: syOb.directGasAuth || null,
+          actualOutboxAuth: syOb.actualOutboxAuth || null,
           lastSuccessfulUpsert: syH.lastSuccessfulUpsert || null,
           deploySkewWarning: syH.deploySkewWarning || '',
           workerLastError: syH.worker ? syH.worker.lastError : '',
-          outboxCategoryBreakdown: (syH.outbox && syH.outbox.categoryBreakdown) || [],
-          outboxErrorBreakdown: (syH.outbox && syH.outbox.errorBreakdown) || [],
-          outboxRecentErrors: (syH.outbox && syH.outbox.recentErrors) || []
+          outboxCategoryBreakdown: syOb.categoryBreakdown || [],
+          outboxErrorBreakdown: syOb.errorBreakdown || [],
+          outboxRecentErrors: syOb.recentErrors || []
         }
       };
       return JSON.stringify(bundle, null, 2);
@@ -4360,7 +4401,9 @@
       var dbStats = dbH.databaseStats || {};
       var dbErrCounts = dbH.errorCounts || {};
       var slowQueries = Array.isArray(dbH.slowQueries) ? dbH.slowQueries : [];
-      var recentDbErrs = Array.isArray(dbH.recentErrors) ? dbH.recentErrors : [];
+      var recentDbErrs = Array.isArray(dbH.recentDbErrors)
+        ? dbH.recentDbErrors
+        : (Array.isArray(dbH.recentErrors) ? dbH.recentErrors : []);
 
       var missingTables = Array.isArray(scH.missingTables) ? scH.missingTables : [];
       var missingCols = Array.isArray(scH.missingColumns) ? scH.missingColumns : [];
@@ -4772,13 +4815,13 @@
                   var fp = syOutbox.frozenRowsProtection || {};
                   var rp = syOutbox.recoveryProgress || {};
                   var gr = syOutbox.lastSuccessfulGasReceipt || {};
-                  var fpModeLabel = fp.protectedMode ? 'Protected' : 'Unprotected';
+                  var fpModeLabel = fp.actualTestPassed === true ? 'Protected' : (fp.actualTestPassed === false ? 'Unprotected' : 'Unverified (لم يُختبر)');
                   var fpTestLabel = fp.actualTestPassed === true ? 'ناجح' : (fp.actualTestPassed === false ? 'فاشل' : 'لم يُختبر');
                   var fpErrCount = Number(fp.frozenRowsErrorCount !== undefined ? fp.frozenRowsErrorCount : (syOutbox.frozenRowsErrorCount || 0));
                   var fpText = fpModeLabel + ' · اختبار: ' + fpTestLabel + ' · أخطاء: ' + fpErrCount;
                   var fpCls = fp.actualTestPassed === false || (!fp.protectedMode && Number(syOutbox.frozenRowsErrorCount || 0) > 0)
                     ? 'is-danger'
-                    : (fp.protectedMode && fp.actualTestPassed === true ? 'is-success' : '');
+                    : (fp.protectedMode && fp.actualTestPassed === true ? 'is-success' : 'is-warning');
                   var missTot = Number(syOutbox.missingIdempotencyKeys || 0);
                   var missAct = Number(syOutbox.missingIdempotencyActive || 0);
                   var rpPct = Number(rp.completionPercent !== undefined ? rp.completionPercent : 0);

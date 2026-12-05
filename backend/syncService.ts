@@ -2906,7 +2906,11 @@ export async function callGasMirrorAction(
       callRes.statusCode === 401 ||
       callRes.statusCode === 403 ||
       callRes.redirectedToLogin ||
-      /UNAUTHORIZED|SYNC_API_SECRET|FORBIDDEN|INVALID_SECRET|غير صالح|غير متطابق/i.test(bodyMsg)
+      callRes.errorCode === 'GAS_AUTH_REQUIRED' ||
+      callRes.errorCode === 'UNAUTHORIZED' ||
+      callRes.parsed?.data?.authValid === false ||
+      callRes.parsed?.authValid === false ||
+      /UNAUTHORIZED|SYNC_API_SECRET|FORBIDDEN|INVALID_SECRET|GAS_AUTH_REQUIRED|غير صالح|غير متطابق/i.test(bodyMsg)
     );
     if (isAuthRejected || (callRes.httpOk && callRes.parsed?.success === true)) {
       await upsertSyncCheckpointSafe(
@@ -4486,17 +4490,17 @@ export async function testOutboxSingleUpsert(
   const isIsolated = opts.isolatedTest === true;
 
   const authCheck = await verifyGasMirrorAuth(safeExec, fetchFn);
-  if (authCheck.authValid === false) {
+  if (!authCheck.configured || authCheck.authValid === false) {
     return {
       ok: false,
       correlationId: authCheck.correlationId || correlationId,
       outboxId: '',
       reservationNumber: str(opts.reservationNumber || (isIsolated ? 'RG-HEALTH-TEST-1' : '')),
       entityId: str(opts.reservationId || (isIsolated ? 'RES_HEALTH_TEST_1' : '')),
-      outboxStatus: 'halted_auth',
+      outboxStatus: authCheck.configured ? 'halted_auth' : 'not_configured',
       sent: 0,
       failed: 0,
-      haltedByAuth: true,
+      haltedByAuth: authCheck.authValid === false,
       receiptVerified: false,
       isolatedTest: isIsolated,
       errorMessage: authCheck.message,
