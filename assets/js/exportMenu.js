@@ -76,10 +76,13 @@
     var btnSizeClass = cfg.small ? ' btn-sm' : '';
     var label = cfg.label || (isEn ? 'Export' : 'تصدير');
 
+    var canExcelStudio = canExcel && cfg.canExcelStudio !== false;
     var pdfTitle = isEn ? 'Export PDF' : 'تصدير PDF';
     var pdfHint = isEn ? 'Customize & preview before saving' : 'إعدادات ومعاينة قبل الحفظ';
     var excelTitle = isEn ? 'Export Excel' : 'تصدير Excel';
     var excelHint = isEn ? 'Branded .xlsx ready for filter & sort' : 'ملف .xlsx منسّق وجاهز للفرز';
+    var xlStudioTitle = isEn ? 'Excel Designer Studio' : 'استوديو تصميم Excel';
+    var xlStudioHint = isEn ? 'Customize palette, columns & preview' : 'تخصيص الألوان والأعمدة والمعاينة قبل التصدير';
 
     return '<div class="rg-export-menu-wrap' + esc(extraWrapClass) + '"' + (wrapId ? (' id="' + esc(wrapId) + '"') : '') + ' data-rg-export-menu="1">' +
       '<button type="button" class="btn btn-primary' + btnSizeClass + ' rg-export-trigger"' +
@@ -113,7 +116,16 @@
               '<span class="rg-export-item-title">' + esc(excelTitle) + '</span>' +
               '<span class="rg-export-item-sub">' + esc(excelHint) + '</span>' +
             '</span>' +
-          '</button>'
+          '</button>' +
+          (canExcelStudio ? (
+            '<button type="button" class="rg-export-item rg-export-opt-excel-studio" data-export-format="excel-studio" role="menuitem">' +
+              '<span class="rg-export-item-badge is-studio" aria-hidden="true">STUDIO</span>' +
+              '<span class="rg-export-item-text">' +
+                '<span class="rg-export-item-title">' + esc(xlStudioTitle) + '</span>' +
+                '<span class="rg-export-item-sub">' + esc(xlStudioHint) + '</span>' +
+              '</span>' +
+            '</button>'
+          ) : '')
         ) : '') +
       '</div>' +
     '</div>';
@@ -197,6 +209,24 @@
             if (opts.onError) opts.onError(err2, 'excel');
           } finally {
             trigger.disabled = prevDisabled;
+            trigger.removeAttribute('aria-busy');
+          }
+        } else if (fmt === 'excel-studio' && (typeof opts.onExcelStudio === 'function' || typeof opts.onExcel === 'function')) {
+          var prevDisabledStudio = trigger.disabled;
+          trigger.disabled = true;
+          trigger.setAttribute('aria-busy', 'true');
+          try {
+            if (typeof opts.onExcelStudio === 'function') {
+              await opts.onExcelStudio(trigger, itemBtn);
+            } else {
+              root.__RG_NEXT_EXCEL_AS_STUDIO = true;
+              await opts.onExcel(trigger, itemBtn);
+            }
+          } catch (err3) {
+            if (opts.onError) opts.onError(err3, 'excel-studio');
+          } finally {
+            root.__RG_NEXT_EXCEL_AS_STUDIO = false;
+            trigger.disabled = prevDisabledStudio;
             trigger.removeAttribute('aria-busy');
           }
         }

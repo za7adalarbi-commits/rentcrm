@@ -1410,7 +1410,9 @@
     host.classList.remove('hidden');
     host.innerHTML = active.map(function (a, idx) {
       var tone = (a.tone === 'danger' || a.tone === 'info' || a.tone === 'warning') ? a.tone : 'warning';
-      var toneIcon = tone === 'danger' ? '🚨' : (tone === 'info' ? 'ℹ️' : '📢');
+      var toneIcon = tone === 'danger'
+        ? renderUiSvgIcon('alert-triangle', 16)
+        : (tone === 'info' ? renderUiSvgIcon('info', 16) : renderUiSvgIcon('megaphone', 16));
       return '<div class="rg-shift-banner is-' + escapeHtml(tone) + '" data-ann-id="' + escapeHtml(a.id) + '" role="region" aria-label="' + (isEn ? 'Shift Announcement' : 'تعميم الوردية') + '">' +
         '<div class="rg-shift-banner-main">' +
           '<span class="rg-shift-banner-icon" aria-hidden="true">' + toneIcon + '</span>' +
@@ -1653,7 +1655,7 @@
     host.innerHTML =
       '<div class="rg-offline-bar ' + (offline ? 'is-offline' : 'is-pending') + '" role="status">' +
         '<div class="rg-offline-bar-main">' +
-          '<span aria-hidden="true">' + (offline ? '📡' : '🔄') + '</span>' +
+          '<span aria-hidden="true" style="display:inline-flex;align-items:center;">' + (offline ? renderUiSvgIcon('wifi-off', 16) : renderUiSvgIcon('refresh', 16)) + '</span>' +
           '<span>' + (offline
             ? (isEn ? 'Offline Mode — Cached reservations available; changes are queued automatically.' : 'وضع عدم الاتصال — يمكنك استعراض الحجوزات المخبأة وحفظ التعديلات في طابور المزامنة تلقائياً.')
             : (isEn ? ('Connection restored — ' + count + ' queued change(s) ready to sync.') : ('تمت استعادة الاتصال — لديك ' + count + ' عملية محفوظة بانتظار المزامنة.'))) +
@@ -2026,7 +2028,7 @@
     bar.innerHTML =
       '<div class="rg-call-wrapup-head">' +
         '<div class="rg-call-wrapup-meta">' +
-          '<span class="rg-call-wrapup-badge">📞 ' + (isEn ? 'Call Active' : 'أثناء / بعد المكالمة') + '</span>' +
+          '<span class="rg-call-wrapup-badge" style="display:inline-flex;align-items:center;gap:5px;">' + renderUiSvgIcon('phone', 13) + '<span>' + (isEn ? 'Call Active' : 'أثناء / بعد المكالمة') + '</span></span>' +
           '<strong>' + escapeHtml(callInfo.customerName || '-') + '</strong>' +
           '<span class="mono">#' + escapeHtml(callInfo.reservationNumber || callInfo.reservationId) + '</span>' +
           (callInfo.phone ? ('<span class="mono" dir="ltr">' + escapeHtml(callInfo.phone) + '</span>') : '') +
@@ -2212,7 +2214,7 @@
       nav_settings: 'الإعدادات',
       nav_group_ops: 'العمليات الرئيسية',
       nav_group_admin: 'التحليلات والإدارة',
-      topbar_search_placeholder: 'بحث سريع برقم الحجز، العميل، الهوية، الجوال، الشركة أو السيارة...',
+      topbar_search_placeholder: 'بحث برقم الحجز...',
       dash_welcome: 'مرحباً بعودتك، ',
       dash_sub_ops: 'ملخص الأداء التشغيلي ومتابعات الحجوزات الفورية',
       recent_activity: 'أحدث النشاطات',
@@ -2297,7 +2299,7 @@
       nav_settings: 'Settings & Sync',
       nav_group_ops: 'Core Operations',
       nav_group_admin: 'Analytics & Admin',
-      topbar_search_placeholder: 'Quick search booking #, customer, ID, phone, company, car...',
+      topbar_search_placeholder: 'Search booking #...',
       dash_welcome: 'Welcome back, ',
       dash_sub_ops: 'Real-time CRM operations & reservation pipeline overview',
       recent_activity: 'Recent Activity',
@@ -2405,16 +2407,21 @@
       stack.removeChild(stack.firstChild);
     }
     var el = document.createElement('div');
-    el.className = 'toast-item';
-    if (isError) {
-      el.style.borderColor = 'var(--status-danger-border)';
-      el.style.color = 'var(--status-danger-text)';
-    }
-    el.textContent = message;
+    el.className = 'toast-item ' + (isError ? 'is-error' : 'is-success');
+    el.setAttribute('role', isError ? 'alert' : 'status');
+    var iconWrap = document.createElement('span');
+    iconWrap.className = 'toast-icon';
+    iconWrap.setAttribute('aria-hidden', 'true');
+    iconWrap.innerHTML = isError ? renderUiSvgIcon('alert-circle', 16) : renderUiSvgIcon('check-circle', 16);
+    var msgEl = document.createElement('span');
+    msgEl.className = 'toast-msg';
+    msgEl.textContent = String(message || '');
+    el.appendChild(iconWrap);
+    el.appendChild(msgEl);
     stack.appendChild(el);
     setTimeout(function () {
       if (el.parentNode) el.parentNode.removeChild(el);
-    }, 2600);
+    }, 2900);
   }
 
   var notifUiEpoch = 0;
@@ -3093,16 +3100,79 @@
     var items = (res.data && res.data.items) || [];
     var totalLogs = Number((res.data && res.data.total != null) ? res.data.total : items.length);
     var totalLogPages = Math.max(1, Math.ceil(totalLogs / actState.pageSize));
+    var filterQuery = String(actState.query || '').trim();
+    var filterAction = String(actState.actionType || '').trim();
+    var actionTypes = Array.from(new Set(items.map(function (l) { return String(l.actionType || '').trim(); }).filter(Boolean)));
+    var filteredItems = items.filter(function (l) {
+      if (filterAction && String(l.actionType || '') !== filterAction) return false;
+      if (!filterQuery) return true;
+      var qLower = filterQuery.toLowerCase();
+      var hay = [l.userName, l.actionType, l.entityType, l.entityId, l.details].join(' ').toLowerCase();
+      return hay.indexOf(qLower) !== -1;
+    });
+
+    var totalDiffEvents = filteredItems.filter(function (l) { return Array.isArray(l.changes) && l.changes.length > 0; }).length;
+    var uniqueUsersCount = Array.from(new Set(filteredItems.map(function (l) { return String(l.userName || '').trim(); }).filter(Boolean))).length;
+
     container.innerHTML =
-      '<div class="surface-card">' +
-        '<div class="section-header"><div><h2 class="section-title">' + ctx.t('nav_activity') + '</h2><p class="section-subtitle">سجل غير قابل للتعديل أو الحذف لجميع عمليات النظام مع مقارنة القيم قبل وبعد التعديل.</p></div></div>' +
-        (items.length === 0
-          ? '<div class="empty-state">لا توجد نشاطات مسجلة.</div>'
+      '<div class="surface-card rg-stagger-in" style="display:flex;flex-direction:column;gap:14px;">' +
+        '<div class="section-header">' +
+          '<div>' +
+            '<h2 class="section-title">' + ctx.t('nav_activity') + '</h2>' +
+            '<p class="section-subtitle">' + (isEn ? 'Immutable audit trail across all CRM operations with before/after field diffs.' : 'سجل غير قابل للتعديل أو الحذف لجميع عمليات النظام مع مقارنة القيم قبل وبعد التعديل.') + '</p>' +
+          '</div>' +
+          '<span class="status-tag status-info">' + (isEn ? 'Audit Protected' : 'سجل موثق') + '</span>' +
+        '</div>' +
+        '<div class="rg-activity-summary-strip">' +
+          '<div class="rg-activity-stat-pill"><span class="lbl">' + (isEn ? 'Total Records' : 'إجمالي السجلات') + '</span><strong class="val tabular-nums">' + totalLogs + '</strong></div>' +
+          '<div class="rg-activity-stat-pill"><span class="lbl">' + (isEn ? 'Displayed Events' : 'الأحداث المعروضة') + '</span><strong class="val tabular-nums">' + filteredItems.length + '</strong></div>' +
+          '<div class="rg-activity-stat-pill"><span class="lbl">' + (isEn ? 'Active Operators' : 'الموظفون النشطون') + '</span><strong class="val tabular-nums">' + uniqueUsersCount + '</strong></div>' +
+          '<div class="rg-activity-stat-pill"><span class="lbl">' + (isEn ? 'Field Diff Audits' : 'عمليات مقارنة الحقول') + '</span><strong class="val tabular-nums">' + totalDiffEvents + '</strong></div>' +
+        '</div>' +
+        '<div class="rg-filter-toolbar-shell">' +
+          '<div class="rg-filter-primary-row">' +
+            '<div class="rg-res-search-field rg-filter-search-main">' +
+              '<span class="rg-res-search-icon" aria-hidden="true">' + renderUiSvgIcon('search', 15) + '</span>' +
+              '<input type="search" class="input" id="act-filter-input" value="' + escapeHtml(filterQuery) + '" placeholder="' + (isEn ? 'Filter current page by user, entity, or details...' : 'تصفية الصفحة الحالية بالمستخدم أو العنصر أو التفاصيل...') + '">' +
+            '</div>' +
+            (actionTypes.length > 0
+              ? ('<select class="select rg-filter-inline-select" id="act-action-select" aria-label="' + (isEn ? 'Operation Type' : 'نوع العملية') + '">' +
+                  '<option value="">' + (isEn ? 'All Operations' : 'جميع أنواع العمليات') + '</option>' +
+                  actionTypes.map(function (at) {
+                    return '<option value="' + escapeHtml(at) + '"' + (filterAction === at ? ' selected' : '') + '>' + escapeHtml(at) + '</option>';
+                  }).join('') +
+                '</select>')
+              : '') +
+            ((filterQuery || filterAction)
+              ? '<button type="button" class="btn btn-sm" id="act-filter-clear">' + (isEn ? 'Reset' : 'إعادة ضبط') + '</button>'
+              : '') +
+          '</div>' +
+        '</div>' +
+        (filteredItems.length === 0
+          ? ('<div class="rg-empty-state is-compact">' +
+               '<div class="rg-empty-icon" aria-hidden="true">' + renderUiSvgIcon('activity', 22) + '</div>' +
+               '<h3 class="rg-empty-title">' + (isEn ? 'No matching activity records found' : 'لا توجد نشاطات مطابقة للبحث') + '</h3>' +
+               '<p class="rg-empty-desc">' + (isEn ? 'Try clearing the operation filter or searching for another user or reservation ID.' : 'جرّب مسح فلتر نوع العملية أو البحث باسم موظف أو رقم حجز آخر.') + '</p>' +
+             '</div>')
           : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-              '<th>المستخدم</th><th>نوع العملية</th><th>العنصر المرتبط</th><th>التفاصيل والفروقات (قبل ← بعد)</th><th>التاريخ</th><th>الوقت</th>' +
+              '<th>' + (isEn ? 'User' : 'المستخدم') + '</th>' +
+              '<th>' + (isEn ? 'Operation' : 'نوع العملية') + '</th>' +
+              '<th>' + (isEn ? 'Entity' : 'العنصر المرتبط') + '</th>' +
+              '<th>' + (isEn ? 'Details & Diffs (Before -> After)' : 'التفاصيل والفروقات (قبل ← بعد)') + '</th>' +
+              '<th>' + (isEn ? 'Date' : 'التاريخ') + '</th>' +
+              '<th>' + (isEn ? 'Time' : 'الوقت') + '</th>' +
             '</tr></thead><tbody>' +
-              items.map(function (l) {
+              filteredItems.map(function (l) {
                 var changes = Array.isArray(l.changes) ? l.changes : [];
+                var actLower = String(l.actionType || '').toLowerCase();
+                var actBadgeCls = actLower.indexOf('حذف') !== -1 || actLower.indexOf('delete') !== -1 || actLower.indexOf('إلغاء') !== -1
+                  ? 'status-danger'
+                  : (actLower.indexOf('تسجيل') !== -1 || actLower.indexOf('login') !== -1 || actLower.indexOf('إنشاء') !== -1 || actLower.indexOf('create') !== -1
+                    ? 'status-ok'
+                    : (actLower.indexOf('إسناد') !== -1 || actLower.indexOf('assign') !== -1 || actLower.indexOf('تعديل') !== -1 || actLower.indexOf('update') !== -1
+                      ? 'status-warn'
+                      : 'status-info'));
+                var uInitial = String(l.userName || '؟').trim().charAt(0) || '؟';
                 var diffsHtml = changes.length > 0
                   ? ('<div class="rg-audit-diffs">' +
                       changes.map(function (ch) {
@@ -3116,9 +3186,9 @@
                     '</div>')
                   : '';
                 return '<tr>' +
-                  '<td><strong>' + escapeHtml(l.userName) + '</strong></td>' +
-                  '<td><span class="status-tag status-info">' + escapeHtml(l.actionType) + '</span></td>' +
-                  '<td class="mono">' + escapeHtml(l.entityType ? l.entityType + ': ' + l.entityId : '-') + '</td>' +
+                  '<td><div style="display:flex;align-items:center;gap:8px;"><span class="rg-avatar-xs" aria-hidden="true">' + escapeHtml(uInitial) + '</span><strong>' + escapeHtml(l.userName) + '</strong></div></td>' +
+                  '<td><span class="status-tag ' + actBadgeCls + '">' + escapeHtml(l.actionType) + '</span></td>' +
+                  '<td class="mono tabular-nums">' + escapeHtml(l.entityType ? l.entityType + ': ' + l.entityId : '-') + '</td>' +
                   '<td><div>' + escapeHtml(l.details || '-') + '</div>' + diffsHtml + '</td>' +
                   '<td class="mono tabular-nums" style="white-space:nowrap;">' + escapeHtml(root.RGCrmCore && root.RGCrmCore.formatDisplayDate ? root.RGCrmCore.formatDisplayDate(l.logDate) : l.logDate) + '</td>' +
                   '<td class="mono tabular-nums" style="white-space:nowrap;">' + escapeHtml(ctx.formatTime ? ctx.formatTime(l.logTime) : l.logTime) + '</td>' +
@@ -3129,10 +3199,10 @@
           ? root.RGCrmCore.renderResultsCounterHtml({
               id: 'act-results-counter',
               total: totalLogs,
-              displayedCount: items.length,
+              displayedCount: filteredItems.length,
               page: actState.page,
               pageSize: actState.pageSize,
-              isFiltered: false,
+              isFiltered: Boolean(filterQuery || filterAction),
               lang: ctx && ctx.lang,
               entityLabelAr: 'سجل',
               entityLabelEn: 'logs'
@@ -3140,7 +3210,7 @@
           : '') +
         (totalLogPages > 1
           ? '<div class="pagination-bar" style="margin-top:8px;">' +
-              '<span class="meta-inline">' + (isEn ? 'Page ' : 'صفحة ') + actState.page + (isEn ? ' of ' : ' من ') + totalLogPages + '</span>' +
+              '<span class="meta-inline tabular-nums">' + (isEn ? 'Page ' : 'صفحة ') + actState.page + (isEn ? ' of ' : ' من ') + totalLogPages + '</span>' +
               '<div style="display:flex;gap:8px;">' +
                 '<button type="button" class="btn btn-sm" id="act-prev-page"' + (actState.page <= 1 ? ' disabled' : '') + '>' + (isEn ? 'Previous' : 'السابق') + '</button>' +
                 '<button type="button" class="btn btn-sm" id="act-next-page"' + (actState.page >= totalLogPages ? ' disabled' : '') + '>' + (isEn ? 'Next' : 'التالي') + '</button>' +
@@ -3149,6 +3219,37 @@
           : '') +
       '</div>';
 
+    var actFilterInput = container.querySelector('#act-filter-input');
+    if (actFilterInput) {
+      actFilterInput.addEventListener('input', function () {
+        actState.query = actFilterInput.value;
+        var pos = actFilterInput.selectionStart;
+        renderActivityLog(container, ctx).then(function () {
+          var nextIn = container.querySelector('#act-filter-input');
+          if (nextIn) {
+            nextIn.focus();
+            if (typeof pos === 'number' && typeof nextIn.setSelectionRange === 'function') {
+              try { nextIn.setSelectionRange(pos, pos); } catch (_eSel) {}
+            }
+          }
+        });
+      });
+    }
+    var actActionSel = container.querySelector('#act-action-select');
+    if (actActionSel) {
+      actActionSel.addEventListener('change', function () {
+        actState.actionType = actActionSel.value;
+        renderActivityLog(container, ctx);
+      });
+    }
+    var actClearBtn = container.querySelector('#act-filter-clear');
+    if (actClearBtn) {
+      actClearBtn.addEventListener('click', function () {
+        actState.query = '';
+        actState.actionType = '';
+        renderActivityLog(container, ctx);
+      });
+    }
     var actPrev = container.querySelector('#act-prev-page');
     if (actPrev) {
       actPrev.addEventListener('click', function () {
@@ -3393,6 +3494,33 @@
 
   function renderIcon(pathData) {
     return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + pathData + '"/></svg>';
+  }
+
+  function renderUiSvgIcon(name, size) {
+    var s = Number(size || 16);
+    var body = '';
+    if (name === 'alert-triangle') {
+      body = '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>';
+    } else if (name === 'info') {
+      body = '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>';
+    } else if (name === 'megaphone') {
+      body = '<path d="M3 11l18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>';
+    } else if (name === 'wifi-off') {
+      body = '<line x1="2" y1="2" x2="22" y2="22"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M2 8.82a15 15 0 0 1 4.17-2.65"/><path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"/><path d="M16.85 11.25a10 10 0 0 1 2.22 1.68"/><path d="M5 13a10 10 0 0 1 5.24-2.76"/><line x1="12" y1="20" x2="12.01" y2="20"/>';
+    } else if (name === 'refresh') {
+      body = '<path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>';
+    } else if (name === 'phone') {
+      body = '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>';
+    } else if (name === 'check-circle') {
+      body = '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>';
+    } else if (name === 'alert-circle') {
+      body = '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>';
+    } else if (name === 'search') {
+      body = '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>';
+    } else {
+      body = '<circle cx="12" cy="12" r="9"/>';
+    }
+    return '<svg width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
   }
 
   function buildLoadingSkeletonHtml(title, routeId) {
@@ -3696,10 +3824,32 @@
     var navItem = NAV_ITEMS.find(function (n) { return n.id === state.route; }) || NAV_ITEMS[0];
     var routeTitle = t(navItem.key);
     if (heading) heading.textContent = routeTitle;
+    var breadcrumbEl = document.getElementById('topbar-breadcrumb');
+    if (breadcrumbEl) {
+      var groupKey = navItem.group === 'admin' ? 'nav_group_admin' : 'nav_group_ops';
+      breadcrumbEl.innerHTML =
+        '<span>Rental Gate</span>' +
+        '<span class="rg-breadcrumb-sep" aria-hidden="true">/</span>' +
+        '<span>' + escapeHtml(t(groupKey)) + '</span>' +
+        '<span class="rg-breadcrumb-sep" aria-hidden="true">/</span>' +
+        '<span class="rg-breadcrumb-current">' + escapeHtml(routeTitle) + '</span>';
+    }
 
     document.querySelectorAll('.nav-item').forEach(function (el) {
-      el.classList.toggle('active', el.getAttribute('data-route') === state.route);
+      var isCur = el.getAttribute('data-route') === state.route;
+      el.classList.toggle('active', isCur);
+      if (isCur) el.setAttribute('aria-current', 'page');
+      else el.removeAttribute('aria-current');
     });
+    var curResSubMode = (state.reservations && state.reservations.viewMode) ? state.reservations.viewMode : 'all';
+    document.querySelectorAll('.rg-nav-subitem[data-res-submode]').forEach(function (subEl) {
+      var subMatch = state.route === 'reservations' && subEl.getAttribute('data-res-submode') === curResSubMode;
+      subEl.classList.toggle('is-active', subMatch);
+    });
+
+    container.classList.remove('is-entering');
+    void container.offsetWidth;
+    container.classList.add('is-entering');
 
     var slot = document.createElement('div');
     slot.className = 'route-view';
@@ -3780,27 +3930,174 @@
     });
   }
 
+  function isResSubmenuExpanded() {
+    try {
+      var saved = sessionStorage.getItem('rg_res_submenu_open');
+      if (saved === '1') return true;
+      if (saved === '0') return false;
+    } catch (_err) {}
+    return state.route === 'reservations';
+  }
+
+  function setResSubmenuExpanded(open) {
+    try {
+      sessionStorage.setItem('rg_res_submenu_open', open ? '1' : '0');
+    } catch (_err) {}
+  }
+
+  function renderPixelCompanionSvg() {
+    return '<svg class="rg-pixel-emblem-svg" width="16" height="16" viewBox="0 0 12 12" fill="none" aria-hidden="true">' +
+      '<rect x="1" y="1" width="3" height="3" rx="0.5" fill="#FFFFFF"/>' +
+      '<rect x="5" y="1" width="2" height="3" rx="0.5" fill="rgba(255,255,255,0.65)"/>' +
+      '<rect x="8" y="1" width="3" height="3" rx="0.5" fill="#FFFFFF"/>' +
+      '<rect x="1" y="5" width="3" height="2" rx="0.5" fill="rgba(255,255,255,0.65)"/>' +
+      '<rect x="5" y="5" width="2" height="2" rx="0.5" fill="#FFFFFF"/>' +
+      '<rect x="8" y="5" width="3" height="2" rx="0.5" fill="rgba(255,255,255,0.85)"/>' +
+      '<rect x="1" y="8" width="3" height="3" rx="0.5" fill="#FFFFFF"/>' +
+      '<rect x="5" y="8" width="2" height="3" rx="0.5" fill="#FFFFFF"/>' +
+      '<rect x="8" y="8" width="3" height="3" rx="0.5" fill="rgba(255,255,255,0.55)"/>' +
+    '</svg>';
+  }
+
+  function renderPixelMatrixPip() {
+    return '<span class="nav-pixel-pip" aria-hidden="true"><i></i><i></i><i></i><i></i></span>';
+  }
+
+  function renderPixelDivider() {
+    return '<span class="rg-pixel-divider" aria-hidden="true"><span></span><span></span><span></span><span></span></span>';
+  }
+
+  function getSidebarIntelSvg(actionType) {
+    if (actionType === 'command-palette') {
+      return renderIcon('M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z');
+    }
+    if (actionType === 'expiry-radar') {
+      return renderIcon('M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 6v4l3 3');
+    }
+    if (actionType === 'id-lookup') {
+      return renderIcon('M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12zm11 17l-4.35-4.35');
+    }
+    return renderIcon('M12 2l2.4 7.4H22l-6 4.4 2.3 7.2L12 16.6 5.7 21l2.3-7.2-6-4.4h7.6z');
+  }
+
   function buildSidebarNavInnerHtml(user) {
     var ordered = getOrderedNavItemsForUser(user, false);
+    var seenAdminGroup = false;
+    var isCustomOrder = ordered.some(function (it) {
+      if (it.group === 'admin') {
+        seenAdminGroup = true;
+        return false;
+      }
+      return seenAdminGroup;
+    });
     var isEn = state.prefs.lang === 'en';
     var custLabel = isEn ? 'Organize Screens' : 'ترتيب وإخفاء الشاشات';
-    return '<div class="nav-group-label">' + (isEn ? 'Screens' : 'الشاشات') + '</div>' +
-      ordered.map(function (item) {
-        var lbl = t(item.key);
-        return '<button type="button" class="nav-item' + (item.id === state.route ? ' active' : '') + '" data-route="' + item.id + '" title="' + lbl + '" aria-label="' + lbl + '" data-tooltip="' + lbl + '">' +
-          '<span class="nav-icon">' + renderIcon(item.icon) + '</span>' +
-          '<span class="nav-label">' + lbl + '</span>' +
+    var curResMode = (state.reservations && state.reservations.viewMode) ? state.reservations.viewMode : 'all';
+    var canToday = !root.RGCrmCore || !root.RGCrmCore.canUserViewSubSection || root.RGCrmCore.canUserViewSubSection(user, 'sub_view_today_tab');
+    var canRadar = !root.RGCrmCore || !root.RGCrmCore.canUserViewSubSection || root.RGCrmCore.canUserViewSubSection(user, 'sub_view_radar_tab');
+    var hasSubItems = canToday || canRadar;
+    var subOpen = isResSubmenuExpanded();
+
+    function renderNavBtn(item) {
+      var lbl = t(item.key);
+      var isAct = item.id === state.route;
+      if (item.id === 'reservations' && hasSubItems) {
+        var subTitle = isEn ? 'Reservations views' : 'طرق عرض الحجوزات';
+        var allLbl = isEn ? 'All Reservations' : 'كل الحجوزات';
+        var todayLbl = isEn ? 'Today Pickups & Returns' : 'تسليمات واسترجاعات اليوم';
+        var radarLbl = isEn ? '24h Expiry Radar' : 'رادار انتهاء 24 ساعة';
+        return '<div class="rg-nav-item-group">' +
+          '<div class="rg-nav-item-row">' +
+            '<button type="button" class="nav-item' + (isAct ? ' active' : '') + '" data-route="' + item.id + '" title="' + lbl + '" aria-label="' + lbl + '" data-tooltip="' + lbl + '"' + (isAct ? ' aria-current="page"' : '') + '>' +
+              '<span class="nav-icon">' + renderIcon(item.icon) + '</span>' +
+              '<span class="nav-label">' + lbl + '</span>' +
+              renderPixelMatrixPip() +
+            '</button>' +
+            '<button type="button" class="rg-nav-submenu-toggle" id="rg-res-submenu-toggle" aria-expanded="' + (subOpen ? 'true' : 'false') + '" aria-controls="rg-res-submenu" title="' + subTitle + '" aria-label="' + subTitle + '">' +
+              '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>' +
+            '</button>' +
+          '</div>' +
+          '<div class="rg-nav-submenu' + (subOpen ? ' is-open' : '') + '" id="rg-res-submenu">' +
+            '<div class="rg-nav-submenu-inner">' +
+              '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'all' ? ' is-active' : '') + '" data-res-submode="all"><span>' + allLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' +
+              (canToday ? '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'today' ? ' is-active' : '') + '" data-res-submode="today"><span>' + todayLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' : '') +
+              (canRadar ? '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'radar' ? ' is-active' : '') + '" data-res-submode="radar"><span>' + radarLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' : '') +
+            '</div>' +
+          '</div>' +
+        '</div>';
+      }
+      return '<button type="button" class="nav-item' + (isAct ? ' active' : '') + '" data-route="' + item.id + '" title="' + lbl + '" aria-label="' + lbl + '" data-tooltip="' + lbl + '"' + (isAct ? ' aria-current="page"' : '') + '>' +
+        '<span class="nav-icon">' + renderIcon(item.icon) + '</span>' +
+        '<span class="nav-label">' + lbl + '</span>' +
+        renderPixelMatrixPip() +
+      '</button>';
+    }
+
+    var bodyHtml = '';
+    if (!isCustomOrder) {
+      var opsItems = ordered.filter(function (it) { return it.group !== 'admin'; });
+      var adminItems = ordered.filter(function (it) { return it.group === 'admin'; });
+      if (opsItems.length > 0) {
+        bodyHtml += '<div class="nav-group-label"><span>' + t('nav_group_ops') + '</span>' + renderPixelDivider() + '</div>' + opsItems.map(renderNavBtn).join('');
+      }
+      if (adminItems.length > 0) {
+        bodyHtml += '<div class="nav-group-label"><span>' + t('nav_group_admin') + '</span>' + renderPixelDivider() + '</div>' + adminItems.map(renderNavBtn).join('');
+      }
+    } else {
+      bodyHtml = '<div class="nav-group-label"><span>' + (isEn ? 'Screens' : 'الشاشات') + '</span>' + renderPixelDivider() + '</div>' + ordered.map(renderNavBtn).join('');
+    }
+
+    var intelCatalog = (root.RGCrmStudioCore && Array.isArray(root.RGCrmStudioCore.SIDEBAR_INTELLIGENCE_ITEMS))
+      ? root.RGCrmStudioCore.SIDEBAR_INTELLIGENCE_ITEMS
+      : [];
+    var intelHtml = '';
+    if (intelCatalog.length > 0) {
+      var canViewId = Boolean(root.RGInactive) && (!root.RGCrmCore || ((!root.RGCrmCore.canUserViewCustomerId || root.RGCrmCore.canUserViewCustomerId(user)) && (!root.RGCrmCore.canUserUseActionButton || root.RGCrmCore.canUserUseActionButton(user, 'act_customer_id_lookup'))));
+      var intelRows = intelCatalog.filter(function (it) {
+        if (it.available === false) return false;
+        if (it.actionType === 'expiry-radar' && !canRadar) return false;
+        if (it.actionType === 'id-lookup' && !canViewId) return false;
+        return true;
+      }).map(function (it) {
+        var lbl = isEn ? it.labelEn : it.labelAr;
+        var badge = isEn ? it.badgeEn : it.badgeAr;
+        return '<button type="button" class="rg-pixel-ai-item" data-intel-action="' + escapeHtml(it.actionType) + '" data-intel-id="' + escapeHtml(it.id) + '" data-tooltip="' + escapeHtml(lbl) + '" title="' + escapeHtml(lbl) + '">' +
+          '<span class="rg-pixel-ai-item-main">' +
+            '<span class="nav-icon" style="width:15px;height:15px;">' + getSidebarIntelSvg(it.actionType) + '</span>' +
+            '<span class="rg-pixel-ai-item-label">' + escapeHtml(lbl) + '</span>' +
+          '</span>' +
+          '<span class="rg-pixel-ai-badge">' + escapeHtml(badge) + '</span>' +
         '</button>';
-      }).join('') +
+      }).join('');
+
+      if (intelRows) {
+        intelHtml =
+          '<div class="rg-pixel-ai-panel" aria-label="' + (isEn ? 'Quick Access' : 'اختصارات العمليات') + '">' +
+            '<div class="rg-pixel-ai-head">' +
+              '<span class="rg-pixel-emblem-box">' + renderPixelCompanionSvg() + '</span>' +
+              '<div class="rg-pixel-ai-head-text">' +
+                '<div class="rg-pixel-ai-title">' + (isEn ? 'Quick Access' : 'اختصارات العمليات') + '</div>' +
+                '<div class="rg-pixel-ai-sub">' + (isEn ? 'Direct CRM Tools' : 'وصول مباشر للأدوات') + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="rg-pixel-ai-list">' + intelRows + '</div>' +
+          '</div>';
+      }
+    }
+
+    return bodyHtml +
       '<button type="button" class="nav-item nav-customize-btn" id="sidebar-customize-screens-btn" title="' + custLabel + '" aria-label="' + custLabel + '" data-tooltip="' + custLabel + '">' +
         '<span class="nav-icon">' + renderIcon('M4 6h16M4 12h10M4 18h16M19 10v6M16 13h6') + '</span>' +
         '<span class="nav-label">' + custLabel + '</span>' +
-      '</button>';
+        renderPixelMatrixPip() +
+      '</button>' +
+      intelHtml;
   }
 
   function bindSidebarNavEvents(user) {
     var overlay = document.getElementById('sidebar-overlay');
     var sidebar = document.getElementById('app-sidebar');
+    var isEn = state.prefs.lang === 'en';
     document.querySelectorAll('.sidebar-nav .nav-item[data-route]').forEach(function (btn) {
       btn.addEventListener('pointerenter', function () {
         prefetchRouteData(btn.getAttribute('data-route'));
@@ -3817,6 +4114,57 @@
           state.route = targetRoute;
           renderRoute();
         });
+      });
+    });
+
+    var subToggle = document.getElementById('rg-res-submenu-toggle');
+    var subDrawer = document.getElementById('rg-res-submenu');
+    if (subToggle && subDrawer) {
+      subToggle.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var nextOpen = !subDrawer.classList.contains('is-open');
+        subDrawer.classList.toggle('is-open', nextOpen);
+        subToggle.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+        setResSubmenuExpanded(nextOpen);
+      });
+    }
+
+    document.querySelectorAll('.rg-nav-subitem[data-res-submode]').forEach(function (subBtn) {
+      subBtn.addEventListener('click', function () {
+        var mode = subBtn.getAttribute('data-res-submode') || 'all';
+        if (sidebar) sidebar.classList.remove('mobile-open');
+        if (overlay) overlay.classList.remove('active');
+        requestCloseWithGuard(function () {
+          state.reservations = Object.assign({}, state.reservations || {}, { viewMode: mode, page: 1 });
+          saveRouteFilters();
+          state.route = 'reservations';
+          renderRoute();
+        });
+      });
+    });
+
+    document.querySelectorAll('.rg-pixel-ai-item[data-intel-action]').forEach(function (intelBtn) {
+      intelBtn.addEventListener('click', function () {
+        var act = intelBtn.getAttribute('data-intel-action');
+        if (sidebar) sidebar.classList.remove('mobile-open');
+        if (overlay) overlay.classList.remove('active');
+        if (act === 'command-palette') {
+          openCommandPalette();
+          return;
+        }
+        if (act === 'expiry-radar') {
+          requestCloseWithGuard(function () {
+            state.reservations = Object.assign({}, state.reservations || {}, { viewMode: 'radar', page: 1 });
+            saveRouteFilters();
+            state.route = 'reservations';
+            renderRoute();
+          });
+          return;
+        }
+        if (act === 'id-lookup' && root.RGInactive && typeof root.RGInactive.openNationalIdLookupModal === 'function') {
+          root.RGInactive.openNationalIdLookupModal(buildAppCtx(), '');
+        }
       });
     });
 
@@ -4746,10 +5094,10 @@
               '<img src="' + assetUrl('assets/images/logo.png') + '" alt="Rental Gate">' +
               '<div class="sidebar-brand-text">' +
                 '<div class="sidebar-brand-title">RENTAL GATE</div>' +
-                '<div class="sidebar-brand-sub">ROYAL RED CRM</div>' +
+                '<div class="sidebar-brand-sub">V63 BURGUNDY CRM</div>' +
               '</div>' +
             '</a>' +
-            '<button type="button" class="sidebar-collapse-btn rg-ui-sidebar-collapse" id="sidebar-collapse-btn" aria-label="طي القائمة" title="طي / توسيع القائمة">' +
+            '<button type="button" class="sidebar-collapse-btn rg-ui-sidebar-collapse" id="sidebar-collapse-btn" aria-label="' + (isEn ? 'Toggle sidebar' : 'طي / توسيع القائمة') + '" aria-expanded="' + (!state.prefs.sidebarCollapsed ? 'true' : 'false') + '" title="' + (isEn ? 'Toggle sidebar' : 'طي / توسيع القائمة') + '">' +
               renderIcon('M4 6h16M4 12h16M4 18h16') +
             '</button>' +
           '</div>' +
@@ -4773,28 +5121,34 @@
           '<header class="topbar">' +
             '<div class="topbar-start">' +
               '<button type="button" class="btn btn-icon mobile-menu-btn" id="mobile-menu-btn" aria-label="فتح القائمة">' + renderIcon('M4 6h16M4 12h16M4 18h16') + '</button>' +
-              '<h1 class="page-heading" id="page-heading">' + t('nav_dashboard') + '</h1>' +
+              '<div class="rg-heading-stack">' +
+                '<div class="rg-breadcrumb-trail topbar-desktop-only" id="topbar-breadcrumb" aria-label="' + (isEn ? 'Breadcrumb' : 'مسار التنقل') + '"></div>' +
+                '<h1 class="page-heading" id="page-heading">' + t('nav_dashboard') + '</h1>' +
+              '</div>' +
               '<form class="topbar-search-form rg-ui-topbar-search" id="topbar-search-form" role="search">' +
                 '<span class="topbar-search-icon" aria-hidden="true">' + renderIcon('M21 21l-4.35-4.35M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16z') + '</span>' +
                 '<input type="search" class="topbar-search-input" id="topbar-quick-search" placeholder="' + t('topbar_search_placeholder') + '" aria-label="' + t('topbar_search_placeholder') + '">' +
-                '<span class="topbar-search-kbd" aria-hidden="true">Ctrl+K</span>' +
+                '<button type="button" class="topbar-search-kbd" id="topbar-cmd-open-btn" style="pointer-events:auto;cursor:pointer;" title="' + (isEn ? 'Open Command Palette (Ctrl+K)' : 'فتح لوحة الأوامر السريعة (Ctrl+K)') + '">Ctrl+K</button>' +
               '</form>' +
             '</div>' +
             '<div class="topbar-actions">' +
+              '<button type="button" class="btn btn-icon topbar-mobile-only" id="topbar-cmd-mobile-btn" aria-label="' + (isEn ? 'Command Palette' : 'لوحة الأوامر السريعة') + '" title="' + (isEn ? 'Command Palette (Ctrl+K)' : 'لوحة الأوامر السريعة (Ctrl+K)') + '">' +
+                renderIcon('M21 21l-4.35-4.35M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16z') +
+              '</button>' +
               ((root.RGInactive && (!root.RGCrmCore || ((!root.RGCrmCore.canUserViewCustomerId || root.RGCrmCore.canUserViewCustomerId(user)) && (!root.RGCrmCore.canUserUseActionButton || root.RGCrmCore.canUserUseActionButton(user, 'act_customer_id_lookup')))))
-                ? '<button type="button" class="btn btn-sm rg-ui-res-id-lookup" id="topbar-id-lookup-btn" aria-label="' + (isEn ? 'ID Lookup' : 'بحث برقم الهوية') + '" title="' + (isEn ? 'Search customer by National ID' : 'البحث عن عميل وحجوزاته برقم الهوية') + '">' +
+                ? '<button type="button" class="btn btn-sm topbar-desktop-only rg-ui-res-id-lookup" id="topbar-id-lookup-btn" aria-label="' + (isEn ? 'ID Lookup' : 'بحث برقم الهوية') + '" title="' + (isEn ? 'Search customer by National ID' : 'البحث عن عميل وحجوزاته برقم الهوية') + '">' +
                     renderIcon('M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12zm11 17l-4.35-4.35') +
-                    '<span class="topbar-desktop-only">' + (isEn ? 'ID Lookup' : 'بحث بالهوية') + '</span>' +
+                    '<span>' + (isEn ? 'ID Lookup' : 'بحث بالهوية') + '</span>' +
                   '</button>'
                 : '') +
               (canPreview
-                ? '<button type="button" class="btn btn-sm rg-ui-preview-role-btn' + (isPreviewActive ? ' btn-primary' : '') + '" id="topbar-preview-role-btn" aria-label="' + (isEn ? 'Preview Role' : 'وضع المحاكاة') + '" title="' + (isEn ? 'Preview system as another role or employee' : 'معاينة النظام بصلاحيات دور أو موظف آخر') + '">' +
+                ? '<button type="button" class="btn btn-sm topbar-desktop-only rg-ui-preview-role-btn' + (isPreviewActive ? ' btn-primary' : '') + '" id="topbar-preview-role-btn" aria-label="' + (isEn ? 'Preview Role' : 'وضع المحاكاة') + '" title="' + (isEn ? 'Preview system as another role or employee' : 'معاينة النظام بصلاحيات دور أو موظف آخر') + '">' +
                     renderIcon('M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z') +
-                    '<span class="topbar-desktop-only">' + (isEn ? 'Preview Role' : 'وضع المحاكاة') + '</span>' +
+                    '<span>' + (isEn ? 'Preview Role' : 'وضع المحاكاة') + '</span>' +
                   '</button>'
                 : '') +
               (canAnnMgr
-                ? '<button type="button" class="btn btn-icon rg-ui-topbar-ann-btn" id="announcements-mgr-btn" aria-label="' + (isEn ? 'Shift Announcements' : 'تعميمات وإعلانات الوردية') + '" title="' + (isEn ? 'Shift Announcements' : 'تعميمات وإعلانات الوردية') + '">' +
+                ? '<button type="button" class="btn btn-icon topbar-desktop-only rg-ui-topbar-ann-btn" id="announcements-mgr-btn" aria-label="' + (isEn ? 'Shift Announcements' : 'تعميمات وإعلانات الوردية') + '" title="' + (isEn ? 'Shift Announcements' : 'تعميمات وإعلانات الوردية') + '">' +
                     renderIcon('M3 11l18-5v12L3 14v-3zm8 4v5a2 2 0 0 1-4 0v-5') +
                   '</button>'
                 : '') +
@@ -4809,6 +5163,7 @@
                 buildThemeToggleHtml(state.prefs.theme, false) +
               '</button>' +
               '<button type="button" class="btn btn-sm rg-ui-topbar-lang" id="lang-toggle-btn">' + t('lang_toggle') + '</button>' +
+              '<span class="topbar-divider topbar-desktop-only" aria-hidden="true"></span>' +
               '<button type="button" class="btn btn-sm btn-danger rg-ui-logout-btn" id="logout-btn">' +
                 '<span class="topbar-mobile-only">' + (isEn ? 'Exit' : 'خروج') + '</span>' +
                 '<span class="topbar-desktop-only">' + t('logout') + '</span>' +
@@ -4879,11 +5234,23 @@
       });
     }
 
+    ['topbar-cmd-open-btn', 'topbar-cmd-mobile-btn'].forEach(function (cid) {
+      var cmdBtn = document.getElementById(cid);
+      if (cmdBtn) {
+        cmdBtn.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openCommandPalette();
+        });
+      }
+    });
+
     document.getElementById('sidebar-collapse-btn').addEventListener('click', function () {
       state.prefs.sidebarCollapsed = !state.prefs.sidebarCollapsed;
       savePrefs();
       var sb = document.getElementById('app-sidebar');
       sb.classList.toggle('collapsed', state.prefs.sidebarCollapsed);
+      this.setAttribute('aria-expanded', !state.prefs.sidebarCollapsed ? 'true' : 'false');
       saveLayoutPrefs({ sidebarCollapsed: Boolean(state.prefs.sidebarCollapsed) }, { reRenderNav: false, persist: true }).catch(function () {});
     });
 
@@ -6321,8 +6688,302 @@
     }
   });
 
+  var rgCmdPaletteRestoreEl = null;
+
+  function closeCommandPalette() {
+    var existing = document.getElementById('rg-cmd-palette-backdrop');
+    if (!existing) return false;
+    if (existing.parentNode) existing.parentNode.removeChild(existing);
+    if (rgCmdPaletteRestoreEl && rgCmdPaletteRestoreEl.isConnected && typeof rgCmdPaletteRestoreEl.focus === 'function') {
+      try { rgCmdPaletteRestoreEl.focus({ preventScroll: true }); } catch (_eCmdF) {}
+    }
+    rgCmdPaletteRestoreEl = null;
+    return true;
+  }
+
+  function buildCommandPaletteCatalog() {
+    var user = root.RGAuth && root.RGAuth.getUser ? root.RGAuth.getUser() : null;
+    if (!user) return [];
+    var isEn = state.prefs.lang === 'en';
+    var items = [];
+    var routesGroup = isEn ? 'Navigation' : 'التنقل السريع';
+    var actionsGroup = isEn ? 'Quick Actions' : 'إجراءات سريعة';
+
+    getOrderedNavItemsForUser(user, true).forEach(function (nav) {
+      items.push({
+        id: 'route_' + nav.id,
+        group: routesGroup,
+        title: t(nav.key),
+        subtitle: isEn ? ('Open ' + nav.id + ' workspace') : ('الانتقال إلى شاشة ' + t(nav.key)),
+        keywords: nav.id + ' ' + t(nav.key),
+        shortcut: nav.id === state.route ? (isEn ? 'Active' : 'الحالي') : '',
+        actionType: 'route',
+        payload: nav.id,
+        iconPath: nav.icon
+      });
+    });
+
+    items.push({
+      id: 'act_toggle_theme',
+      group: actionsGroup,
+      title: state.prefs.theme === 'dark' ? t('theme_light') : t('theme_dark'),
+      subtitle: isEn ? 'Switch between Light & Dark Liquid Glass theme' : 'التبديل الفوري بين الوضع الفاتح والداكن',
+      keywords: 'theme dark light مظهر داكن فاتح',
+      shortcut: 'Theme',
+      actionType: 'toggle-theme',
+      iconPath: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z'
+    });
+
+    items.push({
+      id: 'act_toggle_lang',
+      group: actionsGroup,
+      title: isEn ? 'Switch Language to Arabic (العربية)' : 'تبديل اللغة إلى الإنجليزية (English)',
+      subtitle: isEn ? 'Instant RTL / LTR interface switch' : 'تبديل اتجاه ولغة الواجهة بالكامل',
+      keywords: 'language arabic english لغة عربي انجليزي',
+      shortcut: isEn ? 'AR' : 'EN',
+      actionType: 'toggle-lang',
+      iconPath: 'M5 8l6 6M4 14l6-6 2-3M2 5h12M7 2h1M22 22l-5-10-5 10M14 18h6'
+    });
+
+    items.push({
+      id: 'act_refresh_view',
+      group: actionsGroup,
+      title: t('refresh'),
+      subtitle: isEn ? 'Sync and reload active screen data' : 'تحديث ومزامنة بيانات الشاشة الحالية',
+      keywords: 'refresh sync تحديث مزامنة',
+      shortcut: 'Sync',
+      actionType: 'refresh',
+      iconPath: 'M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15'
+    });
+
+    if (root.RGHandover && typeof root.RGHandover.openHandoverModal === 'function') {
+      items.push({
+        id: 'act_shift_handover',
+        group: actionsGroup,
+        title: isEn ? 'Shift Handover Center' : 'تسليم الوردية والتقرير',
+        subtitle: isEn ? 'Open shift movements & handover report' : 'فتح شاشة حركات وتقرير تسليم الوردية',
+        keywords: 'handover shift تسليم وردية',
+        shortcut: 'Shift',
+        actionType: 'handover',
+        iconPath: 'M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2'
+      });
+    }
+
+    if (root.RGInactive && typeof root.RGInactive.openNationalIdLookupModal === 'function' && (!root.RGCrmCore || !root.RGCrmCore.canUserViewCustomerId || root.RGCrmCore.canUserViewCustomerId(user))) {
+      items.push({
+        id: 'act_id_lookup',
+        group: actionsGroup,
+        title: isEn ? 'National ID Customer Lookup' : 'استعلام عميل برقم الهوية',
+        subtitle: isEn ? 'Search reservations and customer profile by ID' : 'البحث الفوري عن العميل وحجوزاته برقم الهوية',
+        keywords: 'id lookup customer هوية عميل بحث',
+        shortcut: 'ID',
+        actionType: 'id-lookup',
+        payload: '',
+        iconPath: 'M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12zm11 17l-4.35-4.35'
+      });
+    }
+
+    var realUser = getRealUser();
+    if (realUser && root.RGCrmCore && root.RGCrmCore.canUserImpersonate && root.RGCrmCore.canUserImpersonate(realUser)) {
+      items.push({
+        id: 'act_preview_role',
+        group: actionsGroup,
+        title: isEn ? 'Preview Role / Simulate User' : 'معاينة الصلاحيات (وضع المحاكاة)',
+        subtitle: isEn ? 'Test interface visibility under any CRM role' : 'تجربة النظام بصلاحيات أي دور أو موظف',
+        keywords: 'preview role impersonate محاكاة صلاحيات',
+        shortcut: 'Role',
+        actionType: 'preview-role',
+        iconPath: 'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z'
+      });
+    }
+
+    return items;
+  }
+
+  function executeCommandPaletteItem(item) {
+    if (!item) return;
+    closeCommandPalette();
+    var act = item.actionType;
+    if (act === 'route' && item.payload) {
+      navigateToRoute(item.payload);
+    } else if (act === 'search-res') {
+      state.reservations = Object.assign({}, state.reservations || {}, {
+        search: String(item.payload || ''),
+        company: '',
+        branch: '',
+        status: '',
+        employeeId: '',
+        priority: '',
+        dateFrom: '',
+        dateTo: '',
+        timeField: 'both',
+        timeFrom: '',
+        timeTo: '',
+        unfollowedOnly: false,
+        hasProblemsOnly: false,
+        overdueUnpaidOnly: false,
+        page: 1,
+        viewMode: 'all'
+      });
+      saveRouteFilters();
+      state.route = 'reservations';
+      renderRoute();
+    } else if (act === 'id-lookup') {
+      if (root.RGInactive && typeof root.RGInactive.openNationalIdLookupModal === 'function') {
+        root.RGInactive.openNationalIdLookupModal(buildAppCtx(), String(item.payload || ''));
+      }
+    } else if (act === 'toggle-theme') {
+      var thBtn = document.getElementById('theme-toggle-btn');
+      if (thBtn) thBtn.click();
+    } else if (act === 'toggle-lang') {
+      var lgBtn = document.getElementById('lang-toggle-btn');
+      if (lgBtn) lgBtn.click();
+    } else if (act === 'refresh') {
+      var rfBtn = document.getElementById('refresh-view-btn');
+      if (rfBtn) rfBtn.click();
+    } else if (act === 'handover') {
+      if (root.RGHandover && typeof root.RGHandover.openHandoverModal === 'function') {
+        root.RGHandover.openHandoverModal(buildAppCtx());
+      }
+    } else if (act === 'preview-role') {
+      openPreviewRoleModal();
+    }
+  }
+
+  function openCommandPalette() {
+    var curUser = root.RGAuth && root.RGAuth.getUser ? root.RGAuth.getUser() : null;
+    if (!curUser) return;
+    if (document.getElementById('rg-cmd-palette-backdrop')) {
+      closeCommandPalette();
+      return;
+    }
+    rgCmdPaletteRestoreEl = document.activeElement;
+    var isEn = state.prefs.lang === 'en';
+    var catalog = buildCommandPaletteCatalog();
+    var selectedIdx = 0;
+    var filtered = catalog.slice();
+
+    var backdrop = document.createElement('div');
+    backdrop.id = 'rg-cmd-palette-backdrop';
+    backdrop.className = 'rg-cmd-palette-backdrop';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-label', isEn ? 'Command Palette' : 'لوحة الأوامر السريعة');
+
+    backdrop.innerHTML =
+      '<div class="rg-cmd-palette-panel">' +
+        '<div class="rg-cmd-input-row">' +
+          '<span class="rg-cmd-search-icon" aria-hidden="true">' + renderIcon('M21 21l-4.35-4.35M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16z') + '</span>' +
+          '<input type="search" class="rg-cmd-input" id="rg-cmd-input" autocomplete="off" placeholder="' + escapeHtml(isEn ? 'Jump to screen, search reservation #, or run action...' : 'ابحث عن شاشة، رقم حجز، هوية عميل، أو إجراء سريع...') + '">' +
+          '<button type="button" class="btn btn-sm" id="rg-cmd-palette-close">' + (isEn ? 'Esc' : 'إغلاق') + '</button>' +
+        '</div>' +
+        '<div class="rg-cmd-results" id="rg-cmd-results" role="listbox"></div>' +
+        '<div class="rg-cmd-footer">' +
+          '<span>' + (isEn ? 'Navigate with ↑ ↓ · Run with Enter · Close with Esc' : 'تنقل بـ ↑ ↓ · تنفيذ بـ Enter · إغلاق بـ Esc') + '</span>' +
+          '<span class="mono" dir="ltr">RENTAL GATE CRM</span>' +
+        '</div>' +
+      '</div>';
+
+    document.body.appendChild(backdrop);
+
+    var inputEl = document.getElementById('rg-cmd-input');
+    var resultsEl = document.getElementById('rg-cmd-results');
+    var closeBtn = document.getElementById('rg-cmd-palette-close');
+
+    function renderResults() {
+      var q = inputEl ? inputEl.value : '';
+      filtered = (root.RGCrmStudioCore && root.RGCrmStudioCore.filterCommandItems)
+        ? root.RGCrmStudioCore.filterCommandItems(catalog, q, state.prefs.lang)
+        : catalog;
+      if (selectedIdx >= filtered.length) selectedIdx = Math.max(0, filtered.length - 1);
+
+      if (!filtered.length) {
+        resultsEl.innerHTML = '<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">' + escapeHtml(isEn ? 'No matching screens or actions found.' : 'لا توجد نتائج مطابقة للبحث.') + '</div>';
+        return;
+      }
+
+      var html = '';
+      var lastGroup = '';
+      filtered.forEach(function (it, idx) {
+        if (it.group && it.group !== lastGroup) {
+          lastGroup = it.group;
+          html += '<div class="rg-cmd-group-label">' + escapeHtml(it.group) + '</div>';
+        }
+        var isSel = idx === selectedIdx;
+        html +=
+          '<button type="button" class="rg-cmd-item' + (isSel ? ' is-selected' : '') + '" data-cmd-idx="' + idx + '" role="option" aria-selected="' + String(isSel) + '">' +
+            '<span class="rg-cmd-item-main">' +
+              '<span class="rg-cmd-item-ico" aria-hidden="true">' + renderIcon(it.iconPath || 'M21 21l-4.35-4.35M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16z') + '</span>' +
+              '<span class="rg-cmd-item-text">' +
+                '<span class="rg-cmd-item-title">' + escapeHtml(it.title) + '</span>' +
+                (it.subtitle ? ('<span class="rg-cmd-item-sub">' + escapeHtml(it.subtitle) + '</span>') : '') +
+              '</span>' +
+            '</span>' +
+            (it.shortcut ? ('<span class="rg-cmd-kbd" dir="ltr">' + escapeHtml(it.shortcut) + '</span>') : '') +
+          '</button>';
+      });
+      resultsEl.innerHTML = html;
+
+      resultsEl.querySelectorAll('.rg-cmd-item').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var idx = Number(btn.getAttribute('data-cmd-idx'));
+          if (filtered[idx]) executeCommandPaletteItem(filtered[idx]);
+        });
+      });
+
+      var activeBtn = resultsEl.querySelector('.rg-cmd-item.is-selected');
+      if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+        activeBtn.scrollIntoView({ block: 'nearest' });
+      }
+    }
+
+    backdrop.addEventListener('click', function (ev) {
+      if (ev.target === backdrop) closeCommandPalette();
+    });
+    if (closeBtn) {
+      closeBtn.addEventListener('click', closeCommandPalette);
+    }
+    if (inputEl) {
+      inputEl.addEventListener('input', function () {
+        selectedIdx = 0;
+        renderResults();
+      });
+      inputEl.addEventListener('keydown', function (ev) {
+        if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          if (filtered.length) selectedIdx = (selectedIdx + 1) % filtered.length;
+          renderResults();
+        } else if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          if (filtered.length) selectedIdx = (selectedIdx - 1 + filtered.length) % filtered.length;
+          renderResults();
+        } else if (ev.key === 'Enter') {
+          ev.preventDefault();
+          if (filtered[selectedIdx]) executeCommandPaletteItem(filtered[selectedIdx]);
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeCommandPalette();
+        }
+      });
+    }
+
+    renderResults();
+    setTimeout(function () {
+      if (inputEl && inputEl.isConnected) {
+        try { inputEl.focus({ preventScroll: true }); } catch (_eF) {}
+      }
+    }, 20);
+  }
+
   function closeTopmostOverlay() {
     if (closeConfirmModal()) {
+      return true;
+    }
+    if (closeCommandPalette()) {
+      return true;
+    }
+    if (root.RGExcelDesigner && root.RGExcelDesigner.isStudioOpen && root.RGExcelDesigner.isStudioOpen()) {
+      root.RGExcelDesigner.closeStudio();
       return true;
     }
     if (root.RGCrmDatePicker && root.RGCrmDatePicker.closeActive && root.RGCrmDatePicker.closeActive()) {
@@ -6366,18 +7027,102 @@
     return false;
   }
 
+  var rgLastFocusedBeforeDialog = null;
+
+  function getActiveDialogPanel() {
+    var roots = ['rg-confirm-root', 'rg-handover-root', 'modal-root'];
+    for (var i = 0; i < roots.length; i += 1) {
+      var r = document.getElementById(roots[i]);
+      if (r && r.firstElementChild) {
+        return r.querySelector('.modal-panel, .drawer-panel') || r.firstElementChild;
+      }
+    }
+    return null;
+  }
+
+  function getFocusableInContainer(container) {
+    if (!container) return [];
+    var selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.prototype.slice.call(container.querySelectorAll(selector)).filter(function (el) {
+      return Boolean(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    });
+  }
+
+  function syncDialogFocusState() {
+    var activePanel = getActiveDialogPanel();
+    if (activePanel) {
+      if (!activePanel.contains(document.activeElement)) {
+        var focusables = getFocusableInContainer(activePanel);
+        var preferred = focusables.find(function (el) {
+          return el.matches('input:not([type="search"]), select, textarea') || el.hasAttribute('autofocus');
+        }) || focusables[0] || activePanel;
+        if (preferred === activePanel && !activePanel.hasAttribute('tabindex')) {
+          activePanel.setAttribute('tabindex', '-1');
+        }
+        try { preferred.focus({ preventScroll: true }); } catch (_eFoc) {}
+      }
+    } else if (rgLastFocusedBeforeDialog) {
+      var restoreEl = rgLastFocusedBeforeDialog;
+      rgLastFocusedBeforeDialog = null;
+      if (restoreEl && document.contains(restoreEl) && typeof restoreEl.focus === 'function') {
+        try { restoreEl.focus({ preventScroll: true }); } catch (_eRest) {}
+      }
+    }
+  }
+
+  (function setupModalFocusObserver() {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    var lastHadDialog = false;
+    var mo = new MutationObserver(function () {
+      var panel = getActiveDialogPanel();
+      if (panel && !lastHadDialog) {
+        var curActive = document.activeElement;
+        if (curActive && curActive !== document.body && !panel.contains(curActive)) {
+          rgLastFocusedBeforeDialog = curActive;
+        }
+        lastHadDialog = true;
+        setTimeout(syncDialogFocusState, 24);
+      } else if (!panel && lastHadDialog) {
+        lastHadDialog = false;
+        setTimeout(syncDialogFocusState, 16);
+      }
+    });
+    document.addEventListener('DOMContentLoaded', function () {
+      ['modal-root', 'rg-handover-root', 'rg-confirm-root'].forEach(function (id) {
+        var node = document.getElementById(id);
+        if (node) mo.observe(node, { childList: true });
+      });
+    });
+  })();
+
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Escape') {
       closeTopmostOverlay();
       return;
     }
-    if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k') {
-      var quickSearchEl = document.getElementById('topbar-quick-search');
-      if (quickSearchEl) {
-        ev.preventDefault();
-        quickSearchEl.focus();
-        quickSearchEl.select();
+    if (ev.key === 'Tab') {
+      var panel = getActiveDialogPanel();
+      if (panel) {
+        var focusables = getFocusableInContainer(panel);
+        if (focusables.length > 0) {
+          var first = focusables[0];
+          var last = focusables[focusables.length - 1];
+          if (ev.shiftKey && (document.activeElement === first || !panel.contains(document.activeElement))) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) {
+            ev.preventDefault();
+            first.focus();
+          }
+        } else {
+          ev.preventDefault();
+        }
+        return;
       }
+    }
+    if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k') {
+      ev.preventDefault();
+      openCommandPalette();
     }
   });
 

@@ -82,23 +82,23 @@
     var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
     return {
       isDark: isDark,
-      text: isDark ? '#E5E7EB' : '#292929',
-      muted: isDark ? '#9CA3AF' : '#686868',
-      grid: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(41, 41, 41, 0.08)',
-      surfaceBorder: isDark ? '#1E1E21' : '#FFFFFF',
-      tooltipBg: isDark ? 'rgba(24, 24, 27, 0.96)' : 'rgba(41, 41, 41, 0.96)',
-      tooltipBorder: 'rgba(217, 31, 43, 0.45)',
-      royalRed: '#D91F2B',
-      royalRedHover: '#B81722',
-      royalRedDeep: '#99131C',
-      charcoal: '#292929',
-      secondaryGray: '#8A8A8A',
+      text: isDark ? '#F5EFF2' : '#1D1A1C',
+      muted: isDark ? '#A89DA3' : '#645C60',
+      grid: isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(142, 23, 54, 0.07)',
+      surfaceBorder: isDark ? '#1A1417' : '#FFFFFF',
+      tooltipBg: isDark ? 'rgba(26, 20, 23, 0.96)' : 'rgba(29, 26, 28, 0.96)',
+      tooltipBorder: 'rgba(142, 23, 54, 0.48)',
+      royalRed: isDark ? '#C81E4C' : '#8E1736',
+      royalRedHover: isDark ? '#E12D5D' : '#73102A',
+      royalRedDeep: '#580A1F',
+      charcoal: '#231F22',
+      secondaryGray: '#8C8287',
       emerald: '#10B981',
       cyan: '#06B6D4',
       sapphire: '#2563EB',
       violet: '#7C3AED',
       amber: '#D97706',
-      palette: ['#D91F2B', isDark ? '#64748B' : '#292929', '#10B981', '#2563EB', '#D97706', '#7C3AED', '#06B6D4', '#8A8A8A']
+      palette: [isDark ? '#C81E4C' : '#8E1736', isDark ? '#64748B' : '#231F22', '#10B981', '#D97706', '#2563EB', '#B81D46', '#7C3AED', '#8C8287']
     };
   }
 
@@ -150,11 +150,11 @@
         ctx2d.save();
         ctx2d.textAlign = 'center';
         ctx2d.textBaseline = 'middle';
-        ctx2d.fillStyle = isDark ? '#FFFFFF' : '#292929';
+        ctx2d.fillStyle = isDark ? '#FFFFFF' : '#1D1A1C';
         ctx2d.font = "700 24px 'IBM Plex Sans Arabic', 'Plus Jakarta Sans', sans-serif";
         ctx2d.fillText(String(total), cx, cy - 8);
 
-        ctx2d.fillStyle = isDark ? '#9CA3AF' : '#686868';
+        ctx2d.fillStyle = isDark ? '#A89DA3' : '#645C60';
         ctx2d.font = "600 11px 'IBM Plex Sans Arabic', 'Plus Jakarta Sans', sans-serif";
         ctx2d.fillText(subtitleLabel || 'الإجمالي', cx, cy + 14);
         ctx2d.restore();
@@ -208,9 +208,46 @@
     animatedOnce[canvasId] = true;
   }
 
+  function syncChartEmptyOverlay(el, config) {
+    if (!el || !el.parentElement) return;
+    var parent = el.parentElement;
+    var existingOverlay = parent.querySelector('.rg-chart-empty-overlay');
+    var datasets = (config && config.data && Array.isArray(config.data.datasets)) ? config.data.datasets : [];
+    var totalPoints = 0;
+    var nonZeroSum = 0;
+    datasets.forEach(function (ds) {
+      var arr = Array.isArray(ds && ds.data) ? ds.data : [];
+      totalPoints += arr.length;
+      arr.forEach(function (v) { nonZeroSum += Math.abs(Number(v || 0)); });
+    });
+    var isEmpty = totalPoints === 0 || nonZeroSum === 0;
+    if (isEmpty) {
+      var isEn = document.documentElement.lang === 'en' || document.documentElement.dir === 'ltr';
+      el.style.display = 'none';
+      if (!existingOverlay) {
+        existingOverlay = document.createElement('div');
+        existingOverlay.className = 'rg-chart-empty-overlay';
+        parent.appendChild(existingOverlay);
+      }
+      existingOverlay.innerHTML =
+        '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="opacity:0.55;"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>' +
+        '<span>' + (isEn ? 'No metrics recorded for this range yet' : 'لا توجد بيانات مسجلة لهذا النطاق حالياً') + '</span>';
+      return true;
+    }
+    el.style.display = '';
+    if (existingOverlay && existingOverlay.parentNode) {
+      existingOverlay.parentNode.removeChild(existingOverlay);
+    }
+    return false;
+  }
+
   function upsertChart(canvasId, config, opts) {
     var el = document.getElementById(canvasId);
     if (!el || !root.Chart) return;
+    if (syncChartEmptyOverlay(el, config)) {
+      destroyChartById(canvasId, { keepOverlay: true });
+      return;
+    }
     var o = opts || {};
     var reduced = prefersReducedMotion();
     var existing = chartInstances[canvasId];
@@ -257,11 +294,21 @@
     if (navBtn) navBtn.click();
   }
 
-  function destroyChartById(cid) {
+  function destroyChartById(cid, opts) {
     if (pendingChartConfigs[cid]) delete pendingChartConfigs[cid];
     if (chartInstances[cid]) {
       try { chartInstances[cid].destroy(); } catch (e) {}
       delete chartInstances[cid];
+    }
+    if (!(opts && opts.keepOverlay) && typeof document !== 'undefined') {
+      var el = document.getElementById(cid);
+      if (el) {
+        el.style.display = '';
+        if (el.parentElement) {
+          var ov = el.parentElement.querySelector('.rg-chart-empty-overlay');
+          if (ov && ov.parentNode) ov.parentNode.removeChild(ov);
+        }
+      }
     }
   }
 
@@ -293,19 +340,22 @@
         }
       },
       tooltip: {
+        rtl: !isEn,
+        textDirection: isEn ? 'ltr' : 'rtl',
         backgroundColor: c.tooltipBg,
         titleColor: '#FFFFFF',
         bodyColor: '#F3F4F6',
         borderColor: c.tooltipBorder,
         borderWidth: 1,
-        padding: 11,
-        cornerRadius: 11,
+        padding: 12,
+        cornerRadius: 12,
+        boxPadding: 5,
         titleFont: Object.assign({}, fontDef, { weight: '700' }),
         bodyFont: fontDef
       }
     };
 
-    // 1. Progressive Spline Line Chart — Daily Follow-Ups (#D91F2B Royal Red)
+    // 1. Progressive Spline Line Chart — Daily Follow-Ups (V63 Burgundy)
     var dailyCanvas = document.getElementById('chart-daily-followups');
     if (dailyCanvas) {
       var daily = chartsData.dailyFollowUps || {};
@@ -317,16 +367,16 @@
         datasets: [{
           label: t('daily_followups'),
           data: dailyKeys.map(function (k) { return daily[k]; }),
-          borderColor: makeHorizontalGradient('chart-daily-followups', '#D91F2B', '#99131C'),
-          backgroundColor: makeVerticalGradient('chart-daily-followups', 'rgba(217, 31, 43, 0.24)', 'rgba(217, 31, 43, 0.01)'),
+          borderColor: makeHorizontalGradient('chart-daily-followups', c.royalRed, c.royalRedDeep),
+          backgroundColor: makeVerticalGradient('chart-daily-followups', c.isDark ? 'rgba(200, 30, 76, 0.26)' : 'rgba(142, 23, 54, 0.20)', 'rgba(142, 23, 54, 0.01)'),
           borderWidth: 3,
           pointRadius: 4,
           pointHoverRadius: 7,
-          pointBackgroundColor: '#D91F2B',
+          pointBackgroundColor: c.royalRed,
           pointBorderColor: c.surfaceBorder,
           pointBorderWidth: 2,
           pointHoverBackgroundColor: '#FFFFFF',
-          pointHoverBorderColor: '#D91F2B',
+          pointHoverBorderColor: c.royalRed,
           pointHoverBorderWidth: 2.5,
           fill: true,
           tension: 0.38
@@ -345,8 +395,8 @@
         },
         plugins: basePlugins,
         scales: {
-          x: { ticks: { color: c.muted, font: fontDef }, grid: { color: c.grid } },
-          y: { ticks: { color: c.muted, precision: 0, font: fontDef }, grid: { color: c.grid }, beginAtZero: true, grace: '15%' }
+          x: { border: { display: false }, ticks: { color: c.muted, font: fontDef, padding: 6 }, grid: { display: false } },
+          y: { border: { display: false, dash: [4, 4] }, ticks: { color: c.muted, precision: 0, font: fontDef, padding: 8 }, grid: { color: c.grid, tickLength: 0 }, beginAtZero: true, grace: '15%' }
         }
       }
     }, { isUpdate: isUpdate, instant: instantUpdate });
@@ -403,7 +453,7 @@
       plugins: [createDonutCenterPlugin(isEn ? 'Total' : 'الإجمالي')]
     });
 
-    // 3. Staggered Bar Chart — Employee Performance (#D91F2B -> #99131C Gradient)
+    // 3. Staggered Bar Chart — Employee Performance (V63 Burgundy Gradient)
     var empPerf = chartsData.employeePerformance || {};
     upsertChart('chart-emp-perf', {
       type: 'bar',
@@ -412,8 +462,8 @@
         datasets: [{
           label: t('followups_count'),
           data: Object.values(empPerf),
-          backgroundColor: makeVerticalGradient('chart-emp-perf', '#D91F2B', 'rgba(153, 19, 28, 0.72)'),
-          hoverBackgroundColor: '#B81722',
+          backgroundColor: makeVerticalGradient('chart-emp-perf', c.royalRed, c.isDark ? 'rgba(142, 23, 54, 0.72)' : 'rgba(88, 10, 31, 0.78)'),
+          hoverBackgroundColor: c.royalRedHover,
           borderRadius: 9,
           borderSkipped: false,
           maxBarThickness: 40
@@ -434,8 +484,8 @@
           tooltip: Object.assign({}, basePlugins.tooltip, { callbacks: makePctTooltipCallbacks(false) })
         },
         scales: {
-          x: { ticks: { color: c.text, font: fontDef }, grid: { display: false } },
-          y: { ticks: { color: c.muted, precision: 0, font: fontDef }, grid: { color: c.grid }, beginAtZero: true, grace: '15%' }
+          x: { border: { display: false }, ticks: { color: c.text, font: fontDef, padding: 6 }, grid: { display: false } },
+          y: { border: { display: false, dash: [4, 4] }, ticks: { color: c.muted, precision: 0, font: fontDef, padding: 8 }, grid: { color: c.grid, tickLength: 0 }, beginAtZero: true, grace: '15%' }
         }
       }
     }, { isUpdate: isUpdate, instant: instantUpdate });
@@ -489,8 +539,8 @@
           tooltip: Object.assign({}, basePlugins.tooltip, { callbacks: makePctTooltipCallbacks(false) })
         },
         scales: {
-          x: { ticks: { color: c.text, font: fontDef }, grid: { display: false } },
-          y: { ticks: { color: c.muted, precision: 0, font: fontDef }, grid: { color: c.grid }, beginAtZero: true, grace: '15%' }
+          x: { border: { display: false }, ticks: { color: c.text, font: fontDef, padding: 6 }, grid: { display: false } },
+          y: { border: { display: false, dash: [4, 4] }, ticks: { color: c.muted, precision: 0, font: fontDef, padding: 8 }, grid: { color: c.grid, tickLength: 0 }, beginAtZero: true, grace: '15%' }
         }
       }
     }, { isUpdate: isUpdate, instant: instantUpdate });
@@ -540,7 +590,7 @@
       plugins: [createDonutCenterPlugin(isEn ? 'Tickets' : 'المشكلات')]
     });
 
-    // 6. Horizontal Staggered Bar Chart — Reservations by Company (Royal Red -> Charcoal Gradient + Click-to-Filter)
+    // 6. Horizontal Staggered Bar Chart — Reservations by Company (V63 Burgundy -> Espresso Charcoal)
     var byCompany = chartsData.reservationsByCompany || {};
     var companyLabels = Object.keys(byCompany);
     upsertChart('chart-res-company', {
@@ -550,8 +600,8 @@
         datasets: [{
           label: t('reservations'),
           data: Object.values(byCompany),
-          backgroundColor: makeHorizontalGradient('chart-res-company', c.isDark ? '#64748B' : '#292929', '#D91F2B'),
-          hoverBackgroundColor: '#D91F2B',
+          backgroundColor: makeHorizontalGradient('chart-res-company', c.isDark ? '#64748B' : '#231F22', c.royalRed),
+          hoverBackgroundColor: c.royalRed,
           borderRadius: 8,
           borderSkipped: false,
           maxBarThickness: 26
@@ -586,8 +636,8 @@
           tooltip: Object.assign({}, basePlugins.tooltip, { callbacks: makePctTooltipCallbacks(false) })
         },
         scales: {
-          x: { ticks: { color: c.muted, precision: 0, font: fontDef }, grid: { color: c.grid }, beginAtZero: true, grace: '15%' },
-          y: { ticks: { color: c.text, font: fontDef }, grid: { display: false } }
+          x: { border: { display: false, dash: [4, 4] }, ticks: { color: c.muted, precision: 0, font: fontDef, padding: 6 }, grid: { color: c.grid, tickLength: 0 }, beginAtZero: true, grace: '15%' },
+          y: { border: { display: false }, ticks: { color: c.text, font: fontDef, padding: 8 }, grid: { display: false } }
         }
       }
     }, { isUpdate: isUpdate });
@@ -602,7 +652,7 @@
           {
             label: t('assigned_reservations'),
             data: comp.map(function (x) { return x.assigned; }),
-            backgroundColor: c.isDark ? '#8A8A8A' : '#292929',
+            backgroundColor: c.isDark ? '#8C8287' : '#231F22',
             borderRadius: 7,
             borderSkipped: false,
             maxBarThickness: 26
@@ -631,8 +681,8 @@
         },
         plugins: basePlugins,
         scales: {
-          x: { ticks: { color: c.text, font: fontDef }, grid: { display: false } },
-          y: { ticks: { color: c.muted, precision: 0, font: fontDef }, grid: { color: c.grid }, beginAtZero: true, grace: '15%' }
+          x: { border: { display: false }, ticks: { color: c.text, font: fontDef, padding: 6 }, grid: { display: false } },
+          y: { border: { display: false, dash: [4, 4] }, ticks: { color: c.muted, precision: 0, font: fontDef, padding: 8 }, grid: { color: c.grid, tickLength: 0 }, beginAtZero: true, grace: '15%' }
         }
       }
     }, { isUpdate: isUpdate, instant: instantUpdate });
@@ -728,12 +778,13 @@
       ? Math.round((Number(k.delivered || 0) / Number(k.totalReservations || 1)) * 100) + '%'
       : '0%';
 
+    var burgundyHex = isDark ? '#C81E4C' : '#8E1736';
     return [
       {
         key: 'totalReservations',
         label: t('kpi_total'),
         tone: 'crimson',
-        stroke: '#D91F2B',
+        stroke: burgundyHex,
         route: 'reservations',
         status: '',
         hint: (isEn ? 'Today: ' : 'اليوم: ') + Number(k.todayReservations || 0),
@@ -755,7 +806,7 @@
         key: 'todayFollowUps',
         label: t('kpi_today_followups'),
         tone: 'charcoal',
-        stroke: isDark ? '#D1D5DB' : '#292929',
+        stroke: isDark ? '#D1D5DB' : '#231F22',
         route: 'team-followups',
         status: '',
         hint: isEn ? 'Team Follow-Ups' : 'متابعات الفريق',
@@ -766,7 +817,7 @@
         key: 'openProblems',
         label: t('kpi_open_problems'),
         tone: Number(k.openProblems || 0) > 0 ? 'crimson' : 'amber',
-        stroke: Number(k.openProblems || 0) > 0 ? '#D91F2B' : '#D97706',
+        stroke: Number(k.openProblems || 0) > 0 ? burgundyHex : '#D97706',
         route: 'problems',
         status: '',
         hint: (isEn ? 'High priority: ' : 'مرتفعة: ') + Number(k.highProblems || 0),
@@ -831,7 +882,7 @@
               '<span class="kpi-hero-medallion">' + renderHeroIcon(item.icon) + '</span>' +
               '<div class="kpi-hero-meta">' +
                 '<span class="kpi-hero-label">' + esc(item.label) + '</span>' +
-                '<span class="kpi-hero-value tabular-nums" data-val="' + v + '">' + v + '</span>' +
+                '<span class="kpi-hero-value tabular-nums" data-val="0" data-target="' + v + '">0</span>' +
               '</div>' +
             '</div>' +
             '<div class="kpi-hero-bottom">' +
@@ -840,6 +891,9 @@
             '</div>' +
           '</button>';
         }).join('');
+        heroWrap.querySelectorAll('.kpi-hero-value[data-target]').forEach(function (valEl) {
+          animateKpiNumber(valEl, Number(valEl.getAttribute('data-target') || 0));
+        });
       }
     }
 
@@ -854,15 +908,69 @@
         });
       } else {
         stripWrap.innerHTML = stripDefs.map(function (item) {
-          return '<button type="button" class="kpi-card ' + item.cls + '" data-kpi-key="' + item.key + '" data-kpi-route="' + item.route + '" data-kpi-status="' + item.status + '">' +
-            '<div class="kpi-head-row">' +
-              '<span class="kpi-label">' + esc(item.label) + '</span>' +
+          var toneCls = item.cls === 'kpi-success'
+            ? 'is-success'
+            : (item.cls === 'kpi-warning'
+              ? 'is-warning'
+              : (item.cls === 'kpi-danger'
+                ? 'is-danger'
+                : (item.cls === 'kpi-info' ? 'is-info' : '')));
+          return '<button type="button" class="rg-pulse-cell ' + toneCls + '" data-kpi-key="' + item.key + '" data-kpi-route="' + item.route + '" data-kpi-status="' + item.status + '">' +
+            '<div class="rg-pulse-cell-top">' +
+              '<span class="rg-pulse-cell-lbl">' + esc(item.label) + '</span>' +
               renderStripIcon(item.icon) +
             '</div>' +
-            '<span class="kpi-value tabular-nums">' + Number(k[item.key] || 0) + '</span>' +
+            '<span class="rg-pulse-cell-val kpi-value tabular-nums">' + Number(k[item.key] || 0) + '</span>' +
           '</button>';
         }).join('');
       }
+    }
+
+    var alertsHost = kpisEl.querySelector('#dash-smart-alerts');
+    if (alertsHost) {
+      var smartAlerts = [];
+      if (Number(k.highProblems || 0) > 0) {
+        smartAlerts.push({
+          tone: 'is-danger',
+          route: 'problems',
+          status: '',
+          title: isEn ? 'High-Priority Escalations' : 'مشكلات ذات أولوية مرتفعة',
+          desc: isEn ? (k.highProblems + ' urgent issue(s) need immediate attention') : (k.highProblems + ' مشكلة عاجلة تتطلب معالجة فورية'),
+          count: k.highProblems
+        });
+      }
+      if (Number(k.notBooked || 0) > 0 || Number(k.newReservations || 0) > 0) {
+        var pendingCnt = Number(k.newReservations || 0) + Number(k.notBooked || 0);
+        smartAlerts.push({
+          tone: 'is-warning',
+          route: 'reservations',
+          status: 'تم الإنشاء',
+          title: isEn ? 'Pending Booking Confirmation' : 'حجوزات بانتظار المتابعة والتأكيد',
+          desc: isEn ? (pendingCnt + ' booking(s) awaiting agent follow-up') : (pendingCnt + ' حجز جديد أو لم يُحجز بانتظار المتابعة'),
+          count: pendingCnt
+        });
+      }
+      if (Number(k.extended || 0) > 0 || Number(k.todayReservations || 0) > 0) {
+        smartAlerts.push({
+          tone: 'is-info',
+          route: 'reservations',
+          status: '',
+          title: isEn ? 'Active Daily Fleet Movement' : 'حركة التسليم والاستلام والتمديد',
+          desc: isEn ? (Number(k.todayReservations || 0) + ' today · ' + Number(k.extended || 0) + ' extended') : (Number(k.todayReservations || 0) + ' حجوزات اليوم · ' + Number(k.extended || 0) + ' تمديد نشط'),
+          count: Number(k.todayReservations || 0) + Number(k.extended || 0)
+        });
+      }
+      alertsHost.innerHTML = smartAlerts.length
+        ? ('<div class="rg-smart-alerts-strip">' + smartAlerts.map(function (al) {
+            return '<button type="button" class="rg-smart-alert-card ' + al.tone + '" data-kpi-route="' + al.route + '" data-kpi-status="' + al.status + '">' +
+              '<div style="min-width:0;">' +
+                '<div style="font-size:12.5px;font-weight:700;color:var(--text-primary);">' + esc(al.title) + '</div>' +
+                '<div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">' + esc(al.desc) + '</div>' +
+              '</div>' +
+              '<span class="status-tag tabular-nums" style="font-weight:800;">' + Number(al.count || 0) + '</span>' +
+            '</button>';
+          }).join('') + '</div>')
+        : '';
     }
   }
 
@@ -880,18 +988,19 @@
           : (actionLower.indexOf('sync') !== -1 || actionLower.indexOf('follow') !== -1 ? 'is-crimson' : 'is-info');
         var badgeChar = String(l.userName || 'S').trim().charAt(0) || 'S';
         var fmtLogTime = l.logTime ? fmtTime(l.logTime, lang, timeFormat) : '';
-        var timeLabel = (root.RGCrmCore && root.RGCrmCore.formatDisplayDate ? root.RGCrmCore.formatDisplayDate(l.logDate) : (l.logDate || '')) +
-          (fmtLogTime ? ' · ' + fmtLogTime : '');
+        var timeLabel = fmtLogTime || (root.RGCrmCore && root.RGCrmCore.formatDisplayDate ? root.RGCrmCore.formatDisplayDate(l.logDate) : (l.logDate || ''));
 
         return '<div class="dash-feed-row">' +
-          '<div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">' +
+          '<div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">' +
             '<span class="dash-feed-icon ' + tone + '">' + esc(badgeChar) + '</span>' +
-            '<div style="min-width:0;">' +
-              '<div style="font-size:12.5px;font-weight:700;color:var(--text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(l.userName || 'النظام') + ' · <span style="color:var(--brand-primary);">' + esc(l.actionType) + '</span></div>' +
-              '<div style="font-size:12px;color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(l.details || (l.entityType ? l.entityType + ': ' + l.entityId : '-')) + '</div>' +
+            '<div class="dash-feed-main">' +
+              '<div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+                '<div class="dash-feed-title">' + esc(l.userName || 'النظام') + ' · <span style="color:var(--brand-primary);">' + esc(l.actionType) + '</span></div>' +
+                '<span class="dash-feed-time">' + esc(timeLabel) + '</span>' +
+              '</div>' +
+              '<div class="dash-feed-sub">' + esc(l.details || (l.entityType ? l.entityType + ': ' + l.entityId : '-')) + '</div>' +
             '</div>' +
           '</div>' +
-          '<span class="mono tabular-nums" style="font-size:11px;color:var(--text-muted);white-space:nowrap;flex-shrink:0;">' + esc(timeLabel) + '</span>' +
         '</div>';
       }).join('') +
     '</div>';
@@ -1353,20 +1462,53 @@
       });
     }
 
+    if (!state.expandedSections || typeof state.expandedSections !== 'object') {
+      state.expandedSections = {};
+    }
+
+    function renderSecInlineTools(secId, optsTools) {
+      var oT = optsTools || {};
+      var expTitle = state.expandedSections[secId]
+        ? (isEn ? 'Restore width' : 'استعادة العرض')
+        : (isEn ? 'Expand width' : 'توسيع البطاقة');
+      var dragTitle = isEn ? 'Drag to reorder (or use ArrowUp / ArrowDown)' : 'اسحب لإعادة الترتيب (أو استخدم أسهم لوحة المفاتيح)';
+      return '<div class="dash-sec-inline-tools" data-no-drag>' +
+        (oT.expandable
+          ? '<button type="button" class="dash-sec-tool-btn" data-dash-expand="' + secId + '" title="' + expTitle + '" aria-label="' + expTitle + '" aria-pressed="' + (state.expandedSections[secId] ? 'true' : 'false') + '">' +
+              '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+                (state.expandedSections[secId]
+                  ? '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'
+                  : '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>') +
+              '</svg>' +
+            '</button>'
+          : '') +
+        '<button type="button" class="dash-sec-tool-btn dash-sec-drag-grip" data-dash-drag-grip="' + secId + '" title="' + dragTitle + '" aria-label="' + dragTitle + '">' +
+          '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
+            '<circle cx="9" cy="6" r="1.7"/><circle cx="15" cy="6" r="1.7"/>' +
+            '<circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/>' +
+            '<circle cx="9" cy="18" r="1.7"/><circle cx="15" cy="18" r="1.7"/>' +
+          '</svg>' +
+        '</button>' +
+      '</div>';
+    }
+
     function buildSectionBodyHtml(secId) {
       var kpiSkelHero = '<div class="rg-kpi-skeleton-card"></div><div class="rg-kpi-skeleton-card"></div><div class="rg-kpi-skeleton-card"></div><div class="rg-kpi-skeleton-card"></div>';
       var kpiSkelStrip = '<div class="rg-kpi-skeleton-card" style="min-height:76px;"></div><div class="rg-kpi-skeleton-card" style="min-height:76px;"></div><div class="rg-kpi-skeleton-card" style="min-height:76px;"></div><div class="rg-kpi-skeleton-card" style="min-height:76px;"></div>';
       var feedSkel = '<div class="rg-skeleton-table"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div>';
       switch (secId) {
         case 'hero_kpis':
-          return '<div class="kpi-hero-grid" id="dash-kpis-hero">' + kpiSkelHero + '</div>';
+          return '<div class="kpi-hero-grid rg-stagger-in" id="dash-kpis-hero">' + kpiSkelHero + '</div>';
         case 'strip_kpis':
-          return '<div class="kpi-strip-grid" id="dash-kpis-strip">' + kpiSkelStrip + '</div>';
+          return '<div style="display:flex;flex-direction:column;gap:12px;"><div class="rg-pulse-ribbon" id="dash-kpis-strip">' + kpiSkelStrip + '</div><div id="dash-smart-alerts"></div></div>';
         case 'daily_chart':
           return '<section class="chart-card" id="dash-daily-chart-card">' +
             '<div class="chart-card-head">' +
               '<h3 class="chart-card-title">' + chartHeaderIcon('M3 17l6-6 4 4 8-8') + t('chart_daily_fu') + '</h3>' +
-              '<button type="button" class="btn btn-sm dash-jump-btn" data-jump="team-followups">' + t('view_all') + '</button>' +
+              '<div style="display:flex;align-items:center;gap:6px;">' +
+                renderSecInlineTools('daily_chart', { expandable: true }) +
+                '<button type="button" class="btn btn-sm dash-jump-btn" data-jump="team-followups">' + t('view_all') + '</button>' +
+              '</div>' +
             '</div>' +
             '<div class="chart-canvas-wrap"><canvas id="chart-daily-followups"></canvas></div>' +
           '</section>';
@@ -1374,7 +1516,10 @@
           return '<section class="chart-card" id="dash-recent-activity-card">' +
             '<div class="chart-card-head">' +
               '<h3 class="chart-card-title">' + chartHeaderIcon('M13 2L3 14h9l-1 8 10-12h-9l1-8z') + t('recent_activity') + '</h3>' +
-              '<button type="button" class="btn btn-sm dash-jump-btn" data-jump="activity">' + t('view_all') + '</button>' +
+              '<div style="display:flex;align-items:center;gap:6px;">' +
+                renderSecInlineTools('recent_activity', { expandable: true }) +
+                '<button type="button" class="btn btn-sm dash-jump-btn" data-jump="activity">' + t('view_all') + '</button>' +
+              '</div>' +
             '</div>' +
             '<div id="dash-recent-activity">' + feedSkel + '</div>' +
           '</section>';
@@ -1383,7 +1528,10 @@
             '<section class="chart-card">' +
               '<div class="chart-card-head">' +
                 '<h3 class="chart-card-title">' + chartHeaderIcon('M21.21 15.89A10 10 0 1 1 8 2.83M22 12A10 10 0 0 0 12 2v10z') + t('chart_status_dist') + '</h3>' +
-                '<span class="chart-sub-hint">' + clickHintText + '</span>' +
+                '<div style="display:flex;align-items:center;gap:6px;">' +
+                  '<span class="chart-sub-hint">' + clickHintText + '</span>' +
+                  renderSecInlineTools('charts_grid', { expandable: false }) +
+                '</div>' +
               '</div>' +
               '<div class="chart-canvas-wrap"><canvas id="chart-status-dist"></canvas></div>' +
             '</section>' +
@@ -1426,6 +1574,7 @@
             '<div class="chart-card-head">' +
               '<h3 class="chart-card-title">' + chartHeaderIcon('M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10zM12 6v6l4 2') + (isEn ? '24h Expiry Radar' : 'رادار انتهاء الحجوزات خلال 24 ساعة') + ' <span class="chart-sub-hint tabular-nums" id="dash-radar-count"><span class="rg-tab-count-loading" aria-label="جاري التحميل"></span></span></h3>' +
               '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                renderSecInlineTools('expiry_radar', { expandable: false }) +
                 '<button type="button" class="btn btn-sm" id="dash-open-today-btn">' + (isEn ? 'Today\'s Pickups & Returns' : 'التسليم والاستلام اليوم') + '</button>' +
                 '<button type="button" class="btn btn-sm btn-primary" id="dash-open-radar-btn">' + (isEn ? 'Open 24h Radar' : 'فتح رادار 24 ساعة') + '</button>' +
               '</div>' +
@@ -1436,7 +1585,10 @@
           return '<section class="chart-card" id="dash-peak-heatmap-section">' +
             '<div class="chart-card-head">' +
               '<h3 class="chart-card-title">' + chartHeaderIcon('M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z') + (isEn ? 'Peak Hours Heatmap (Shift Planning)' : 'مصفوفة ساعات الذروة (تخطيط الورديات)') + '</h3>' +
-              '<span class="chart-sub-hint">' + (isEn ? '7 Days × 24 Hours' : '7 أيام × 24 ساعة') + '</span>' +
+              '<div style="display:flex;align-items:center;gap:8px;">' +
+                '<span class="chart-sub-hint">' + (isEn ? '7 Days × 24 Hours' : '7 أيام × 24 ساعة') + '</span>' +
+                renderSecInlineTools('peak_heatmap', { expandable: false }) +
+              '</div>' +
             '</div>' +
             '<div id="dash-peak-heatmap">' + feedSkel + '</div>' +
           '</section>';
@@ -1444,7 +1596,10 @@
           return '<section class="chart-card rg-ui-dash-leaderboard" id="dash-leaderboard-section">' +
             '<div class="chart-card-head">' +
               '<h3 class="chart-card-title">' + chartHeaderIcon('M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0V4zM5 6H3v2a3 3 0 0 0 3 3M19 6h2v2a3 3 0 0 1-3 3') + (isEn ? 'Team Performance Leaderboard' : 'لوحة الصدارة وأداء الفريق (Leaderboard)') + '</h3>' +
-              '<span class="chart-sub-hint">' + (isEn ? 'Top performers by follow-ups, closures & resolutions' : 'الترتيب حسب المتابعات والإغلاقات وحل المشكلات') + '</span>' +
+              '<div style="display:flex;align-items:center;gap:8px;">' +
+                '<span class="chart-sub-hint">' + (isEn ? 'Top performers by follow-ups, closures & resolutions' : 'الترتيب حسب المتابعات والإغلاقات وحل المشكلات') + '</span>' +
+                renderSecInlineTools('leaderboard', { expandable: false }) +
+              '</div>' +
             '</div>' +
             '<div id="dash-leaderboard-list">' + feedSkel + '</div>' +
           '</section>';
@@ -1453,7 +1608,10 @@
             '<section class="chart-card">' +
               '<div class="chart-card-head">' +
                 '<h3 class="chart-card-title">' + chartHeaderIcon('M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z') + t('recent_reservations') + '</h3>' +
-                '<button type="button" class="btn btn-sm dash-jump-btn" data-jump="reservations">' + t('view_all') + '</button>' +
+                '<div style="display:flex;align-items:center;gap:6px;">' +
+                  renderSecInlineTools('bottom_bento', { expandable: false }) +
+                  '<button type="button" class="btn btn-sm dash-jump-btn" data-jump="reservations">' + t('view_all') + '</button>' +
+                '</div>' +
               '</div>' +
               '<div id="dash-recent-reservations">' + feedSkel + '</div>' +
             '</section>' +
@@ -1467,7 +1625,7 @@
             '<section class="dash-command-banner">' +
               '<div style="position:relative;z-index:1;">' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">' +
-                  '<span class="status-tag" id="dash-banner-stat-pill" style="background:rgba(217,31,43,0.22);color:#FFFFFF;border-color:rgba(217,31,43,0.45);">LIVE CRM</span>' +
+                  '<span class="status-tag" id="dash-banner-stat-pill" style="background:rgba(200,30,76,0.28);color:#FFFFFF;border-color:rgba(255,255,255,0.28);">LIVE CRM</span>' +
                 '</div>' +
                 '<h3 style="margin:0 0 6px;font-size:18px;font-weight:700;color:#ffffff;">' + t('quick_actions') + '</h3>' +
                 '<p style="margin:0;font-size:13px;line-height:1.65;color:#E5E7EB;">' + t('quick_actions_sub') + '</p>' +
@@ -1500,7 +1658,7 @@
         ? ('<div class="dash-customize-bar" id="dash-customize-bar">' +
             '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">' +
               '<strong style="font-size:13.5px;color:var(--brand-primary);">' + (isEn ? 'Customize Dashboard Layout' : 'وضع تخصيص وترتيب لوحة التحكم') + '</strong>' +
-              '<span style="font-size:12px;color:var(--text-secondary);">' + (isEn ? 'Drag any section card to reorder, or use ▲ ▼ and Hide/Show.' : 'اسحب أي بطاقة لإعادة ترتيبها أو استخدم أزرار ▲ ▼ والإخفاء والإظهار.') + '</span>' +
+              '<span style="font-size:12px;color:var(--text-secondary);">' + (isEn ? 'Drag any section card with 3D motion to reorder, or use ▲ ▼ and Hide/Show.' : 'اسحب أي بطاقة بحركة ثلاثية الأبعاد لإعادة ترتيبها أو استخدم أزرار ▲ ▼ والإخفاء والإظهار.') + '</span>' +
             '</div>' +
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
               (hiddenQuickRestore.length ? '<button type="button" class="btn btn-sm" id="dash-cust-show-all">' + (isEn ? 'Show All Hidden (' + hiddenQuickRestore.length + ')' : 'إظهار المخفي (' + hiddenQuickRestore.length + ')') + '</button>' : '') +
@@ -1513,6 +1671,8 @@
 
       var justDroppedId = state._justDroppedSec || '';
       if (justDroppedId) state._justDroppedSec = '';
+      var flipBeforeRects = state._flipBeforeRects || null;
+      if (flipBeforeRects) state._flipBeforeRects = null;
       document.querySelectorAll('.rg-dash-drag-card').forEach(function (g) {
         if (g && g.parentNode) g.parentNode.removeChild(g);
       });
@@ -1521,15 +1681,19 @@
         ? '<div class="empty-state" style="grid-column:span 12;">' + (isEn ? 'No dashboard sections enabled for your account.' : 'لا توجد أقسام مفعلة في لوحة التحكم لهذا الحساب. تواصل مع المدير العام أو عدّل التخطيط.') + '</div>'
         : orderedVisibleDefs.map(function (def, idx) {
             var spanCls = (sectionSpans && sectionSpans[def.id]) ? sectionSpans[def.id] : 'dash-sec-full';
+            var isExpanded = Boolean(state.expandedSections && state.expandedSections[def.id]);
             var isHiddenUser = visBySec[def.id].hiddenByUser;
-            var spanLabel = spanCls === 'dash-sec-half-wide'
-              ? (isEn ? 'Wide Card' : 'بطاقة عريضة')
-              : (spanCls === 'dash-sec-half-narrow'
-                ? (isEn ? 'Side Card' : 'بطاقة جانبية')
-                : (isEn ? 'Full Width' : 'عرض كامل'));
+            var spanLabel = isExpanded
+              ? (isEn ? 'Expanded' : 'عرض موسع')
+              : (spanCls === 'dash-sec-half-wide'
+                ? (isEn ? 'Wide Card' : 'بطاقة عريضة')
+                : (spanCls === 'dash-sec-half-narrow'
+                  ? (isEn ? 'Side Card' : 'بطاقة جانبية')
+                  : (isEn ? 'Full Width' : 'عرض كامل')));
+            var cardTitleText = isEn ? def.labelEn : def.labelAr;
             var custHeader = isCustomizeMode
-              ? ('<div class="dash-sec-cust-bar" data-card-title="' + esc(isEn ? def.labelEn : def.labelAr) + '" data-card-span="' + esc(spanLabel) + '">' +
-                  '<span class="dash-sec-cust-bar-title"><span class="rg-drag-handle" aria-hidden="true">⋮⋮</span> <span>' + esc(isEn ? def.labelEn : def.labelAr) + '</span>' + (isHiddenUser ? ' <span class="status-tag status-warning">' + (isEn ? 'Hidden' : 'مخفي') + '</span>' : '') + '<span class="dash-sec-drop-cue">· ' + (isEn ? 'Drop here' : 'إفلات هنا') + '</span></span>' +
+              ? ('<div class="dash-sec-cust-bar" data-card-title="' + esc(cardTitleText) + '" data-card-span="' + esc(spanLabel) + '">' +
+                  '<span class="dash-sec-cust-bar-title"><span class="rg-drag-handle" aria-hidden="true">⋮⋮</span> <span>' + esc(cardTitleText) + '</span>' + (isHiddenUser ? ' <span class="status-tag status-warning">' + (isEn ? 'Hidden' : 'مخفي') + '</span>' : '') + '<span class="dash-sec-drop-cue">· ' + (isEn ? 'Drop here' : 'إفلات هنا') + '</span></span>' +
                   '<div style="display:flex;gap:6px;align-items:center;">' +
                     '<button type="button" class="btn btn-sm dash-sec-move" data-dir="up" data-sec="' + def.id + '" ' + (idx === 0 ? 'disabled' : '') + '>▲</button>' +
                     '<button type="button" class="btn btn-sm dash-sec-move" data-dir="down" data-sec="' + def.id + '" ' + (idx === orderedVisibleDefs.length - 1 ? 'disabled' : '') + '>▼</button>' +
@@ -1537,7 +1701,7 @@
                   '</div>' +
                 '</div>')
               : '';
-            return '<div class="dash-sec-wrap ' + spanCls + (isCustomizeMode ? ' is-customizing' : '') + (isHiddenUser ? ' is-user-hidden-preview' : '') + (justDroppedId === def.id ? ' is-just-dropped' : '') + '" data-dash-sec="' + def.id + '">' +
+            return '<div class="dash-sec-wrap ' + spanCls + (isExpanded ? ' is-expanded' : '') + (isCustomizeMode ? ' is-customizing' : '') + (isHiddenUser ? ' is-user-hidden-preview' : '') + (justDroppedId === def.id ? ' is-just-dropped' : '') + '" data-dash-sec="' + def.id + '" data-card-title="' + esc(cardTitleText) + '" data-card-span="' + esc(spanLabel) + '">' +
               custHeader +
               buildSectionBodyHtml(def.id) +
             '</div>';
@@ -1625,143 +1789,342 @@
         });
       }
 
+      function captureSectionRects() {
+        var rects = {};
+        container.querySelectorAll('.dash-sec-wrap[data-dash-sec]').forEach(function (el) {
+          var sid = el.getAttribute('data-dash-sec');
+          if (sid) rects[sid] = el.getBoundingClientRect();
+        });
+        return rects;
+      }
+
+      if (flipBeforeRects && !prefersReducedMotion() && root.RGCrmStudioCore && typeof root.RGCrmStudioCore.computeFlipDeltas === 'function') {
+        var flipAfterRects = captureSectionRects();
+        var deltas = root.RGCrmStudioCore.computeFlipDeltas(flipBeforeRects, flipAfterRects);
+        var movedEls = [];
+        Object.keys(deltas).forEach(function (sid) {
+          if (sid === justDroppedId) return;
+          var el = container.querySelector('.dash-sec-wrap[data-dash-sec="' + sid + '"]');
+          if (!el) return;
+          el.style.transition = 'none';
+          el.style.transform = 'translate3d(' + deltas[sid].dx + 'px, ' + deltas[sid].dy + 'px, 0)';
+          movedEls.push(el);
+        });
+        if (movedEls.length) {
+          void container.offsetWidth;
+          root.requestAnimationFrame(function () {
+            movedEls.forEach(function (el) {
+              el.style.transition = '';
+              el.classList.add('rg-flip-animating');
+              el.style.transform = 'translate3d(0, 0, 0)';
+              root.setTimeout(function () {
+                if (el && el.isConnected) {
+                  el.classList.remove('rg-flip-animating');
+                  el.style.transform = '';
+                }
+              }, 360);
+            });
+          });
+        }
+      }
+
+      // Bind Expand/Restore Widget Span Controls
+      container.querySelectorAll('[data-dash-expand]').forEach(function (expBtn) {
+        expBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          var sec = expBtn.getAttribute('data-dash-expand');
+          if (!sec) return;
+          state._flipBeforeRects = captureSectionRects();
+          state.expandedSections[sec] = !state.expandedSections[sec];
+          var wrapEl = expBtn.closest('.dash-sec-wrap[data-dash-sec]');
+          if (wrapEl) {
+            wrapEl.classList.toggle('is-expanded', Boolean(state.expandedSections[sec]));
+            var nextTitle = state.expandedSections[sec]
+              ? (isEn ? 'Restore width' : 'استعادة العرض')
+              : (isEn ? 'Expand width' : 'توسيع البطاقة');
+            expBtn.setAttribute('title', nextTitle);
+            expBtn.setAttribute('aria-label', nextTitle);
+            expBtn.setAttribute('aria-pressed', state.expandedSections[sec] ? 'true' : 'false');
+            expBtn.querySelector('svg').innerHTML = state.expandedSections[sec]
+              ? '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'
+              : '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>';
+          }
+          // FLIP animate neighbor shifts smoothly
+          if (!prefersReducedMotion() && root.RGCrmStudioCore && state._flipBeforeRects) {
+            var afterExpRects = captureSectionRects();
+            var expDeltas = root.RGCrmStudioCore.computeFlipDeltas(state._flipBeforeRects, afterExpRects);
+            state._flipBeforeRects = null;
+            Object.keys(expDeltas).forEach(function (sid) {
+              var el = container.querySelector('.dash-sec-wrap[data-dash-sec="' + sid + '"]');
+              if (!el) return;
+              el.style.transition = 'none';
+              el.style.transform = 'translate3d(' + expDeltas[sid].dx + 'px, ' + expDeltas[sid].dy + 'px, 0)';
+              void el.offsetWidth;
+              el.style.transition = '';
+              el.classList.add('rg-flip-animating');
+              el.style.transform = 'translate3d(0, 0, 0)';
+              root.setTimeout(function () {
+                if (el && el.isConnected) {
+                  el.classList.remove('rg-flip-animating');
+                  el.style.transform = '';
+                }
+              }, 360);
+            });
+          }
+          // Resize any Chart.js instances cleanly after span change
+          root.setTimeout(function () {
+            Object.keys(chartInstances).forEach(function (cid) {
+              if (chartInstances[cid] && typeof chartInstances[cid].resize === 'function') {
+                try { chartInstances[cid].resize(); } catch (_reErr) {}
+              }
+            });
+          }, 60);
+        });
+      });
+
+      function commitReorderAndAnimate(srcId, targetId, saveImmediately) {
+        if (!core || !core.reorderListByDragDrop || !srcId || !targetId || srcId === targetId) return;
+        state._flipBeforeRects = captureSectionRects();
+        state._justDroppedSec = srcId;
+        var baseList = (state.draftOrder || activeOrder).slice();
+        var reordered = core.reorderListByDragDrop(baseList, srcId, targetId);
+        if (saveImmediately) {
+          layoutPrefs.dashOrder = reordered;
+          if (ctx.saveLayoutPrefs) {
+            ctx.saveLayoutPrefs({ dashOrder: reordered }, { reRenderNav: false }).catch(function () {});
+          }
+          ctx.toast(isEn ? 'Widget order updated.' : 'تم تحديث ترتيب بطاقات لوحة التحكم.');
+        } else {
+          state.draftOrder = reordered;
+        }
+        render(container, ctx, { forceRebuild: true, localOnly: true });
+      }
+
+      // Keyboard reordering on any [data-dash-drag-grip] handle
+      container.querySelectorAll('[data-dash-drag-grip]').forEach(function (gripBtn) {
+        gripBtn.addEventListener('keydown', function (kev) {
+          if (!kev || (kev.key !== 'ArrowUp' && kev.key !== 'ArrowDown')) return;
+          var secId = gripBtn.getAttribute('data-dash-drag-grip');
+          if (!secId || !core || !core.moveOrderItem) return;
+          kev.preventDefault();
+          var dir = kev.key === 'ArrowUp' ? 'up' : 'down';
+          var visibleIds = orderedVisibleDefs.map(function (d) { return d.id; });
+          var reorderedVis = core.moveOrderItem(visibleIds, secId, dir);
+          var curFull = (state.draftOrder || activeOrder).slice();
+          var cursor = 0;
+          var nextFull = curFull.map(function (id) {
+            return visibleIds.indexOf(id) !== -1 ? reorderedVis[cursor++] : id;
+          });
+          state._flipBeforeRects = captureSectionRects();
+          state._justDroppedSec = secId;
+          if (isCustomizeMode) {
+            state.draftOrder = nextFull;
+          } else {
+            layoutPrefs.dashOrder = nextFull;
+            if (ctx.saveLayoutPrefs) {
+              ctx.saveLayoutPrefs({ dashOrder: nextFull }, { reRenderNav: false }).catch(function () {});
+            }
+          }
+          render(container, ctx, { forceRebuild: true, localOnly: true });
+        });
+      });
+
+      // Physical 3D Pointer Drag & Drop (Customize Bar + Direct Drag Grips)
+      function attach3dDragTrigger(triggerEl, secEl, optsTrigger) {
+        if (!triggerEl || !secEl) return;
+        triggerEl.addEventListener('pointerdown', function (ev) {
+          if (ev.button && ev.button !== 0) return;
+          if (!optsTrigger.isGrip && ev.target && ev.target.closest && ev.target.closest('button:not([data-dash-drag-grip]), a, input, select, textarea, canvas, .chart-canvas-wrap, [data-no-drag]')) return;
+
+          var srcId = secEl.getAttribute('data-dash-sec') || '';
+          if (!srcId) return;
+
+          var startX = ev.clientX;
+          var startY = ev.clientY;
+          var lastX = startX;
+          var lastY = startY;
+          var prevX = startX;
+          var prevY = startY;
+          var lastTs = Date.now();
+          var vx = 0;
+          var vy = 0;
+          var activeDrag = false;
+          var dropTargetId = '';
+          var ghostEl = null;
+          var rafId = 0;
+          var decayRafId = 0;
+          var scrollInterval = 0;
+          var reduced = prefersReducedMotion();
+          var studioCore = root.RGCrmStudioCore;
+
+          function extractLiveSnippet() {
+            var countEl = secEl.querySelector('.chart-sub-hint, .kpi-hero-val, #dash-radar-count');
+            var countTxt = countEl ? String(countEl.textContent || '').trim() : '';
+            if (countTxt && countTxt.length <= 42) return countTxt;
+            var headingEl = secEl.querySelector('.chart-card-title');
+            return headingEl ? String(headingEl.textContent || '').trim().slice(0, 40) : '';
+          }
+
+          function buildGhostCard() {
+            var cardTitle = secEl.getAttribute('data-card-title') || srcId;
+            var cardSpan = secEl.getAttribute('data-card-span') || '';
+            var snippet = extractLiveSnippet();
+            var g = document.createElement('div');
+            g.className = 'rg-dash-drag-card';
+            g.setAttribute('dir', isEn ? 'ltr' : 'rtl');
+            g.innerHTML =
+              '<div class="rg-dash-drag-card-head">' +
+                '<div class="rg-dash-drag-card-title">' +
+                  '<span class="rg-drag-handle" aria-hidden="true">⋮⋮</span>' +
+                  '<span>' + esc(cardTitle) + '</span>' +
+                '</div>' +
+                '<span class="rg-dash-drag-card-meta">' + esc(cardSpan) + '</span>' +
+              '</div>' +
+              (snippet ? '<div class="rg-dash-drag-card-metric">' + esc(snippet) + '</div>' : '') +
+              '<div class="rg-dash-drag-card-bars"><span></span><span></span></div>';
+            document.body.appendChild(g);
+            return g;
+          }
+
+          function applyGhostPhysics(cx, cy, curVx, curVy, isPickingUp) {
+            if (!ghostEl) return;
+            var w = ghostEl.offsetWidth || 348;
+            var h = ghostEl.offsetHeight || 90;
+            var tx = Math.round(cx - w / 2);
+            var ty = Math.round(cy - Math.min(30, h * 0.34));
+            if (studioCore && typeof studioCore.computeDragTiltPhysics === 'function') {
+              var phys = studioCore.computeDragTiltPhysics(curVx, curVy, {
+                isPickingUp: Boolean(isPickingUp),
+                isEn: isEn,
+                reducedMotion: reduced
+              });
+              ghostEl.style.transform = 'translate3d(' + tx + 'px, ' + ty + 'px, 0) ' + phys.tiltCss;
+              ghostEl.style.boxShadow = phys.shadowCss;
+            } else {
+              var fallbackTilt = reduced ? '' : ' perspective(1100px) scale(1.035) rotateZ(' + (isEn ? '-1deg' : '1deg') + ')';
+              ghostEl.style.transform = 'translate3d(' + tx + 'px, ' + ty + 'px, 0)' + fallbackTilt;
+            }
+          }
+
+          function scheduleVelocityDecay() {
+            if (decayRafId) root.cancelAnimationFrame(decayRafId);
+            function tickDecay() {
+              if (!activeDrag || !ghostEl) return;
+              vx *= 0.84;
+              vy *= 0.84;
+              if (Math.abs(vx) < 0.08 && Math.abs(vy) < 0.08) {
+                vx = 0;
+                vy = 0;
+                applyGhostPhysics(lastX, lastY, 0, 0, false);
+                decayRafId = 0;
+                return;
+              }
+              applyGhostPhysics(lastX, lastY, vx, vy, false);
+              decayRafId = root.requestAnimationFrame(tickDecay);
+            }
+            decayRafId = root.requestAnimationFrame(tickDecay);
+          }
+
+          function startActiveDrag(cx, cy) {
+            activeDrag = true;
+            secEl.classList.add('is-dragging');
+            document.body.style.userSelect = 'none';
+            ghostEl = buildGhostCard();
+            applyGhostPhysics(cx, cy, vx, vy, true);
+            scrollInterval = root.setInterval(function () {
+              if (!activeDrag) return;
+              var vh = root.innerHeight || document.documentElement.clientHeight || 800;
+              if (lastY < 44) root.scrollBy(0, -10);
+              else if (lastY > vh - 44) root.scrollBy(0, 10);
+            }, 24);
+          }
+
+          function updateDropTarget(cx, cy) {
+            var hitEl = document.elementFromPoint(cx, cy);
+            var targetSec = hitEl && hitEl.closest ? hitEl.closest('.dash-sec-wrap[data-dash-sec]') : null;
+            container.querySelectorAll('.dash-sec-wrap').forEach(function (w) {
+              w.classList.remove('is-drop-target');
+            });
+            if (targetSec && targetSec !== secEl) {
+              dropTargetId = targetSec.getAttribute('data-dash-sec') || '';
+              targetSec.classList.add('is-drop-target');
+            } else {
+              dropTargetId = '';
+            }
+          }
+
+          function onMove(mv) {
+            lastX = mv.clientX;
+            lastY = mv.clientY;
+            var nowTs = Date.now();
+            var dt = Math.max(4, nowTs - lastTs);
+            lastTs = nowTs;
+            var dx = lastX - prevX;
+            var dy = lastY - prevY;
+            prevX = lastX;
+            prevY = lastY;
+
+            if (!activeDrag) {
+              if (Math.hypot(lastX - startX, lastY - startY) < 6) return;
+              startActiveDrag(lastX, lastY);
+            }
+
+            if (studioCore && typeof studioCore.smoothDragVelocity === 'function') {
+              var sv = studioCore.smoothDragVelocity(vx, vy, dx, dy, dt, 0.36);
+              vx = sv.vx;
+              vy = sv.vy;
+            }
+
+            if (rafId) root.cancelAnimationFrame(rafId);
+            rafId = root.requestAnimationFrame(function () {
+              applyGhostPhysics(lastX, lastY, vx, vy, false);
+              updateDropTarget(lastX, lastY);
+            });
+            scheduleVelocityDecay();
+          }
+
+          function cleanupDrag(cancelled) {
+            document.removeEventListener('pointermove', onMove);
+            document.removeEventListener('pointerup', onUp);
+            document.removeEventListener('pointercancel', onCancel);
+            document.removeEventListener('keydown', onKeyDown);
+            if (rafId) { root.cancelAnimationFrame(rafId); rafId = 0; }
+            if (decayRafId) { root.cancelAnimationFrame(decayRafId); decayRafId = 0; }
+            if (scrollInterval) { root.clearInterval(scrollInterval); scrollInterval = 0; }
+            document.body.style.userSelect = '';
+            if (ghostEl && ghostEl.parentNode) {
+              ghostEl.parentNode.removeChild(ghostEl);
+            }
+            ghostEl = null;
+            container.querySelectorAll('.dash-sec-wrap').forEach(function (w) {
+              w.classList.remove('is-dragging', 'is-drop-target');
+            });
+            if (!cancelled && activeDrag && srcId && dropTargetId && srcId !== dropTargetId) {
+              commitReorderAndAnimate(srcId, dropTargetId, !isCustomizeMode);
+            }
+            activeDrag = false;
+          }
+
+          function onUp() { cleanupDrag(false); }
+          function onCancel() { cleanupDrag(true); }
+          function onKeyDown(kev) { if (kev && kev.key === 'Escape') cleanupDrag(true); }
+
+          document.addEventListener('pointermove', onMove, { passive: true });
+          document.addEventListener('pointerup', onUp);
+          document.addEventListener('pointercancel', onCancel);
+          document.addEventListener('keydown', onKeyDown);
+        });
+      }
+
+      container.querySelectorAll('.dash-sec-wrap[data-dash-sec]').forEach(function (secEl) {
+        var gripEl = secEl.querySelector('[data-dash-drag-grip]');
+        if (gripEl) attach3dDragTrigger(gripEl, secEl, { isGrip: true });
+      });
+
       if (isCustomizeMode) {
         container.querySelectorAll('.dash-sec-wrap .dash-sec-cust-bar').forEach(function (barEl) {
-          barEl.addEventListener('pointerdown', function (ev) {
-            if (ev.button && ev.button !== 0) return;
-            if (ev.target && ev.target.closest && ev.target.closest('button, a, input, select, textarea')) return;
-            var secEl = barEl.closest('.dash-sec-wrap[data-dash-sec]');
-            if (!secEl) return;
-
-            var srcId = secEl.getAttribute('data-dash-sec') || '';
-            if (!srcId) return;
-
-            var startX = ev.clientX;
-            var startY = ev.clientY;
-            var lastX = startX;
-            var lastY = startY;
-            var activeDrag = false;
-            var dropTargetId = '';
-            var ghostEl = null;
-            var rafId = 0;
-            var scrollInterval = 0;
-            var reduced = prefersReducedMotion();
-
-            function buildGhostCard() {
-              var cardTitle = barEl.getAttribute('data-card-title') || srcId;
-              var cardSpan = barEl.getAttribute('data-card-span') || '';
-              var g = document.createElement('div');
-              g.className = 'rg-dash-drag-card';
-              g.setAttribute('dir', isEn ? 'ltr' : 'rtl');
-              g.innerHTML =
-                '<div class="rg-dash-drag-card-head">' +
-                  '<div class="rg-dash-drag-card-title">' +
-                    '<span class="rg-drag-handle" aria-hidden="true">⋮⋮</span>' +
-                    '<span>' + esc(cardTitle) + '</span>' +
-                  '</div>' +
-                  '<span class="rg-dash-drag-card-meta">' + esc(cardSpan) + '</span>' +
-                '</div>' +
-                '<div class="rg-dash-drag-card-bars"><span></span><span></span></div>';
-              document.body.appendChild(g);
-              return g;
-            }
-
-            function positionGhost(cx, cy) {
-              if (!ghostEl) return;
-              var w = ghostEl.offsetWidth || 320;
-              var h = ghostEl.offsetHeight || 82;
-              var tx = Math.round(cx - w / 2);
-              var ty = Math.round(cy - Math.min(28, h * 0.35));
-              var tilt = reduced ? '' : ' scale(1.03) rotate(' + (isEn ? '-1.5deg' : '1.5deg') + ')';
-              ghostEl.style.transform = 'translate3d(' + tx + 'px, ' + ty + 'px, 0)' + tilt;
-            }
-
-            function startActiveDrag(cx, cy) {
-              activeDrag = true;
-              secEl.classList.add('is-dragging');
-              document.body.style.userSelect = 'none';
-              ghostEl = buildGhostCard();
-              positionGhost(cx, cy);
-              scrollInterval = root.setInterval(function () {
-                if (!activeDrag) return;
-                var vh = root.innerHeight || document.documentElement.clientHeight || 800;
-                if (lastY < 68) root.scrollBy(0, -14);
-                else if (lastY > vh - 68) root.scrollBy(0, 14);
-              }, 24);
-            }
-
-            function updateDropTarget(cx, cy) {
-              var hitEl = document.elementFromPoint(cx, cy);
-              var targetSec = hitEl && hitEl.closest ? hitEl.closest('.dash-sec-wrap[data-dash-sec]') : null;
-              container.querySelectorAll('.dash-sec-wrap').forEach(function (w) {
-                w.classList.remove('is-drop-target');
-              });
-              if (targetSec && targetSec !== secEl) {
-                dropTargetId = targetSec.getAttribute('data-dash-sec') || '';
-                targetSec.classList.add('is-drop-target');
-              } else {
-                dropTargetId = '';
-              }
-            }
-
-            function onMove(mv) {
-              lastX = mv.clientX;
-              lastY = mv.clientY;
-              if (!activeDrag) {
-                if (Math.hypot(lastX - startX, lastY - startY) < 6) return;
-                startActiveDrag(lastX, lastY);
-              }
-              if (rafId) root.cancelAnimationFrame(rafId);
-              rafId = root.requestAnimationFrame(function () {
-                positionGhost(lastX, lastY);
-                updateDropTarget(lastX, lastY);
-              });
-            }
-
-            function cleanupDrag(cancelled) {
-              document.removeEventListener('pointermove', onMove);
-              document.removeEventListener('pointerup', onUp);
-              document.removeEventListener('pointercancel', onCancel);
-              document.removeEventListener('keydown', onKeyDown);
-              if (rafId) {
-                root.cancelAnimationFrame(rafId);
-                rafId = 0;
-              }
-              if (scrollInterval) {
-                root.clearInterval(scrollInterval);
-                scrollInterval = 0;
-              }
-              document.body.style.userSelect = '';
-              if (ghostEl && ghostEl.parentNode) {
-                ghostEl.parentNode.removeChild(ghostEl);
-              }
-              ghostEl = null;
-              container.querySelectorAll('.dash-sec-wrap').forEach(function (w) {
-                w.classList.remove('is-dragging', 'is-drop-target');
-              });
-              if (!cancelled && activeDrag && srcId && dropTargetId && srcId !== dropTargetId && core && core.reorderListByDragDrop) {
-                state._justDroppedSec = srcId;
-                state.draftOrder = core.reorderListByDragDrop(state.draftOrder || activeOrder, srcId, dropTargetId);
-                render(container, ctx, { forceRebuild: true, localOnly: true });
-              }
-              activeDrag = false;
-            }
-
-            function onUp() {
-              cleanupDrag(false);
-            }
-            function onCancel() {
-              cleanupDrag(true);
-            }
-            function onKeyDown(kev) {
-              if (kev && kev.key === 'Escape') cleanupDrag(true);
-            }
-
-            document.addEventListener('pointermove', onMove, { passive: true });
-            document.addEventListener('pointerup', onUp);
-            document.addEventListener('pointercancel', onCancel);
-            document.addEventListener('keydown', onKeyDown);
-          });
+          var secEl = barEl.closest('.dash-sec-wrap[data-dash-sec]');
+          attach3dDragTrigger(barEl, secEl, { isGrip: false });
         });
 
         container.querySelectorAll('.dash-sec-move').forEach(function (mBtn) {
@@ -1769,6 +2132,8 @@
             var sec = mBtn.getAttribute('data-sec');
             var dir = mBtn.getAttribute('data-dir');
             if (core && core.moveOrderItem) {
+              state._flipBeforeRects = captureSectionRects();
+              state._justDroppedSec = sec;
               var visibleIds = orderedVisibleDefs.map(function (d) { return d.id; });
               var reorderedVis = core.moveOrderItem(visibleIds, sec, dir);
               var curFull = (state.draftOrder || activeOrder).slice();
@@ -2013,11 +2378,12 @@
           });
         }
 
-        await root.RGReports.exportExcelWorkbook(sheets, 'rental-gate-dashboard.xlsx', {
+        var xlRes = await root.RGReports.exportExcelWorkbook(sheets, 'rental-gate-dashboard.xlsx', {
           lang: ctx.lang,
           title: dashTitle,
           periodText: periodStr
         });
+        if (xlRes && xlRes.studioOpened) return;
         ctx.toast(isEn ? 'Dashboard exported to Excel successfully.' : 'تم تصدير ملخص لوحة التحكم إلى Excel بنجاح.');
       }
 
@@ -2303,7 +2669,7 @@
         if (res && res.aborted) return;
 
         if (!res || !res.success || !res.data || typeof res.data !== 'object') {
-          var hasRenderedKpis = Boolean(prevDash && sectionsHost && sectionsHost.querySelector('#dash-kpis-hero'));
+          var hasRenderedKpis = Boolean(prevDash && sectionsHost && sectionsHost.querySelector('#dash-kpis-hero .kpi-hero-card'));
           if (hasRenderedKpis) {
             if (!pOpts.silentRefresh && ctx && typeof ctx.toast === 'function') {
               ctx.toast((res && res.message) || (isEn ? 'Unable to sync latest stats — showing last verified snapshot.' : 'تعذر مزامنة أحدث الإحصائيات — يتم الاحتفاظ بآخر أرقام صحيحة.'), true);
@@ -2339,7 +2705,7 @@
         dashDeltaState.todayRadarCounts = Object.assign({}, dashData.todayRadarCounts);
       }
 
-      var hasRenderedHero = Boolean(sectionsHost && sectionsHost.querySelector('#dash-kpis-hero'));
+      var hasRenderedHero = Boolean(sectionsHost && sectionsHost.querySelector('#dash-kpis-hero .kpi-hero-card'));
       var snapshotChanged = !prevDash || !hasRenderedHero || Boolean(pOpts.forceRepaint) || (
         typeof core.haveDashboardSnapshotsChanged === 'function'
           ? core.haveDashboardSnapshotsChanged(prevDash, dashData)
@@ -2440,6 +2806,7 @@
 
     await loadAndPaint({
       isUpdate: isShellMounted,
+      forceRepaint: !isShellMounted,
       silentRefresh: Boolean(options.silent),
       localOnly: Boolean(options.localOnly)
     });

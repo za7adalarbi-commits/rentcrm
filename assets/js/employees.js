@@ -294,9 +294,6 @@
                 (isSelf ? '<span class="status-tag status-neutral">أنت</span>' : '') +
                 (isTargetDev ? '<span class="status-tag status-danger">المبرمج</span>' : '') +
                 (activeDel ? '<span class="rg-delegation-pill">تفويض مشرف مؤقت</span>' : '') +
-                ((canMutateTarget && canUseDeleteEmpAction) ? (
-                  '<button type="button" class="btn btn-sm btn-danger emp-del-btn" data-id="' + esc(e.id) + '" data-name="' + esc(e.name) + '" data-confirm="0" aria-label="حذف الموظف ' + esc(e.name) + '">حذف</button>'
-                ) : '') +
               '</div>' +
               (e.phone ? '<div class="text-[11px] mt-1 font-mono cell-phone" style="color:var(--text-muted);" dir="ltr">' + esc(e.phone) + '</div>' : '') +
             '</td>' +
@@ -306,17 +303,10 @@
               '<div class="text-xs font-semibold" style="color:var(--text-primary);">' + esc(roleLabels[e.role] || e.role) + '</div>' +
               '<div class="text-[11px] tabular-nums" style="color:var(--text-muted);">' + permsList.length + ' صلاحية · ' + secSummary.visibleMainCount + '/' + secSummary.totalMainCount + ' قسم</div>' +
             '</td>' +
-            '<td>' +
-              '<div class="flex items-center gap-1.5 flex-wrap">' +
-                '<span class="status-tag emp-status-tag ' + (isActive ? 'status-success' : 'status-danger') + '">' +
-                  (isActive ? 'نشط' : 'متوقف عن النشاط') +
-                '</span>' +
-                ((canMutateTarget && canUseDeleteEmpAction) ? (
-                  '<button type="button" class="btn btn-sm emp-toggle-btn ' + (isActive ? 'btn-danger' : 'btn-primary') + '" data-id="' + esc(e.id) + '" data-next="' + (isActive ? 'disabled' : 'active') + '" title="' + (isActive ? 'إيقاف نشاط الموظف فوراً' : 'تشغيل نشاط الموظف') + '">' +
-                    (isActive ? 'إيقاف' : 'تفعيل') +
-                  '</button>'
-                ) : '') +
-              '</div>' +
+            '<td class="whitespace-nowrap">' +
+              '<span class="status-tag emp-status-tag ' + (isActive ? 'status-success' : 'status-danger') + '">' +
+                (isActive ? 'نشط' : 'متوقف عن النشاط') +
+              '</span>' +
             '</td>' +
             '<td class="tabular-nums text-xs font-semibold">' + resCnt + '</td>' +
             '<td class="tabular-nums text-xs font-semibold">' + fuCnt + '</td>' +
@@ -329,20 +319,30 @@
               '</div>' +
             '</td>' +
             ((canManage || canCustomizeUi) ? (
-              '<td class="whitespace-nowrap">' +
-                '<div class="flex items-center gap-1.5">' +
+              '<td class="table-actions-cell">' +
+                '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:210px;">' +
                   (canEditTarget ? '<button type="button" class="btn btn-sm ' + (isTargetDev ? 'btn-primary emp-edit-dev-btn rg-ui-edit-dev-btn ' : '') + 'emp-edit-btn" data-id="' + esc(e.id) + '" aria-label="تعديل بيانات ' + esc(e.name) + '">' + (isTargetDev ? 'تعديل بيانات المبرمج' : 'تعديل') + '</button>' : '') +
                   (canCustomizeTargetSections ? '<button type="button" class="btn btn-sm emp-sections-btn" data-id="' + esc(e.id) + '" title="إظهار أو إخفاء الأقسام وعناصر الواجهة لهذا الموظف">الأقسام</button>' : '') +
                   (canImpersonateRow ? '<button type="button" class="btn btn-sm emp-impersonate-btn" data-id="' + esc(e.id) + '" title="معاينة النظام بصلاحيات هذا الموظف">محاكاة</button>' : '') +
-                  ((!canEditTarget && !canImpersonateRow && !canCustomizeTargetSections) ? '<span class="text-xs" style="color:var(--text-muted);">—</span>' : '') +
+                  ((canMutateTarget && canUseDeleteEmpAction) ? (
+                    '<button type="button" class="btn btn-sm emp-toggle-btn ' + (isActive ? 'btn-danger' : 'btn-primary') + '" data-id="' + esc(e.id) + '" data-next="' + (isActive ? 'disabled' : 'active') + '" title="' + (isActive ? 'إيقاف نشاط الموظف فوراً' : 'تشغيل نشاط الموظف') + '">' +
+                      (isActive ? 'إيقاف' : 'تفعيل') +
+                    '</button>' +
+                    '<button type="button" class="btn btn-sm btn-danger emp-del-btn" data-id="' + esc(e.id) + '" data-name="' + esc(e.name) + '" data-confirm="0" aria-label="حذف الموظف ' + esc(e.name) + '">حذف</button>'
+                  ) : '') +
+                  ((!canEditTarget && !canImpersonateRow && !canCustomizeTargetSections && !(canMutateTarget && canUseDeleteEmpAction)) ? '<span class="text-xs" style="color:var(--text-muted);">—</span>' : '') +
                 '</div>' +
               '</td>'
             ) : '') +
           '</tr>';
         }).join(''));
 
+    var empActiveCnt = items.filter(function (it) { return it && it.status === 'active'; }).length;
+    var empAssignedSum = items.reduce(function (acc, it) { return acc + Number(it && (it.reservationsCount !== undefined ? it.reservationsCount : (it.stats && it.stats.assignedCount)) || 0); }, 0);
+    var empPrbSum = items.reduce(function (acc, it) { return acc + Number(it && (it.problemsCount !== undefined ? it.problemsCount : (it.stats && it.stats.openProblemsCount)) || 0); }, 0);
+
     container.innerHTML =
-      '<div class="flex flex-col gap-5" data-component="EmployeeManager">' +
+      '<div class="flex flex-col gap-5 rg-stagger-in" data-component="EmployeeManager">' +
         '<section class="surface-card" id="employee-manager-card">' +
           '<div class="section-header">' +
             '<div>' +
@@ -360,7 +360,7 @@
                       lang: ctx.lang
                     })
                   : (canExportPdf ? '<button type="button" class="btn btn-charcoal" id="emp-export-pdf">' + (isEn ? 'Export PDF' : 'تصدير PDF') + '</button>' : '')) +
-                ((canReassign && (!root.RGCrmCore || !root.RGCrmCore.canUserUseActionButton || root.RGCrmCore.canUserUseActionButton(user, 'act_bulk_reassign'))) ? '<button type="button" class="btn rg-ui-emp-transfer" id="emp-bulk-reassign-btn">🔄 تحويل حجوزات نهاية الوردية</button>' : '') +
+                ((canReassign && (!root.RGCrmCore || !root.RGCrmCore.canUserUseActionButton || root.RGCrmCore.canUserUseActionButton(user, 'act_bulk_reassign'))) ? '<button type="button" class="btn rg-ui-emp-transfer" id="emp-bulk-reassign-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg> تحويل حجوزات نهاية الوردية</button>' : '') +
                 ((canManage && canViewPresetsSub) ? '<button type="button" class="btn rg-ui-role-presets" id="emp-scroll-presets-btn">الصلاحيات الجاهزة (' + rolePresets.length + ')</button>' : '') +
                 (canCustomizeUi ? '<button type="button" class="btn" id="emp-dev-sections-btn">' + (isActorDeveloper ? 'إظهار / إخفاء الأقسام لكل موظف' : 'إظهار / إخفاء الأقسام والواجهة للموظفين') + '</button>' : '') +
                 (canCustomizeUi ? '<button type="button" class="btn" id="emp-dev-actions-btn">أزرار وإجراءات الجداول</button>' : '') +
@@ -369,6 +369,12 @@
                 (canManage ? '<button type="button" class="btn btn-primary rg-ui-emp-add" id="emp-add-btn">إضافة موظف جديد</button>' : '') +
               '</div>'
             ) : '') +
+          '</div>' +
+          '<div class="rg-emp-summary-strip" style="margin-bottom:14px;">' +
+            '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--text-muted);">' + (isEn ? 'Total Staff' : 'إجمالي الفريق') + '</span><strong class="text-lg font-extrabold tabular-nums">' + items.length + '</strong></div>' +
+            '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-success-text);">' + (isEn ? 'Active' : 'النشطون حالياً') + '</span><strong class="text-lg font-extrabold tabular-nums" style="color:var(--status-success-text);">' + empActiveCnt + '</strong></div>' +
+            '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-info-text);">' + (isEn ? 'Assigned Bookings' : 'الحجوزات المسندة') + '</span><strong class="text-lg font-extrabold tabular-nums" style="color:var(--status-info-text);">' + empAssignedSum + '</strong></div>' +
+            '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-danger-text);">' + (isEn ? 'Open Problems' : 'المشكلات المرتبطة') + '</span><strong class="text-lg font-extrabold tabular-nums" style="color:var(--status-danger-text);">' + empPrbSum + '</strong></div>' +
           '</div>' +
           stateErrorHtml +
           '<div class="table-wrap">' +
@@ -526,7 +532,7 @@
       }
       var dataEmp = buildEmployeesExportData();
       var repTitle = isEn ? 'Employees & Team Performance Report' : 'تقرير الموظفين ومؤشرات الأداء';
-      await root.RGReports.exportExcelWorkbook([{
+      var xlRes = await root.RGReports.exportExcelWorkbook([{
         name: isEn ? 'Employees' : 'الموظفون',
         title: repTitle,
         summaryItems: [
@@ -541,6 +547,7 @@
         lang: ctx.lang,
         title: repTitle
       });
+      if (xlRes && xlRes.studioOpened) return;
       if (ctx && ctx.toast) ctx.toast(isEn ? 'Employees exported to Excel.' : 'تم تصدير قائمة الموظفين إلى ملف Excel بنجاح.');
     }
 
@@ -929,7 +936,7 @@
           '<div id="pr-form-err" class="form-error hidden"></div>' +
           '<div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">' +
             (canPreviewPreset
-              ? '<button type="button" class="btn rg-preview-inline-btn" id="pr-preview-role-btn">👁️ معاينة النظام بهذا الدور</button>'
+              ? '<button type="button" class="btn rg-preview-inline-btn" id="pr-preview-role-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg> معاينة النظام بهذا الدور</button>'
               : '<span></span>') +
             '<button type="submit" class="btn btn-primary" id="pr-save-btn">' + (isEdit ? 'حفظ تعديلات الصلاحية الجاهزة' : 'حفظ الصلاحية الجاهزة') + '</button>' +
           '</div>' +
@@ -1351,7 +1358,7 @@
             '<div class="meta-inline"><span>' + esc(emp.jobTitle) + '</span><span>·</span><span>' + esc(roleLabels[emp.role] || emp.role) + '</span>' +
             (emp.phone ? '<span>·</span><span class="mono cell-phone" dir="ltr">' + esc(emp.phone) + '</span>' : '') + '</div></div>' +
             '<div class="toolbar-row" style="margin-bottom:0;">' +
-              (canPreviewTargetD ? '<button type="button" class="btn btn-sm btn-charcoal" id="emp-drawer-impersonate-btn">👁️ معاينة النظام بهذا الحساب</button>' : '') +
+              (canPreviewTargetD ? '<button type="button" class="btn btn-sm btn-charcoal" id="emp-drawer-impersonate-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg> معاينة النظام بهذا الحساب</button>' : '') +
               '<button type="button" class="btn btn-sm" id="emp-drawer-close">إغلاق</button>' +
             '</div>' +
           '</div>' +
@@ -1726,7 +1733,7 @@
             '<div id="emp-form-err" class="form-error hidden"></div>' +
             '<div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">' +
               (canPreviewEmp
-                ? '<button type="button" class="btn rg-preview-inline-btn" id="ef-preview-role-btn">👁️ معاينة النظام بهذا الدور</button>'
+                ? '<button type="button" class="btn rg-preview-inline-btn" id="ef-preview-role-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg> معاينة النظام بهذا الدور</button>'
                 : '<span></span>') +
               '<button type="submit" class="btn btn-primary" id="ef-save-btn">' + (isEdit ? 'حفظ التعديلات والصلاحيات' : 'إنشاء الحساب') + '</button>' +
             '</div>' +
@@ -2792,10 +2799,10 @@
               '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
                 '<span class="status-tag status-info tabular-nums" id="esec-summary-pill">العناصر الظاهرة: ' + summary.totalVisible + ' / ' + summary.totalAvailable + '</span>' +
                 (isActorDev ? ('<span class="status-tag ' + (appearInStats ? 'status-success' : 'status-warning') + '">' + (appearInStats ? 'يظهر في الإحصائيات' : 'مخفي من الإحصائيات') + '</span>') : '') +
-                '<button type="button" class="btn btn-sm" id="esec-jump-actions-btn">⚡ أزرار وإجراءات الجداول</button>' +
+                '<button type="button" class="btn btn-sm" id="esec-jump-actions-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> أزرار وإجراءات الجداول</button>' +
               '</div>' +
               '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-                (canPreviewTarget ? '<button type="button" class="btn btn-sm" id="esec-preview-btn">👁️ معاينة بحساب هذا الموظف</button>' : '') +
+                (canPreviewTarget ? '<button type="button" class="btn btn-sm" id="esec-preview-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg> معاينة بحساب هذا الموظف</button>' : '') +
               '</div>' +
             '</div>' +
             (isDevTarget ? (

@@ -426,7 +426,7 @@
             '<p class="section-subtitle">' + (isEn ? 'Matching results:' : 'إجمالي النتائج المطابقة:') + ' <strong class="tabular-nums" id="res-total-count">' + payload.total + '</strong> · ' + (isEn ? 'Claim bookings, track pickups/returns & calendar, or monitor 24h expiry radar' : 'يمكنك استلام أي حجز، متابعة التسليم والاستلام والتقويم، أو مراقبة رادار الانتهاء') + '</p>' +
           '</div>' +
           '<div class="toolbar-row" style="margin-bottom:0;">' +
-            (canLookupIdBtn ? '<button type="button" class="btn btn-sm btn-charcoal rg-ui-res-id-lookup" id="res-id-lookup-btn">🪪 ' + (isEn ? 'National ID Lookup' : 'بحث برقم الهوية') + '</button>' : '') +
+            (canLookupIdBtn ? '<button type="button" class="btn btn-sm btn-charcoal rg-ui-res-id-lookup" id="res-id-lookup-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><circle cx="8" cy="12" r="2"/><path d="M14 10h4"/><path d="M14 14h4"/></svg> ' + (isEn ? 'National ID Lookup' : 'بحث برقم الهوية') + '</button>' : '') +
             (canHandoverPdf ? '<button type="button" class="btn btn-sm rg-ui-handover-btn" id="res-handover-btn">' + (isEn ? 'Shift Handover (PDF)' : 'تسليم الوردية (PDF)') + '</button>' : '') +
             (canPullReservations ? '<button type="button" class="btn btn-charcoal rg-ui-res-pull-btn" id="res-pull-btn" title="جلب أحدث الحجوزات والتمديدات">' + t('pull_reservations') + '</button>' : '') +
             (canImportExcel ? '<button type="button" class="btn rg-ui-res-import-btn" id="res-import-xlsx">' + (isEn ? 'Import Excel' : 'استيراد من Excel') + '</button>' : '') +
@@ -489,67 +489,77 @@
               '</div>' +
             '</div>'
           ) : '') +
-          '<div class="rg-res-search-row">' +
-            '<div class="rg-res-search-field">' +
-              '<span class="rg-res-search-icon" aria-hidden="true">' +
-                '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
-              '</span>' +
-              '<input type="search" class="input" id="res-search" placeholder="' + t('search_placeholder') + '" aria-label="' + t('search_placeholder') + '" value="' + esc(state.search || '') + '">' +
+          '<div class="rg-filter-toolbar-shell rg-stagger-in">' +
+            '<div class="rg-filter-primary-row">' +
+              '<div class="rg-res-search-row">' +
+                '<div class="rg-res-search-field rg-filter-search-main">' +
+                  '<span class="rg-res-search-icon" aria-hidden="true">' +
+                    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+                  '</span>' +
+                  '<input type="search" class="input" id="res-search" placeholder="' + t('search_placeholder') + '" aria-label="' + t('search_placeholder') + '" value="' + esc(state.search || '') + '">' +
+                '</div>' +
+                '<div class="rg-res-search-field rg-res-number-search-field rg-filter-search-num">' +
+                  '<span class="rg-res-search-icon rg-res-hash-badge" aria-hidden="true">#</span>' +
+                  '<input type="search" class="input rg-res-number-input" id="res-number-search" placeholder="' + t('res_number_search_placeholder') + '" aria-label="' + t('res_number_search_label') + '" value="' + esc(state.reservationNumber || '') + '">' +
+                '</div>' +
+              '</div>' +
+              '<select class="select rg-filter-inline-select" id="res-company" aria-label="' + t('company') + '"><option value="">' + t('all_companies') + '</option>' +
+                ((state.company && facets.companies.indexOf(state.company) === -1 ? [state.company] : []).concat(facets.companies || [])).map(function (c) { return '<option value="' + esc(c) + '"' + (state.company === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') +
+              '</select>' +
+              '<select class="select rg-filter-inline-select" id="res-status" aria-label="' + t('status') + '"><option value="">' + t('all_statuses') + '</option>' +
+                (root.RGCrmCore.WORKFLOW_STATUS_OPTIONS || root.RGCrmCore.FOLLOWUP_STATUSES).map(function (s) { return '<option value="' + esc(s) + '"' + (state.status === s ? ' selected' : '') + '>' + esc(s) + '</option>'; }).join('') +
+              '</select>' +
+              '<select class="select rg-filter-inline-select" id="res-emp" aria-label="' + t('employee') + '"><option value="">' + t('all_employees') + '</option>' +
+                employees.map(function (e) { return '<option value="' + esc(e.id) + '"' + (state.employeeId === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>'; }).join('') +
+              '</select>' +
+              '<button type="button" class="rg-filter-toggle-btn rg-ui-res-extra-filter" id="res-adv-filter-toggle" aria-expanded="false" aria-controls="res-adv-filters-panel">' +
+                '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>' +
+                '<span>' + (isEn ? 'Advanced Filters' : 'فلاتر متقدمة') + '</span>' +
+                '<span class="rg-filter-count-dot hidden" id="res-adv-filter-count">0</span>' +
+              '</button>' +
+              '<button type="button" class="btn btn-sm" id="res-reset-filters">' + t('reset_filters') + '</button>' +
             '</div>' +
-            '<div class="rg-res-search-field rg-res-number-search-field">' +
-              '<span class="rg-res-search-icon rg-res-hash-badge" aria-hidden="true">#</span>' +
-              '<input type="search" class="input rg-res-number-input" id="res-number-search" placeholder="' + t('res_number_search_placeholder') + '" aria-label="' + t('res_number_search_label') + '" value="' + esc(state.reservationNumber || '') + '">' +
+            '<div id="res-adv-filters-panel" class="rg-filter-adv-panel hidden">' +
+              '<div class="rg-res-extra-filter-grid">' +
+                '<select class="select" id="res-branch" aria-label="' + t('branch') + '"><option value="">' + t('all_branches') + '</option>' +
+                  ((state.branch && facets.branches.indexOf(state.branch) === -1 ? [state.branch] : []).concat(facets.branches || [])).map(function (b) { return '<option value="' + esc(b) + '"' + (state.branch === b ? ' selected' : '') + '>' + esc(b) + '</option>'; }).join('') +
+                '</select>' +
+                '<select class="select" id="res-prio" aria-label="' + t('priority') + '"><option value="">' + t('all_priorities') + '</option>' +
+                  root.RGCrmCore.PROBLEM_PRIORITIES.map(function (p) { return '<option value="' + esc(p) + '"' + (state.priority === p ? ' selected' : '') + '>' + esc(p) + '</option>'; }).join('') +
+                '</select>' +
+                '<div class="rg-res-date-field" id="res-from-wrap">' +
+                  '<label class="rg-res-date-label" for="res-from"><span>' + (isEn ? 'Start Date (Optional)' : 'من تاريخ (البداية · اختياري)') + '</span></label>' +
+                  '<input type="date" class="input" id="res-from" data-rg-range-pair="res-filter-range" data-rg-range-role="start" value="' + esc(state.dateFrom || '') + '" aria-label="' + t('from_date') + '">' +
+                '</div>' +
+                '<div class="rg-res-date-field" id="res-to-wrap">' +
+                  '<label class="rg-res-date-label" for="res-to">' +
+                    '<span>' + (isEn ? 'End Date (Works Standalone)' : 'تاريخ النهاية (يعمل بمفرده)') + '</span>' +
+                    '<span class="rg-res-standalone-tag" id="res-to-standalone-tag">' + (isEn ? 'Standalone ✓' : 'مستقل ✓') + '</span>' +
+                  '</label>' +
+                  '<input type="date" class="input" id="res-to" data-rg-range-pair="res-filter-range" data-rg-range-role="end" value="' + esc(state.dateTo || '') + '" aria-label="' + t('to_date') + '">' +
+                '</div>' +
+              '</div>' +
+              '<div class="rg-date-filter-hint rg-ui-res-extra-filter" id="res-date-filter-hint" role="status" aria-live="polite"></div>' +
+              '<div class="toolbar-row rg-ui-res-extra-filter" style="flex-wrap:wrap;margin-bottom:0;">' +
+                '<select class="select" id="res-time-field" aria-label="' + (isEn ? 'Time Filter Field' : 'نوع وقت الحركة') + '" style="width:auto;min-width:170px;">' +
+                  '<option value="both"' + (state.timeField === 'both' ? ' selected' : '') + '>' + (isEn ? 'Pickup or Return Time' : 'وقت التسليم أو الاستلام') + '</option>' +
+                  '<option value="start"' + (state.timeField === 'start' ? ' selected' : '') + '>' + (isEn ? 'Pickup Time (Start)' : 'وقت التسليم (البداية)') + '</option>' +
+                  '<option value="end"' + (state.timeField === 'end' ? ' selected' : '') + '>' + (isEn ? 'Return Time (End)' : 'وقت الاستلام / الإرجاع') + '</option>' +
+                '</select>' +
+                '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);">' +
+                  '<span>' + (isEn ? 'From:' : 'من الساعة:') + '</span>' +
+                  '<input type="time" class="input mono" id="res-time-from" value="' + esc(state.timeFrom || '') + '" style="width:128px;min-height:34px;">' +
+                '</label>' +
+                '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);">' +
+                  '<span>' + (isEn ? 'To:' : 'إلى الساعة:') + '</span>' +
+                  '<input type="time" class="input mono" id="res-time-to" value="' + esc(state.timeTo || '') + '" style="width:128px;min-height:34px;">' +
+                '</label>' +
+                '<label class="checkbox-item"><input type="checkbox" id="res-unfollowed"' + (state.unfollowedOnly ? ' checked' : '') + '> ' + t('unfollowed_only') + '</label>' +
+                '<label class="checkbox-item"><input type="checkbox" id="res-problems"' + (state.hasProblemsOnly ? ' checked' : '') + '> ' + t('has_problems_only') + '</label>' +
+                '<label class="checkbox-item"><input type="checkbox" id="res-overdue-unpaid"' + (state.overdueUnpaidOnly ? ' checked' : '') + '> ' + (isEn ? 'Overdue Return (No Paid Ext.)' : 'المتأخرة عن الإرجاع (بدون تمديد مدفوع)') + '</label>' +
+              '</div>' +
             '</div>' +
-          '</div>' +
-          '<div class="filter-grid filter-grid-4 rg-res-core-filter-grid">' +
-            '<select class="select" id="res-company" aria-label="' + t('company') + '"><option value="">' + t('all_companies') + '</option>' +
-              ((state.company && facets.companies.indexOf(state.company) === -1 ? [state.company] : []).concat(facets.companies || [])).map(function (c) { return '<option value="' + esc(c) + '"' + (state.company === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') +
-            '</select>' +
-            '<select class="select" id="res-branch" aria-label="' + t('branch') + '"><option value="">' + t('all_branches') + '</option>' +
-              ((state.branch && facets.branches.indexOf(state.branch) === -1 ? [state.branch] : []).concat(facets.branches || [])).map(function (b) { return '<option value="' + esc(b) + '"' + (state.branch === b ? ' selected' : '') + '>' + esc(b) + '</option>'; }).join('') +
-            '</select>' +
-            '<select class="select" id="res-status" aria-label="' + t('status') + '"><option value="">' + t('all_statuses') + '</option>' +
-              (root.RGCrmCore.WORKFLOW_STATUS_OPTIONS || root.RGCrmCore.FOLLOWUP_STATUSES).map(function (s) { return '<option value="' + esc(s) + '"' + (state.status === s ? ' selected' : '') + '>' + esc(s) + '</option>'; }).join('') +
-            '</select>' +
-            '<select class="select" id="res-emp" aria-label="' + t('employee') + '"><option value="">' + t('all_employees') + '</option>' +
-              employees.map(function (e) { return '<option value="' + esc(e.id) + '"' + (state.employeeId === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>'; }).join('') +
-            '</select>' +
-          '</div>' +
-          '<div class="rg-res-extra-filter-grid rg-ui-res-extra-filter">' +
-            '<select class="select" id="res-prio" aria-label="' + t('priority') + '"><option value="">' + t('all_priorities') + '</option>' +
-              root.RGCrmCore.PROBLEM_PRIORITIES.map(function (p) { return '<option value="' + esc(p) + '"' + (state.priority === p ? ' selected' : '') + '>' + esc(p) + '</option>'; }).join('') +
-            '</select>' +
-            '<div class="rg-res-date-field" id="res-from-wrap">' +
-              '<label class="rg-res-date-label" for="res-from"><span>' + (isEn ? 'Start Date (Optional)' : 'من تاريخ (البداية · اختياري)') + '</span></label>' +
-              '<input type="date" class="input" id="res-from" data-rg-range-pair="res-filter-range" data-rg-range-role="start" value="' + esc(state.dateFrom || '') + '" aria-label="' + t('from_date') + '">' +
-            '</div>' +
-            '<div class="rg-res-date-field" id="res-to-wrap">' +
-              '<label class="rg-res-date-label" for="res-to">' +
-                '<span>' + (isEn ? 'End Date (Works Standalone)' : 'تاريخ النهاية (يعمل بمفرده)') + '</span>' +
-                '<span class="rg-res-standalone-tag" id="res-to-standalone-tag">' + (isEn ? 'Standalone ✓' : 'مستقل ✓') + '</span>' +
-              '</label>' +
-              '<input type="date" class="input" id="res-to" data-rg-range-pair="res-filter-range" data-rg-range-role="end" value="' + esc(state.dateTo || '') + '" aria-label="' + t('to_date') + '">' +
-            '</div>' +
-          '</div>' +
-          '<div class="rg-date-filter-hint rg-ui-res-extra-filter" id="res-date-filter-hint" role="status" aria-live="polite"></div>' +
-          '<div class="toolbar-row rg-ui-res-extra-filter" style="flex-wrap:wrap;">' +
-            '<select class="select" id="res-time-field" aria-label="' + (isEn ? 'Time Filter Field' : 'نوع وقت الحركة') + '" style="width:auto;min-width:170px;">' +
-              '<option value="both"' + (state.timeField === 'both' ? ' selected' : '') + '>' + (isEn ? 'Pickup or Return Time' : 'وقت التسليم أو الاستلام') + '</option>' +
-              '<option value="start"' + (state.timeField === 'start' ? ' selected' : '') + '>' + (isEn ? 'Pickup Time (Start)' : 'وقت التسليم (البداية)') + '</option>' +
-              '<option value="end"' + (state.timeField === 'end' ? ' selected' : '') + '>' + (isEn ? 'Return Time (End)' : 'وقت الاستلام / الإرجاع') + '</option>' +
-            '</select>' +
-            '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);">' +
-              '<span>' + (isEn ? 'From:' : 'من الساعة:') + '</span>' +
-              '<input type="time" class="input mono" id="res-time-from" value="' + esc(state.timeFrom || '') + '" style="width:128px;min-height:34px;">' +
-            '</label>' +
-            '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);">' +
-              '<span>' + (isEn ? 'To:' : 'إلى الساعة:') + '</span>' +
-              '<input type="time" class="input mono" id="res-time-to" value="' + esc(state.timeTo || '') + '" style="width:128px;min-height:34px;">' +
-            '</label>' +
-            '<label class="checkbox-item"><input type="checkbox" id="res-unfollowed"' + (state.unfollowedOnly ? ' checked' : '') + '> ' + t('unfollowed_only') + '</label>' +
-            '<label class="checkbox-item"><input type="checkbox" id="res-problems"' + (state.hasProblemsOnly ? ' checked' : '') + '> ' + t('has_problems_only') + '</label>' +
-            '<label class="checkbox-item"><input type="checkbox" id="res-overdue-unpaid"' + (state.overdueUnpaidOnly ? ' checked' : '') + '> ' + (isEn ? 'Overdue Return (No Paid Ext.)' : 'المتأخرة عن الإرجاع (بدون تمديد مدفوع)') + '</label>' +
-            '<button type="button" class="btn btn-sm" id="res-reset-filters">' + t('reset_filters') + '</button>' +
+            '<div id="res-active-chips-row" class="rg-active-chips-row hidden"></div>' +
           '</div>' +
           '<div id="res-cols-panel" class="surface-card hidden" style="margin-bottom:14px;padding:12px;">' +
             '<div class="cols-panel-header">' +
@@ -694,10 +704,10 @@
                     if (extCount > 0) badgeHtml += '<span class="status-tag status-info tabular-nums">تمديد ×' + extCount + '</span>';
                     if (r.hasProblem) badgeHtml += '<span class="status-tag status-danger">مشكلة</span>';
                     if (overdueInfo && overdueInfo.isOverdueUnpaid) {
-                      badgeHtml += '<span class="rg-overdue-badge" title="' + esc(isEn ? 'Overdue return without paid extension' : 'متأخرة عن الإرجاع بدون تمديد مدفوع') + '">⏰ <span dir="ltr">' + esc(isEn ? overdueInfo.labelEn : overdueInfo.labelAr) + '</span></span>';
+                      badgeHtml += '<span class="rg-overdue-badge" title="' + esc(isEn ? 'Overdue return without paid extension' : 'متأخرة عن الإرجاع بدون تمديد مدفوع') + '"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> <span dir="ltr">' + esc(isEn ? overdueInfo.labelEn : overdueInfo.labelAr) + '</span></span>';
                     }
                     if (colleagueLock) {
-                      badgeHtml += '<span class="rg-softlock-chip" title="' + esc(isEn ? ('Editing by ' + colleagueLock.lockedByName) : ('يتابعه حالياً: ' + colleagueLock.lockedByName)) + '">🔒 ' + esc(colleagueLock.lockedByName) + '</span>';
+                      badgeHtml += '<span class="rg-softlock-chip" title="' + esc(isEn ? ('Editing by ' + colleagueLock.lockedByName) : ('يتابعه حالياً: ' + colleagueLock.lockedByName)) + '"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg> ' + esc(colleagueLock.lockedByName) + '</span>';
                     }
                   }
                   return '<td class="mono cell-res-num">' +
@@ -1527,15 +1537,6 @@
               '<div class="rg-error-banner-msg">' + (isEn ? 'Showing bookings rejected by Rental Gate / providers on the external site.' : 'تعرض هذه القائمة الحجوزات المرفوضة من الموقع الخارجي مع أسباب الرفض وبيانات العميل الكاملة.') + '</div>' +
             '</div>' +
           '</div>';
-      } else if (state.viewMode === 'all') {
-        bannerEl.classList.remove('hidden');
-        bannerEl.innerHTML =
-          '<div class="rg-error-banner rg-lifecycle-banner-card" style="border-color:var(--border-hairline);background:var(--bg-surface-subtle);">' +
-            '<div class="rg-error-banner-body">' +
-              '<div class="rg-error-banner-title" style="color:var(--text-primary);">' + (isEn ? 'All Reservations (Active, Cancelled & Rejected)' : 'جميع الحجوزات (النشطة والملغاة والمرفوضة)') + '</div>' +
-              '<div class="rg-error-banner-msg">' + (isEn ? 'Unified view displaying every reservation pulled from Rental Gate across all statuses.' : 'عرض موحد لكافة الحجوزات المسحوبة من الموقع الخارجي بجميع حالاتها.') + '</div>' +
-            '</div>' +
-          '</div>';
       } else {
         bannerEl.classList.add('hidden');
         bannerEl.innerHTML = '';
@@ -1848,6 +1849,97 @@
       }).catch(function () {});
     }
 
+    var advFiltersOpen = Boolean(
+      state.branch || state.priority || state.dateFrom || state.dateTo ||
+      state.timeFrom || state.timeTo || state.unfollowedOnly || state.hasProblemsOnly || state.overdueUnpaidOnly
+    );
+
+    function syncAdvancedFilterUi() {
+      var advPanel = container.querySelector('#res-adv-filters-panel');
+      var advToggle = container.querySelector('#res-adv-filter-toggle');
+      var advCountEl = container.querySelector('#res-adv-filter-count');
+      var chipsRow = container.querySelector('#res-active-chips-row');
+      var advActiveCount = 0;
+      if (state.branch) advActiveCount += 1;
+      if (state.priority) advActiveCount += 1;
+      if (state.dateFrom) advActiveCount += 1;
+      if (state.dateTo) advActiveCount += 1;
+      if (state.timeFrom || state.timeTo) advActiveCount += 1;
+      if (state.unfollowedOnly) advActiveCount += 1;
+      if (state.hasProblemsOnly) advActiveCount += 1;
+      if (state.overdueUnpaidOnly) advActiveCount += 1;
+      if (advPanel) advPanel.classList.toggle('hidden', !advFiltersOpen);
+      if (advToggle) {
+        advToggle.classList.toggle('is-open', advFiltersOpen || advActiveCount > 0);
+        advToggle.setAttribute('aria-expanded', advFiltersOpen ? 'true' : 'false');
+      }
+      if (advCountEl) {
+        advCountEl.textContent = String(advActiveCount);
+        advCountEl.classList.toggle('hidden', advActiveCount === 0);
+      }
+      if (chipsRow) {
+        var chips = [];
+        if (state.search) chips.push({ key: 'search', label: (isEn ? 'Search: ' : 'بحث: ') + state.search });
+        if (state.reservationNumber) chips.push({ key: 'reservationNumber', label: '#' + state.reservationNumber });
+        if (state.company) chips.push({ key: 'company', label: state.company });
+        if (state.branch) chips.push({ key: 'branch', label: state.branch });
+        if (state.status) chips.push({ key: 'status', label: state.status });
+        if (state.employeeId) {
+          var empChipObj = employees.find(function (e) { return e.id === state.employeeId; });
+          chips.push({ key: 'employeeId', label: (empChipObj && empChipObj.name) || state.employeeId });
+        }
+        if (state.priority) chips.push({ key: 'priority', label: (isEn ? 'Priority: ' : 'أولوية: ') + state.priority });
+        if (state.dateFrom) chips.push({ key: 'dateFrom', label: (isEn ? 'From ' : 'من ') + state.dateFrom });
+        if (state.dateTo) chips.push({ key: 'dateTo', label: (isEn ? 'To ' : 'حتى ') + state.dateTo });
+        if (state.timeFrom || state.timeTo) chips.push({ key: 'time', label: (state.timeFrom || '00:00') + ' - ' + (state.timeTo || '23:59') });
+        if (state.unfollowedOnly) chips.push({ key: 'unfollowedOnly', label: t('unfollowed_only') });
+        if (state.hasProblemsOnly) chips.push({ key: 'hasProblemsOnly', label: t('has_problems_only') });
+        if (state.overdueUnpaidOnly) chips.push({ key: 'overdueUnpaidOnly', label: isEn ? 'Overdue Return' : 'متأخرة بدون تمديد' });
+        if (!chips.length) {
+          chipsRow.classList.add('hidden');
+          chipsRow.innerHTML = '';
+        } else {
+          chipsRow.classList.remove('hidden');
+          chipsRow.innerHTML = chips.map(function (c) {
+            return '<span class="rg-filter-chip">' +
+              '<span>' + esc(c.label) + '</span>' +
+              '<button type="button" class="res-chip-clear" data-chip-key="' + esc(c.key) + '" aria-label="' + (isEn ? 'Remove filter' : 'إزالة الفلتر') + '">' +
+                '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>' +
+              '</button>' +
+            '</span>';
+          }).join('');
+          chipsRow.querySelectorAll('.res-chip-clear').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              var key = btn.getAttribute('data-chip-key');
+              if (key === 'search') { state.search = ''; var el = document.getElementById('res-search'); if (el) el.value = ''; }
+              else if (key === 'reservationNumber') { state.reservationNumber = ''; var nEl = document.getElementById('res-number-search'); if (nEl) nEl.value = ''; }
+              else if (key === 'company') { state.company = ''; var cEl = document.getElementById('res-company'); if (cEl) cEl.value = ''; }
+              else if (key === 'branch') { state.branch = ''; var bEl = document.getElementById('res-branch'); if (bEl) bEl.value = ''; }
+              else if (key === 'status') { state.status = ''; var sEl = document.getElementById('res-status'); if (sEl) sEl.value = ''; }
+              else if (key === 'employeeId') { state.employeeId = ''; var eEl = document.getElementById('res-emp'); if (eEl) eEl.value = ''; }
+              else if (key === 'priority') { state.priority = ''; var pEl = document.getElementById('res-prio'); if (pEl) pEl.value = ''; }
+              else if (key === 'dateFrom') { state.dateFrom = ''; var dfEl = document.getElementById('res-from'); if (dfEl) dfEl.value = ''; }
+              else if (key === 'dateTo') { state.dateTo = ''; var dtEl = document.getElementById('res-to'); if (dtEl) dtEl.value = ''; }
+              else if (key === 'time') { state.timeFrom = ''; state.timeTo = ''; var tf1 = document.getElementById('res-time-from'); var tf2 = document.getElementById('res-time-to'); if (tf1) tf1.value = ''; if (tf2) tf2.value = ''; }
+              else if (key === 'unfollowedOnly') { state.unfollowedOnly = false; var uEl = document.getElementById('res-unfollowed'); if (uEl) uEl.checked = false; }
+              else if (key === 'hasProblemsOnly') { state.hasProblemsOnly = false; var prEl = document.getElementById('res-problems'); if (prEl) prEl.checked = false; }
+              else if (key === 'overdueUnpaidOnly') { state.overdueUnpaidOnly = false; var ovEl = document.getElementById('res-overdue-unpaid'); if (ovEl) ovEl.checked = false; }
+              applyFilterChange();
+            });
+          });
+        }
+      }
+    }
+
+    var advToggleEl = container.querySelector('#res-adv-filter-toggle');
+    if (advToggleEl) {
+      advToggleEl.addEventListener('click', function () {
+        advFiltersOpen = !advFiltersOpen;
+        syncAdvancedFilterUi();
+      });
+    }
+    syncAdvancedFilterUi();
+
     function applyFilterChange() {
       state.search = document.getElementById('res-search').value;
       var resNumInp = document.getElementById('res-number-search');
@@ -1871,6 +1963,7 @@
       state.overdueUnpaidOnly = Boolean(ovEl && ovEl.checked);
       state.page = 1;
       updateDateFilterHint();
+      syncAdvancedFilterUi();
       if (ctx.saveRouteFilters) ctx.saveRouteFilters();
       refreshTableRegion();
     }
@@ -1958,6 +2051,8 @@
       document.getElementById('res-problems').checked = false;
       if (ovEl) ovEl.checked = false;
       updateDateFilterHint();
+      advFiltersOpen = false;
+      syncAdvancedFilterUi();
       if (ctx.saveRouteFilters) ctx.saveRouteFilters();
       refreshTableRegion({ forceRefresh: true });
       ctx.toast(ctx.lang === 'en' ? 'Filters reset.' : 'تمت إعادة ضبط جميع الفلاتر.');
@@ -2266,7 +2361,7 @@
           summaryItems.push({ label: isEn ? 'Extensions Amount' : 'مبالغ التمديد', value: extAmtSum.toLocaleString('en-US') });
         }
       }
-      await root.RGReports.exportExcelWorkbook([{
+      var xlRes = await root.RGReports.exportExcelWorkbook([{
         name: exportSheetName,
         title: repTitleFull,
         periodText: metaExp.periodStr,
@@ -2280,6 +2375,7 @@
         periodText: metaExp.periodStr,
         filtersText: metaExp.filtersStr
       });
+      if (xlRes && xlRes.studioOpened) return;
       ctx.toast(isEn ? 'Reservations exported to Excel successfully.' : 'تم تصدير جدول الحجوزات إلى Excel بنجاح.');
     }
 
@@ -2739,7 +2835,7 @@
           '</div>' +
           '<div class="rg-cal-actions">' +
             '<input type="search" class="input" id="today-cal-search" placeholder="' + (isEn ? 'Search in calendar...' : 'بحث في التقويم...') + '" value="' + esc(state.todayCalendarSearch || '') + '">' +
-            '<button type="button" class="btn btn-sm" id="today-cal-ics-btn" title="' + (isEn ? 'Export visible calendar events (.ics)' : 'تصدير مواعيد التقويم الظاهرة (.ics)') + '">📅 ' + (isEn ? 'Export .ics' : 'تقويم .ics') + '</button>' +
+            '<button type="button" class="btn btn-sm" id="today-cal-ics-btn" title="' + (isEn ? 'Export visible calendar events (.ics)' : 'تصدير مواعيد التقويم الظاهرة (.ics)') + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> ' + (isEn ? 'Export .ics' : 'تقويم .ics') + '</button>' +
             '<button type="button" class="btn btn-sm" id="today-cal-refresh-btn">' + (isEn ? 'Refresh' : 'تحديث') + '</button>' +
           '</div>' +
         '</div>' +
@@ -3114,7 +3210,7 @@
       return '<div class="rg-today-mode-bar" id="today-mode-bar">' +
         '<div class="rg-cal-gran-switch" role="tablist" aria-label="' + (isEn ? 'Pickups & Returns Display Mode' : 'طريقة عرض التسليم والاستلام') + '">' +
           '<button type="button" role="tab" aria-selected="' + (state.todayDisplayMode === 'calendar') + '" class="rg-cal-gran-btn' + (state.todayDisplayMode === 'calendar' ? ' is-active' : '') + '" data-today-mode="calendar">' +
-            '📅 ' + (isEn ? 'Calendar (Month / Week / Day)' : 'التقويم (شهري / أسبوعي / يومي)') +
+            '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> ' + (isEn ? 'Calendar (Month / Week / Day)' : 'التقويم (شهري / أسبوعي / يومي)') +
           '</button>' +
           '<button type="button" role="tab" aria-selected="' + (state.todayDisplayMode !== 'calendar') + '" class="rg-cal-gran-btn' + (state.todayDisplayMode !== 'calendar' ? ' is-active' : '') + '" data-today-mode="list">' +
             (isEn ? 'Today\'s Schedule' : 'جدول اليوم') +
@@ -3151,7 +3247,7 @@
             '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-secondary);"><span>' + (isEn ? 'To:' : 'إلى:') + '</span><input type="time" class="input mono" id="today-time-to" value="' + esc(state.todayTimeTo || '') + '" style="width:118px;min-height:34px;"></label>' +
             '<button type="button" class="btn btn-sm" id="today-clear-time-btn" style="display:' + ((state.todayTimeFrom || state.todayTimeTo) ? '' : 'none') + ';">' + (isEn ? 'Clear Time' : 'مسح الوقت') + '</button>' +
             '<input type="search" class="input" id="today-search-input" placeholder="' + (isEn ? 'Search today\'s schedule...' : 'بحث في جدول اليوم...') + '" value="' + esc(state.todaySearch || '') + '">' +
-            '<button type="button" class="btn btn-sm" id="today-ics-btn" title="' + (isEn ? 'Export Today Schedule to Google Calendar (.ics)' : 'تصدير جدول اليوم إلى تقويم Google (.ics)') + '">📅 ' + (isEn ? 'Calendar .ics' : 'تقويم .ics') + '</button>' +
+            '<button type="button" class="btn btn-sm" id="today-ics-btn" title="' + (isEn ? 'Export Today Schedule to Google Calendar (.ics)' : 'تصدير جدول اليوم إلى تقويم Google (.ics)') + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> ' + (isEn ? 'Calendar .ics' : 'تقويم .ics') + '</button>' +
             '<button type="button" class="btn btn-sm" id="today-refresh-btn">' + (isEn ? 'Refresh' : 'تحديث') + '</button>' +
           '</div>' +
         '</div>' +
@@ -4235,7 +4331,7 @@
           var bannerHost = document.getElementById('drawer-softlock-host');
           if (bannerHost) {
             bannerHost.innerHTML = drawerLockInfo
-              ? ('<div class="rg-softlock-banner" role="status">🔒 ' + (isEn ? ('Currently being followed up by ' + esc(drawerLockInfo.lockedByName)) : ('يقوم ' + esc(drawerLockInfo.lockedByName) + ' حالياً بمتابعة هذا الحجز')) + '</div>')
+              ? ('<div class="rg-softlock-banner" role="status"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg> ' + (isEn ? ('Currently being followed up by ' + esc(drawerLockInfo.lockedByName)) : ('يقوم ' + esc(drawerLockInfo.lockedByName) + ' حالياً بمتابعة هذا الحجز')) + '</div>')
               : '';
           }
         }
@@ -4286,7 +4382,7 @@
         if (cHost) {
           cHost.innerHTML =
             '<div class="rg-conflict-banner" role="alert">' +
-              '<span>⚡ ' + (isEn ? ('This booking was updated by ' + esc(byName) + '.') : ('تم تحديث هذا الحجز بواسطة ' + esc(byName) + '.')) + '</span>' +
+              '<span style="display:inline-flex;align-items:center;gap:6px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> ' + (isEn ? ('This booking was updated by ' + esc(byName) + '.') : ('تم تحديث هذا الحجز بواسطة ' + esc(byName) + '.')) + '</span>' +
               '<button type="button" class="btn btn-sm btn-primary" id="drawer-reload-conflict-btn">' + (isEn ? 'Reload Latest' : 'اضغط للتحديث') + '</button>' +
             '</div>';
           var rBtn = document.getElementById('drawer-reload-conflict-btn');
@@ -4347,7 +4443,7 @@
               '<div>' +
                 '<h3 class="modal-title mono" id="drawer-res-title">' + (isEn ? 'Booking' : 'حجز') + ' <span dir="ltr">' + esc(r.reservationNumber) + '</span>' +
                   (r.sourceReservationId ? ' <span class="status-tag status-neutral" dir="ltr">RG #' + esc(r.sourceReservationId) + '</span>' : '') +
-                  (overdueInfo && overdueInfo.isOverdueUnpaid ? ' <span class="rg-overdue-badge">⏰ <span dir="ltr">' + esc(isEn ? overdueInfo.labelEn : overdueInfo.labelAr) + '</span></span>' : '') +
+                  (overdueInfo && overdueInfo.isOverdueUnpaid ? ' <span class="rg-overdue-badge"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> <span dir="ltr">' + esc(isEn ? overdueInfo.labelEn : overdueInfo.labelAr) + '</span></span>' : '') +
                 '</h3>' +
                 '<div class="meta-inline">' +
                   '<button type="button" class="rg-customer-link" data-cust-id="' + esc(r.customerId || '') + '" data-res-id="' + esc(r.id) + '" data-phone="' + esc(r.customerPhone || '') + '">' + esc(r.customerName) + '</button><span>·</span><span class="mono cell-phone" dir="ltr">' + esc(r.customerPhone) + '</span>' +
@@ -4359,8 +4455,8 @@
                 (opts && opts.onBack ? '<button type="button" class="btn btn-sm btn-charcoal" id="drawer-back-btn">' + esc(opts.backLabel || (isEn ? 'Back' : 'العودة لملف الموظف')) + '</button>' : '') +
                 '<button type="button" class="btn btn-sm btn-charcoal" id="drawer-copy-summary-btn">' + (isEn ? 'Copy Summary' : 'نسخ ملخص الحجز') + '</button>' +
                 (telHref ? '<a class="btn btn-sm rg-tel-btn" id="drawer-direct-call-link" href="' + esc(telHref) + '" data-call-res-id="' + esc(r.id) + '" data-call-res-num="' + esc(r.reservationNumber || r.id) + '" data-call-customer="' + esc(r.customerName || '-') + '" data-call-phone="' + esc(r.customerPhone || '') + '" data-call-status="' + esc(r.internalStatus || '') + '" title="' + esc(telDisp) + '">' + (isEn ? 'Call 9' : 'اتصال 9') + '</a>' : '') +
-                (canPinNote ? '<button type="button" class="btn btn-sm btn-warning" id="drawer-header-pin-note-btn">📌 ' + (isEn ? 'Supervisor Pinned Note' : 'ملاحظة مشرف/مدير مثبتة') + '</button>' : '') +
-                '<button type="button" class="btn btn-sm" id="drawer-ics-btn" title="' + (isEn ? 'Add pickup & return to Google Calendar (.ics)' : 'إضافة موعد الاستلام والتسليم للتقويم (.ics)') + '">📅 ' + (isEn ? 'Calendar .ics' : 'تقويم .ics') + '</button>' +
+                (canPinNote ? '<button type="button" class="btn btn-sm btn-warning" id="drawer-header-pin-note-btn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg> ' + (isEn ? 'Supervisor Pinned Note' : 'ملاحظة مشرف/مدير مثبتة') + '</button>' : '') +
+                '<button type="button" class="btn btn-sm" id="drawer-ics-btn" title="' + (isEn ? 'Add pickup & return to Google Calendar (.ics)' : 'إضافة موعد الاستلام والتسليم للتقويم (.ics)') + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> ' + (isEn ? 'Calendar .ics' : 'تقويم .ics') + '</button>' +
                 (canEditReservation ? '<button type="button" class="btn btn-sm btn-charcoal" id="drawer-edit-res-btn">' + (isEn ? 'Edit Booking' : 'تعديل تفاصيل الحجز') + '</button>' : '') +
                 ((root.RGExportMenu && (canExportPdfBtn || canExportExcelBtn))
                   ? root.RGExportMenu.renderHtml({
@@ -4403,12 +4499,12 @@
 
             '<div id="drawer-softlock-host">' +
               (drawerLockInfo
-                ? ('<div class="rg-softlock-banner" role="status">🔒 ' + (isEn ? ('Currently being followed up by ' + esc(drawerLockInfo.lockedByName)) : ('يقوم ' + esc(drawerLockInfo.lockedByName) + ' حالياً بمتابعة هذا الحجز')) + '</div>')
+                ? ('<div class="rg-softlock-banner" role="status"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg> ' + (isEn ? ('Currently being followed up by ' + esc(drawerLockInfo.lockedByName)) : ('يقوم ' + esc(drawerLockInfo.lockedByName) + ' حالياً بمتابعة هذا الحجز')) + '</div>')
                 : '') +
             '</div>' +
             '<div id="drawer-conflict-host">' +
               (remoteConflictInfo
-                ? ('<div class="rg-conflict-banner" role="alert"><span>⚡ ' + (isEn ? ('This booking was updated by ' + esc(remoteConflictInfo.byName) + '.') : ('تم تحديث هذا الحجز بواسطة ' + esc(remoteConflictInfo.byName) + '.')) + '</span><button type="button" class="btn btn-sm btn-primary" id="drawer-reload-conflict-btn">' + (isEn ? 'Reload Latest' : 'اضغط للتحديث') + '</button></div>')
+                ? ('<div class="rg-conflict-banner" role="alert"><span style="display:inline-flex;align-items:center;gap:6px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> ' + (isEn ? ('This booking was updated by ' + esc(remoteConflictInfo.byName) + '.') : ('تم تحديث هذا الحجز بواسطة ' + esc(remoteConflictInfo.byName) + '.')) + '</span><button type="button" class="btn btn-sm btn-primary" id="drawer-reload-conflict-btn">' + (isEn ? 'Reload Latest' : 'اضغط للتحديث') + '</button></div>')
                 : '') +
             '</div>' +
 
@@ -4416,7 +4512,7 @@
               '<div class="rg-pinned-note-card" id="drawer-pinned-note-card">' +
                 '<div class="rg-pinned-note-head">' +
                   '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-                    '<span class="rg-pinned-note-badge">📌 ' + (isEn ? 'Pinned Note' : 'ملاحظة مثبتة') + '</span>' +
+                    '<span class="rg-pinned-note-badge"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg> ' + (isEn ? 'Pinned Note' : 'ملاحظة مثبتة') + '</span>' +
                     (r.pinnedNoteByName ? '<span class="rg-pinned-note-meta">' + (isEn ? 'By ' : 'بواسطة ') + esc(r.pinnedNoteByName) + (r.pinnedNoteUpdatedAt ? (' · ' + esc(formatTimestamp(r.pinnedNoteUpdatedAt))) : '') + '</span>' : '') +
                   '</div>' +
                   (canPinNote ? '<span style="font-size:11.5px;color:var(--text-muted);">' + (isEn ? 'Supervisor / Manager Only' : 'صلاحية المشرف والمدير العام فقط') + '</span>' : '') +
@@ -4467,6 +4563,24 @@
                 '<button type="button" class="btn btn-charcoal" id="drawer-quick-status-btn"' + (isResInactiveNow ? ' disabled' : '') + '>تحديث الحالة الآن</button>' +
               '</div>' +
             '</div>' +
+
+            (function () {
+              var stStr = String(r.internalStatus || r.originalStatusAr || '').trim();
+              var isNew = stStr === 'جديد' || /new|pending/i.test(stStr);
+              var isDoneEnd = /منتهي|مكتمل|مغلق|تم الإرجاع|returned|completed|closed/i.test(stStr);
+              var isExtended = extCount > 0 || /تمديد|ممدد|extended/i.test(stStr);
+              var isActiveDrive = !isResInactiveNow && !isNew && !isDoneEnd;
+              var s1 = 'is-done';
+              var s2 = isRejRow ? 'is-danger' : (isCanRow ? 'is-warn' : (isNew ? 'is-current' : 'is-done'));
+              var s3 = isRejRow ? 'is-danger' : (isCanRow ? 'is-warn' : (isDoneEnd ? 'is-done' : (isActiveDrive ? 'is-current' : '')));
+              var s4 = isRejRow ? 'is-danger' : (isCanRow ? 'is-warn' : (isDoneEnd ? 'is-done' : ''));
+              return '<div class="rg-res-timeline" aria-label="' + (isEn ? 'Booking Lifecycle Timeline' : 'مسار حالة الحجز') + '">' +
+                '<div class="rg-res-step ' + s1 + '"><span class="rg-res-step-num">1</span><span>' + (isEn ? 'Created' : 'إنشاء الحجز') + '</span></div>' +
+                '<div class="rg-res-step ' + s2 + '"><span class="rg-res-step-num">2</span><span>' + (isEn ? 'Confirmed / Follow-up' : 'التأكيد والمتابعة') + '</span></div>' +
+                '<div class="rg-res-step ' + s3 + '"><span class="rg-res-step-num">3</span><span>' + (isExtended ? (isEn ? 'Active · Extended' : 'ساري · ممدد') : (isEn ? 'Active Rental' : 'تسليم وتشغيل')) + '</span></div>' +
+                '<div class="rg-res-step ' + s4 + '"><span class="rg-res-step-num">4</span><span>' + (isRejRow ? (isEn ? 'Rejected' : 'مرفوض') : (isCanRow ? (isEn ? 'Cancelled' : 'ملغي') : (isEn ? 'Returned & Closed' : 'الإرجاع والإغلاق'))) + '</span></div>' +
+              '</div>';
+            }()) +
 
             '<div class="detail-summary-grid">' +
               '<div class="detail-kv"><span class="detail-k">الشركة / فرع الاستلام</span><span class="detail-v">' + esc(r.companyName) + ' — ' + esc(r.branchName) +
@@ -5548,7 +5662,7 @@
           drawerLockInfo = lockRes.data.lock;
           var host = document.getElementById('drawer-softlock-host');
           if (host) {
-            host.innerHTML = '<div class="rg-softlock-banner" role="status">🔒 ' + (isEn ? ('Currently being followed up by ' + esc(drawerLockInfo.lockedByName)) : ('يقوم ' + esc(drawerLockInfo.lockedByName) + ' حالياً بمتابعة هذا الحجز')) + '</div>';
+            host.innerHTML = '<div class="rg-softlock-banner" role="status"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg> ' + (isEn ? ('Currently being followed up by ' + esc(drawerLockInfo.lockedByName)) : ('يقوم ' + esc(drawerLockInfo.lockedByName) + ' حالياً بمتابعة هذا الحجز')) + '</div>';
           }
         }
       }).catch(function () {});
@@ -6344,11 +6458,12 @@
       });
     }
 
-    await root.RGReports.exportExcelWorkbook(sheets, 'rental-gate-booking-' + (r.reservationNumber || r.id || 'file') + '.xlsx', {
+    var xlRes = await root.RGReports.exportExcelWorkbook(sheets, 'rental-gate-booking-' + (r.reservationNumber || r.id || 'file') + '.xlsx', {
       lang: ctx && ctx.lang,
       title: repTitle,
       periodText: periodTxt
     });
+    if (xlRes && xlRes.studioOpened) return;
     if (ctx && ctx.toast) {
       ctx.toast(isEn ? 'Booking file exported to Excel.' : 'تم تصدير ملف الحجز إلى Excel بنجاح.');
     }

@@ -833,7 +833,7 @@
           state.search ? ((isEn ? 'Search: ' : 'البحث: ') + state.search) : ''
         ].filter(Boolean).join(' · ');
 
-        await root.RGReports.exportExcelWorkbook([{
+        var xlRes = await root.RGReports.exportExcelWorkbook([{
           name: isCancelled ? (isEn ? 'Cancelled Bookings' : 'الحجوزات الملغاة') : (isEn ? 'Rejected Bookings' : 'الحجوزات المرفوضة'),
           title: repTitle,
           periodText: periodTxt,
@@ -850,6 +850,7 @@
           periodText: periodTxt,
           filtersText: activeFiltersList
         });
+        if (xlRes && xlRes.studioOpened) return;
         if (ctx && ctx.toast) ctx.toast(isEn ? 'Exported to Excel.' : 'تم تصدير البيانات إلى ملف Excel بنجاح.');
       }
 
@@ -1051,7 +1052,7 @@
           '</div>' +
           '<div class="toolbar-row" style="margin-bottom:0;">' +
             (showLookupBtn
-              ? '<button type="button" class="btn btn-charcoal rg-ui-res-id-lookup" id="inact-id-lookup-btn">🪪 ' + (isEn ? 'National ID Lookup' : 'بحث برقم الهوية الوطنية') + '</button>'
+              ? '<button type="button" class="btn btn-charcoal rg-ui-res-id-lookup" id="inact-id-lookup-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><circle cx="8" cy="12" r="2"/><path d="M14 10h4"/><path d="M14 14h4"/></svg> ' + (isEn ? 'National ID Lookup' : 'بحث برقم الهوية الوطنية') + '</button>'
               : '') +
           '</div>' +
         '</div>' +

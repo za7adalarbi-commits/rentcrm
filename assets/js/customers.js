@@ -1666,27 +1666,37 @@
         })
       : '';
 
-    var kpiDefs = [
-      { key: 'all', label: 'إجمالي العملاء', val: Number(kpis.totalCustomers || 0), tone: 'info' },
-      { key: 'active_customers', label: 'العملاء النشطون', val: Number(kpis.activeCustomers || 0), tone: 'ok' },
-      { key: 'with_reservations', label: 'لديهم حجوزات', val: Number(kpis.withReservationsCustomers || 0), tone: 'info' },
-      { key: 'without_reservations', label: 'بدون حجوزات', val: Number(kpis.withoutReservationsCustomers || 0), tone: '' },
-      { key: 'new', label: 'العملاء الجدد', val: Number(kpis.newCustomers || 0), tone: 'info' },
-      { key: 'active', label: 'أصحاب حجوزات نشطة', val: Number(kpis.activeBookingCustomers || 0), tone: 'ok' },
-      { key: 'past', label: 'أصحاب حجوزات سابقة', val: Number(kpis.pastBookingCustomers || 0), tone: '' },
-      { key: 'open_problems', label: 'لديهم مشاكل مفتوحة', val: Number(kpis.openProblemCustomers || 0), tone: 'danger' },
-      { key: 'complaints', label: 'شكاوى قيد المعالجة', val: Number(kpis.inProgressComplaintCustomers || 0), tone: 'danger' },
-      { key: 'extensions', label: 'لديهم تمديدات', val: Number(kpis.withExtensionsCustomers || 0), tone: 'warn' },
-      { key: 'unfollowed', label: 'لم تتم متابعتهم', val: Number(kpis.unfollowedCustomers || 0), tone: 'warn' },
-      { key: 'repeat', label: 'أكثر من حجز (متكررون)', val: Number(kpis.repeatCustomers || 0), tone: 'ok' },
-      { key: 'recent', label: 'مضافون / محدثون حديثاً', val: Number(kpis.recentCustomers || 0), tone: 'info' },
-      { key: 'missing_phone', label: 'بدون رقم جوال', val: Number(kpis.missingPhoneCustomers || 0), tone: 'warn' },
-      { key: 'missing_email', label: 'بدون بريد إلكتروني', val: Number(kpis.missingEmailCustomers || 0), tone: '' },
-      { key: 'missing_id', label: 'بدون رقم هوية', val: Number(kpis.missingIdCustomers || 0), tone: 'warn' }
+    var execKpiDefs = [
+      { key: 'all', label: 'إجمالي العملاء', val: Number(kpis.totalCustomers || 0), tone: 'info', sub: 'نشطون: ' + Number(kpis.activeCustomers || 0) },
+      { key: 'active', label: 'أصحاب حجوزات نشطة', val: Number(kpis.activeBookingCustomers || 0), tone: 'ok', sub: 'لديهم حجوزات: ' + Number(kpis.withReservationsCustomers || 0) },
+      { key: 'open_problems', label: 'لديهم مشاكل مفتوحة', val: Number(kpis.openProblemCustomers || 0), tone: 'danger', sub: 'شكاوى جارية: ' + Number(kpis.inProgressComplaintCustomers || 0) },
+      { key: 'repeat', label: 'عملاء متكررون وتمديدات', val: Number(kpis.repeatCustomers || 0), tone: 'warn', sub: 'تمديدات: ' + Number(kpis.withExtensionsCustomers || 0) }
+    ];
+
+    var segmentPillDefs = [
+      { key: 'all', label: 'الكل', val: Number(kpis.totalCustomers || 0) },
+      { key: 'active_customers', label: 'النشطون', val: Number(kpis.activeCustomers || 0) },
+      { key: 'new', label: 'الجدد', val: Number(kpis.newCustomers || 0) },
+      { key: 'with_reservations', label: 'بحجوزات', val: Number(kpis.withReservationsCustomers || 0) },
+      { key: 'without_reservations', label: 'بدون حجوزات', val: Number(kpis.withoutReservationsCustomers || 0) },
+      { key: 'past', label: 'حجوزات سابقة', val: Number(kpis.pastBookingCustomers || 0) },
+      { key: 'complaints', label: 'شكاوى قيد المعالجة', val: Number(kpis.inProgressComplaintCustomers || 0) },
+      { key: 'extensions', label: 'لديهم تمديدات', val: Number(kpis.withExtensionsCustomers || 0) },
+      { key: 'unfollowed', label: 'لم تتم متابعتهم', val: Number(kpis.unfollowedCustomers || 0) },
+      { key: 'recent', label: 'محدثون حديثاً', val: Number(kpis.recentCustomers || 0) },
+      { key: 'missing_phone', label: 'بدون جوال', val: Number(kpis.missingPhoneCustomers || 0) },
+      { key: 'missing_email', label: 'بدون بريد', val: Number(kpis.missingEmailCustomers || 0) },
+      { key: 'missing_id', label: 'بدون هوية', val: Number(kpis.missingIdCustomers || 0) }
     ];
 
     var rowsHtml = items.length === 0
-      ? '<tr><td colspan="' + (canViewId ? 13 : 12) + '" class="text-center py-8" style="color:var(--text-muted);">لا توجد نتائج مطابقة للفلاتر المحددة.</td></tr>'
+      ? '<tr><td colspan="' + (canViewId ? 13 : 12) + '" class="p-4">' +
+          '<div class="rg-empty-state is-compact">' +
+            '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></div>' +
+            '<h4 class="rg-empty-title">لا توجد نتائج مطابقة للفلاتر المحددة</h4>' +
+            '<p class="rg-empty-desc">جرّب تعديل معايير البحث أو اختيار شريحة عملاء أخرى من شريط التصنيف السريع أعلاه.</p>' +
+          '</div>' +
+        '</td></tr>'
       : items.map(function (c) {
           var waPhone = core.normalizeWhatsappPhone ? core.normalizeWhatsappPhone(c.phone) : '';
           var telHref = core.formatDirectCallTelHref ? core.formatDirectCallTelHref(c.phone, '9') : '';
@@ -1725,7 +1735,7 @@
     var backfillWarning = String((listData && listData.backfillWarning) || '').trim();
 
     container.innerHTML =
-      '<div class="flex flex-col gap-4">' +
+      '<div class="flex flex-col gap-3 rg-stagger-in">' +
         (backfillWarning ? (
           '<div class="rg-error-banner surface-card" role="alert" style="padding:14px 16px;border:1px solid var(--status-warn-border, #f59e0b);background:var(--status-warn-bg, rgba(245,158,11,0.09));">' +
             '<div class="flex items-center justify-between gap-3 flex-wrap">' +
@@ -1738,7 +1748,7 @@
           '</div>'
         ) : '') +
         (canShowDash ? (
-          '<section id="cust-dashboard-section" class="flex flex-col gap-3">' +
+          '<section id="cust-dashboard-section" class="flex flex-col gap-2.5">' +
             '<div class="section-header" style="margin-bottom:0;">' +
               '<div>' +
                 '<h2 class="section-title">مركز إدارة العملاء</h2>' +
@@ -1749,23 +1759,35 @@
                 exportMenuHtml +
               '</div>' +
             '</div>' +
-            '<div class="rg-cust-kpi-grid">' +
-              kpiDefs.map(function (k) {
+            '<div class="rg-cust-exec-kpis">' +
+              execKpiDefs.map(function (k) {
                 var isAct = (cSt.kpiFilter || 'all') === k.key;
                 return '<button type="button" class="rg-cust-kpi-card' + (isAct ? ' is-active' : '') + '" data-cust-kpi="' + esc(k.key) + '" data-tone="' + esc(k.tone) + '">' +
                   '<span class="rg-cust-kpi-lbl">' + esc(k.label) + '</span>' +
-                  '<span class="rg-cust-kpi-val">' + k.val.toLocaleString('en-US') + '</span>' +
+                  '<span class="rg-cust-kpi-val tabular-nums">' + k.val.toLocaleString('en-US') + '</span>' +
+                  '<span class="text-[11px]" style="color:var(--text-muted);">' + esc(k.sub) + '</span>' +
+                '</button>';
+              }).join('') +
+            '</div>' +
+            '<div class="rg-cust-segment-bar" role="group" aria-label="شرائح العملاء السريعة">' +
+              segmentPillDefs.map(function (sp) {
+                var isAct = (cSt.kpiFilter || 'all') === sp.key;
+                return '<button type="button" class="rg-cust-segment-pill' + (isAct ? ' is-active' : '') + '" data-cust-kpi="' + esc(sp.key) + '">' +
+                  '<span>' + esc(sp.label) + '</span>' +
+                  '<span class="cnt">' + sp.val.toLocaleString('en-US') + '</span>' +
                 '</button>';
               }).join('') +
             '</div>' +
             (recentList.length > 0 ? (
-              '<div class="surface-card" style="padding:10px 14px;">' +
-                '<div class="flex items-center gap-2 flex-wrap text-xs">' +
-                  '<strong style="color:var(--text-muted);">آخر المضافين / المحدثين:</strong>' +
-                  recentList.map(function (rc) {
-                    return '<button type="button" class="rg-customer-link cust-open-profile" data-cust-id="' + esc(rc.id) + '" style="font-size:12.5px;">' + esc(rc.fullName) + '</button>';
-                  }).join('<span style="color:var(--border-hairline);">·</span>') +
-                '</div>' +
+              '<div class="rg-cust-recent-chips">' +
+                '<span class="text-xs font-semibold" style="color:var(--text-muted);">آخر المحدّثين:</span>' +
+                recentList.slice(0, 6).map(function (rc) {
+                  var initial = String(rc.fullName || 'ع').trim().charAt(0) || 'ع';
+                  return '<button type="button" class="rg-cust-recent-chip cust-open-profile" data-cust-id="' + esc(rc.id) + '">' +
+                    '<span class="rg-avatar-xs">' + esc(initial) + '</span>' +
+                    '<span>' + esc(rc.fullName) + '</span>' +
+                  '</button>';
+                }).join('') +
               '</div>'
             ) : '') +
           '</section>'
@@ -1934,12 +1956,13 @@
         onExcel: async function () {
           if (!root.RGReports || typeof root.RGReports.exportExcelWorkbook !== 'function') return;
           var expRows = await fetchExportRows();
-          await root.RGReports.exportExcelWorkbook([{
+          var xlRes = await root.RGReports.exportExcelWorkbook([{
             name: 'العملاء',
             title: 'تقرير قاعدة بيانات العملاء',
             headers: exportCols,
             rows: expRows
           }], 'rental-gate-customers.xlsx', { lang: (ctx && ctx.lang) || 'ar' });
+          if (xlRes && xlRes.studioOpened) return;
           if (ctx && ctx.toast) ctx.toast('تم تصدير ملف Excel للعملاء بنجاح.');
         }
       });

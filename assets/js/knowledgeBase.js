@@ -580,7 +580,10 @@
         '<div class="surface-card rg-kb-feed-card">' +
           '<div class="rg-kb-card-head"><h4>' + esc(title) + '</h4></div>' +
           (!items || !items.length
-            ? '<div class="empty-state" style="padding:20px 10px;">' + esc(emptyTxt) + '</div>'
+            ? '<div class="rg-empty-state is-compact">' +
+                '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div>' +
+                '<p class="rg-empty-desc">' + esc(emptyTxt) + '</p>' +
+              '</div>'
             : '<div class="rg-kb-feed-list">' +
                 items.map(function (it) {
                   var rightMeta = mode === 'usage'
@@ -613,13 +616,13 @@
     }).join('');
 
     return (
-      '<div class="rg-kb-overview">' +
+      '<div class="rg-kb-overview rg-stagger-in">' +
         '<div class="rg-kb-kpi-grid">' +
           kpiCards.map(function (card) {
             return (
               '<button type="button" class="surface-card rg-kb-kpi-card is-' + card.accent + '" data-kb-tab="' + esc(card.tab) + '">' +
                 '<div class="rg-kb-kpi-label">' + esc(card.label) + '</div>' +
-                '<div class="rg-kb-kpi-val">' + esc(card.val) + '</div>' +
+                '<div class="rg-kb-kpi-val tabular-nums">' + esc(card.val) + '</div>' +
                 '<div class="rg-kb-kpi-sub">' + esc(card.sub) + '</div>' +
               '</button>'
             );

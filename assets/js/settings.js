@@ -400,10 +400,52 @@
       (root.RGApp && typeof root.RGApp.canManageAnnouncements === 'function' && root.RGApp.canManageAnnouncements()) ||
       canAccessApi || canManageSettings;
 
+    var activeSettingsTab = (ctx && ctx.state && ctx.state.settingsActiveTab) ? ctx.state.settingsActiveTab : 'all';
+    var showAdminTab = Boolean(canManageCustomerNotesAdmin || canManageSettings);
+    if (activeSettingsTab === 'developer' && !isDeveloperUser) activeSettingsTab = 'all';
+    if (activeSettingsTab === 'admin' && !showAdminTab) activeSettingsTab = 'all';
+
+    var secCls = function (tabKey) {
+      var hiddenCls = (activeSettingsTab !== 'all' && activeSettingsTab !== tabKey) ? ' is-tab-hidden' : '';
+      return 'rg-settings-section rg-stagger-in' + hiddenCls;
+    };
+
+    var settingsTabsBarHtml =
+      '<nav class="rg-settings-tabs-bar" id="rg-settings-tabs-bar" role="tablist" aria-label="أقسام الإعدادات">' +
+        '<button type="button" role="tab" class="rg-settings-tab-btn' + (activeSettingsTab === 'all' ? ' active' : '') + '" data-settings-tab-btn="all" aria-selected="' + (activeSettingsTab === 'all' ? 'true' : 'false') + '">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>' +
+          '<span>عرض الكل</span>' +
+        '</button>' +
+        '<button type="button" role="tab" class="rg-settings-tab-btn' + (activeSettingsTab === 'general' ? ' active' : '') + '" data-settings-tab-btn="general" aria-selected="' + (activeSettingsTab === 'general' ? 'true' : 'false') + '">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.82 1 1.48 1.05H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>' +
+          '<span>الحساب والعامة</span>' +
+        '</button>' +
+        '<button type="button" role="tab" class="rg-settings-tab-btn' + (activeSettingsTab === 'sync' ? ' active' : '') + '" data-settings-tab-btn="sync" aria-selected="' + (activeSettingsTab === 'sync' ? 'true' : 'false') + '">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>' +
+          '<span>الاتصال والمزامنة</span>' +
+        '</button>' +
+        (showAdminTab ? (
+          '<button type="button" role="tab" class="rg-settings-tab-btn' + (activeSettingsTab === 'admin' ? ' active' : '') + '" data-settings-tab-btn="admin" aria-selected="' + (activeSettingsTab === 'admin' ? 'true' : 'false') + '">' +
+            '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>' +
+            '<span>العملاء والبيانات</span>' +
+          '</button>'
+        ) : '') +
+        (isDeveloperUser ? (
+          '<button type="button" role="tab" class="rg-settings-tab-btn' + (activeSettingsTab === 'developer' ? ' active' : '') + '" data-settings-tab-btn="developer" aria-selected="' + (activeSettingsTab === 'developer' ? 'true' : 'false') + '">' +
+            '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>' +
+            '<span>أدوات المبرمج</span>' +
+          '</button>'
+        ) : '') +
+      '</nav>';
+
     container.innerHTML =
-      personalCardHtml +
+      settingsTabsBarHtml +
+      '<div class="' + secCls('general') + '" data-settings-section="general">' +
+        personalCardHtml +
+      '</div>' +
       (isDeveloperUser ? (
-        '<div class="surface-card rg-dev-badge-card" style="border-top:3px solid var(--brand-primary);margin-bottom:16px;">' +
+        '<div class="' + secCls('developer') + '" data-settings-section="developer">' +
+        '<div class="surface-card rg-dev-badge-card" style="margin-bottom:16px;">' +
           '<div class="section-header" style="margin-bottom:0;">' +
             '<div>' +
               '<h2 class="section-title">وضع المبرمج (صلاحيات الإدارة التقنية الكاملة)</h2>' +
@@ -416,7 +458,7 @@
             '</div>' +
           '</div>' +
         '</div>' +
-        '<div class="surface-card" id="dev-stats-control-card" style="border-top:3px solid var(--brand-primary);margin-bottom:16px;">' +
+        '<div class="surface-card" id="dev-stats-control-card" style="margin-bottom:16px;">' +
           '<div class="section-header">' +
             '<div>' +
               '<h2 class="section-title">تحكم المبرمج في الإحصائيات — من يظهر ومن يشاهد</h2>' +
@@ -439,7 +481,7 @@
           '<div id="dev-call-shortcuts-host"></div>' +
         '</div>' +
         (canViewDevIntegrity ? (
-          '<div class="surface-card" id="dev-outbox-preview-card" style="border-top:3px solid var(--brand-primary);margin-bottom:16px;">' +
+          '<div class="surface-card" id="dev-outbox-preview-card" style="margin-bottom:16px;">' +
             '<div class="section-header">' +
               '<div>' +
                 '<h2 class="section-title">معاينة Outbox والتحكم في مزامنة Google Sheets وتدقيق التواريخ (Phase 1–2 Preview)</h2>' +
@@ -449,7 +491,7 @@
             '</div>' +
             '<div id="dev-outbox-preview-host"><div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div></div>' +
           '</div>' +
-          '<div class="surface-card" id="dev-health-center-card" style="border-top:3px solid var(--brand-primary);margin-bottom:16px;">' +
+          '<div class="surface-card" id="dev-health-center-card" style="margin-bottom:16px;">' +
             '<div class="section-header">' +
               '<div>' +
                 '<h2 class="section-title">Database Health Center — مركز صحة قاعدة البيانات</h2>' +
@@ -459,7 +501,7 @@
             '</div>' +
             '<div id="dev-health-center-host"><div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div></div>' +
           '</div>' +
-          '<div class="surface-card" id="dev-integrity-card" style="border-top:3px solid var(--brand-primary);margin-bottom:16px;">' +
+          '<div class="surface-card" id="dev-integrity-card" style="margin-bottom:16px;">' +
             '<div class="section-header">' +
               '<div>' +
                 '<h2 class="section-title">مراقبة سلامة البيانات ومقارنة RG API وNeon PostgreSQL</h2>' +
@@ -469,8 +511,10 @@
             '</div>' +
             '<div id="dev-integrity-host"><div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div></div>' +
           '</div>'
-        ) : '')
+        ) : '') +
+        '</div>'
       ) : '') +
+      '<div class="' + secCls('sync') + '" data-settings-section="sync">' +
       '<div class="surface-card" id="connection-diagnostics-card">' +
         '<div class="section-header">' +
           '<div>' +
@@ -840,7 +884,9 @@
           ) : '') +
         '</div>'
       ) : '') +
+      '</div>' +
 
+      '<div class="' + secCls('general') + '" data-settings-section="general">' +
       '<form class="surface-card" id="set-handover-card">' +
         '<div class="section-header">' +
           '<div>' +
@@ -849,7 +895,7 @@
           '</div>' +
           (canOpenAnnouncements ? (
             '<div class="toolbar-row" style="margin-bottom:0;">' +
-              '<button type="button" class="btn btn-primary" id="btn-open-announcements-mgr">📢 إدارة إعلانات وتعميمات الوردية</button>' +
+              '<button type="button" class="btn btn-primary" id="btn-open-announcements-mgr"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg> إدارة إعلانات وتعميمات الوردية</button>' +
             '</div>'
           ) : '') +
         '</div>' +
@@ -980,40 +1026,47 @@
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
               '<button type="submit" class="btn btn-primary" id="btn-save-sys-settings">' + (canManageSettings ? 'حفظ الإعدادات العامة والواجهة' : 'حفظ تخصيصات الواجهة والأدوار') + '</button>' +
               (canPreviewSettings
-                ? '<button type="button" class="btn rg-preview-inline-btn" id="btn-preview-role-defaults">👁️ معاينة النظام بدور: موظف خدمة العملاء</button>'
+                ? '<button type="button" class="btn rg-preview-inline-btn" id="btn-preview-role-defaults"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg> معاينة النظام بدور: موظف خدمة العملاء</button>'
                 : '') +
             '</div>' +
           '</div>' +
         '</form>' +
-        (canManageCustomerNotesAdmin ? (
-          '<div class="surface-card" id="customer-notes-admin-card" style="border-top:3px solid var(--brand-primary);">' +
-            '<div class="section-header">' +
-              '<div>' +
-                '<h2 class="section-title">إدارة قسم ملاحظات العملاء وقسم العملاء (Admin Control)</h2>' +
-                '<p class="section-subtitle">التحكم المركزي في الحالات الديناميكية، مصفوفة الأزرار الـ 14 والصلاحيات، قواعد الإضافة والمرفقات، الإشعارات، سجل النشاط، وخيارات قسم العملاء.</p>' +
+        '</div>' +
+        ((canManageCustomerNotesAdmin || canManageSettings) ? (
+          '<div class="' + secCls('admin') + '" data-settings-section="admin">' +
+          (canManageCustomerNotesAdmin ? (
+            '<div class="surface-card" id="customer-notes-admin-card">' +
+              '<div class="section-header">' +
+                '<div>' +
+                  '<h2 class="section-title">إدارة قسم ملاحظات العملاء وقسم العملاء (Admin Control)</h2>' +
+                  '<p class="section-subtitle">التحكم المركزي في الحالات الديناميكية، مصفوفة الأزرار الـ 14 والصلاحيات، قواعد الإضافة والمرفقات، الإشعارات، سجل النشاط، وخيارات قسم العملاء.</p>' +
+                '</div>' +
+                '<span class="status-tag status-info">NOTES &amp; CUSTOMERS ADMIN</span>' +
               '</div>' +
-              '<span class="status-tag status-info">NOTES &amp; CUSTOMERS ADMIN</span>' +
-            '</div>' +
-            '<div id="customer-notes-admin-host"><div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div></div>' +
-          '</div>'
-        ) : '') +
-        (canManageSettings ? (
-          '<div class="surface-card rg-ui-set-danger" id="danger-zone-reservations-card" style="border-top:3px solid var(--status-danger-text, #f43f5e);">' +
-            '<div class="section-header" style="margin-bottom:8px;">' +
-              '<div>' +
-                '<h2 class="section-title" style="color:var(--status-danger-text, #f43f5e);">إدارة بيانات الحجوزات (الاستيراد والحذف الآمن)</h2>' +
-                '<p class="section-subtitle">استورد الحجوزات مباشرة من ملف Excel، أو احذف الحجوزات حسب شهر محدد أو سنة محددة أو الكل مع تصدير نسخة Excel احتياطية تلقائياً قبل المسح.</p>' +
+              '<div id="customer-notes-admin-host"><div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div></div>' +
+            '</div>'
+          ) : '') +
+          (canManageSettings ? (
+            '<div class="surface-card rg-ui-set-danger" id="danger-zone-reservations-card">' +
+              '<div class="section-header" style="margin-bottom:8px;">' +
+                '<div>' +
+                  '<h2 class="section-title" style="color:var(--status-danger-text, #f43f5e);">إدارة بيانات الحجوزات (الاستيراد والحذف الآمن)</h2>' +
+                  '<p class="section-subtitle">استورد الحجوزات مباشرة من ملف Excel، أو احذف الحجوزات حسب شهر محدد أو سنة محددة أو الكل مع تصدير نسخة Excel احتياطية تلقائياً قبل المسح.</p>' +
+                '</div>' +
+                '<div class="toolbar-row" style="margin-bottom:0;">' +
+                  '<button type="button" class="btn" id="btn-import-excel-reservations">استيراد حجوزات من Excel</button>' +
+                  '<button type="button" class="btn btn-danger" id="btn-delete-all-reservations">حذف الحجوزات (شهر / سنة / الكل)</button>' +
+                '</div>' +
               '</div>' +
-              '<div class="toolbar-row" style="margin-bottom:0;">' +
-                '<button type="button" class="btn" id="btn-import-excel-reservations">استيراد حجوزات من Excel</button>' +
-                '<button type="button" class="btn btn-danger" id="btn-delete-all-reservations">حذف الحجوزات (شهر / سنة / الكل)</button>' +
-              '</div>' +
-            '</div>' +
+            '</div>'
+          ) : '') +
           '</div>'
         ) : '')
       ) : (
-        canManageCustomerNotesAdmin ? (
-          '<div class="surface-card" id="customer-notes-admin-card" style="border-top:3px solid var(--brand-primary);">' +
+        '</div>' +
+        (canManageCustomerNotesAdmin ? (
+          '<div class="' + secCls('admin') + '" data-settings-section="admin">' +
+          '<div class="surface-card" id="customer-notes-admin-card">' +
             '<div class="section-header">' +
               '<div>' +
                 '<h2 class="section-title">إدارة قسم ملاحظات العملاء وقسم العملاء (Admin Control)</h2>' +
@@ -1022,11 +1075,32 @@
               '<span class="status-tag status-info">NOTES &amp; CUSTOMERS ADMIN</span>' +
             '</div>' +
             '<div id="customer-notes-admin-host"><div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div></div>' +
+          '</div>' +
           '</div>'
-        ) : ''
+        ) : '')
       ));
 
     bindPersonalAccountCard(container, ctx);
+
+    var settingsTabsBar = document.getElementById('rg-settings-tabs-bar');
+    if (settingsTabsBar) {
+      settingsTabsBar.addEventListener('click', function (ev) {
+        var tabBtn = ev.target && ev.target.closest ? ev.target.closest('[data-settings-tab-btn]') : null;
+        if (!tabBtn) return;
+        var nextTab = tabBtn.getAttribute('data-settings-tab-btn') || 'all';
+        if (ctx && ctx.state) ctx.state.settingsActiveTab = nextTab;
+        settingsTabsBar.querySelectorAll('[data-settings-tab-btn]').forEach(function (b) {
+          var isAct = b.getAttribute('data-settings-tab-btn') === nextTab;
+          b.classList.toggle('active', isAct);
+          b.setAttribute('aria-selected', isAct ? 'true' : 'false');
+        });
+        container.querySelectorAll('[data-settings-section]').forEach(function (secEl) {
+          var secKey = secEl.getAttribute('data-settings-section');
+          var hide = nextTab !== 'all' && secKey !== nextTab;
+          secEl.classList.toggle('is-tab-hidden', hide);
+        });
+      });
+    }
 
     var editDevBtn = document.getElementById('btn-edit-developer-data');
     if (editDevBtn) {
@@ -2234,7 +2308,7 @@
       var previewFooterBtn = document.getElementById('btn-preview-role-defaults');
       if (previewFooterBtn) {
         var canPreviewTab = allowedPreviewRolesSettings.indexOf(activeRoleDefaultTab) !== -1;
-        previewFooterBtn.textContent = '👁️ معاينة النظام بدور: ' + activeRoleMeta.label;
+        previewFooterBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg> معاينة النظام بدور: ' + escapeHtml(activeRoleMeta.label);
         previewFooterBtn.disabled = !canPreviewTab;
         previewFooterBtn.title = canPreviewTab
           ? ('معاينة النظام مباشرة بإعدادات وأعمدة دور ' + activeRoleMeta.label)
@@ -2259,7 +2333,7 @@
                   return '<div class="rg-role-job-chip">' +
                     '<div class="rg-role-job-info"><strong>' + escapeHtml(jp.label) + '</strong><span>' + escapeHtml(jp.jobTitle) + ' · <span class="tabular-nums">' + ((jp.permissions || []).length) + ' صلاحية</span></span></div>' +
                     (canPrevJob
-                      ? '<button type="button" class="btn btn-sm rg-role-job-preview-btn" data-preset-id="' + escapeHtml(jp.id) + '" data-role="' + escapeHtml(jp.role) + '" data-label="' + escapeHtml(jp.label) + '">👁️ معاينة الوظيفة</button>'
+                      ? '<button type="button" class="btn btn-sm rg-role-job-preview-btn" data-preset-id="' + escapeHtml(jp.id) + '" data-role="' + escapeHtml(jp.role) + '" data-label="' + escapeHtml(jp.label) + '"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg> معاينة الوظيفة</button>'
                       : '') +
                   '</div>';
                 }).join('') + '</div>'

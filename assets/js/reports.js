@@ -179,13 +179,18 @@
 
   async function exportExcelWorkbook(sheetsConfig, filename, options) {
     var opts = Object.assign({}, options || {});
+    var openInStudio = Boolean(opts.openStudio || root.__RG_NEXT_EXCEL_AS_STUDIO);
+    root.__RG_NEXT_EXCEL_AS_STUDIO = false;
+    if (!opts.lang) {
+      opts.lang = document.documentElement.getAttribute('lang') === 'en' ? 'en' : 'ar';
+    }
+    if (!opts.timeFormat && root.RGApp && typeof root.RGApp.getTimeFormat === 'function') {
+      opts.timeFormat = root.RGApp.getTimeFormat();
+    }
+    if (openInStudio && root.RGExcelDesigner && typeof root.RGExcelDesigner.openStudio === 'function') {
+      return root.RGExcelDesigner.openStudio(sheetsConfig, filename, opts);
+    }
     if (root.RGExcelDesigner && typeof root.RGExcelDesigner.exportWorkbook === 'function') {
-      if (!opts.lang) {
-        opts.lang = document.documentElement.getAttribute('lang') === 'en' ? 'en' : 'ar';
-      }
-      if (!opts.timeFormat && root.RGApp && typeof root.RGApp.getTimeFormat === 'function') {
-        opts.timeFormat = root.RGApp.getTimeFormat();
-      }
       return root.RGExcelDesigner.exportWorkbook(sheetsConfig, filename, opts);
     }
     await ensureXlsxLoaded();
@@ -1546,7 +1551,7 @@
     }
 
     container.innerHTML =
-      '<div class="surface-card">' +
+      '<div class="surface-card rg-stagger-in">' +
         '<div class="section-header">' +
           '<div><h2 class="section-title">' + t('nav_reports') + '</h2><p class="section-subtitle">' + t('reports_subtitle') + '</p></div>' +
           '<div class="toolbar-row" style="margin-bottom:0;">' +
@@ -2157,12 +2162,13 @@
         }
       }
 
-      await exportExcelWorkbook(sheets, 'rental-gate-' + state.reportType + '.xlsx', {
+      var xlMeta = await exportExcelWorkbook(sheets, 'rental-gate-' + state.reportType + '.xlsx', {
         lang: ctx.lang,
         title: reportTitleFull,
         periodText: periodStr,
         filtersText: filtersStr
       });
+      if (xlMeta && xlMeta.studioOpened) return;
       ctx.toast(isEnR ? 'Report exported to Excel successfully.' : 'تم تصدير التقرير إلى ملف Excel بنجاح.');
     }
 

@@ -41,7 +41,8 @@
   async function renderMyFollowUps(container, ctx) {
     var t = ctx.t;
     var isEn = ctx.lang === 'en';
-    var fuState = ctx.state.myFollowUps || { tab: 'assigned' };
+    var fuState = ctx.state.myFollowUps || { tab: 'assigned', displayMode: 'table' };
+    if (!fuState.displayMode) fuState.displayMode = 'table';
     ctx.state.myFollowUps = fuState;
     if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
 
@@ -145,7 +146,7 @@
         ' data-call-customer="' + esc(r.customerName || '') + '"' +
         ' data-call-phone="' + esc(phone || '') + '"' +
         ' data-call-status="' + esc(r.internalStatus || '') + '">' +
-        '<span aria-hidden="true">📞</span> ' + (isEn ? 'Call 9' : 'اتصال 9') +
+        '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg> ' + (isEn ? 'Call 9' : 'اتصال 9') +
       '</a>';
     }
 
@@ -167,7 +168,9 @@
           '</span>' +
         '</div>' +
         (pinnedReservations.length === 0
-          ? '<div class="empty-state" style="padding:12px;font-size:12.5px;">' + (isEn ? 'No pinned critical bookings yet — click the Pin button on any booking row below.' : 'لا توجد حجوزات حرجة مثبتة حاليًا — اضغط زر «تثبيت حرج» في أي صف أدناه.') + '</div>'
+          ? '<div class="rg-empty-state is-compact">' +
+              '<p class="rg-empty-desc">' + (isEn ? 'No pinned critical bookings yet — click the Pin button on any booking row below.' : 'لا توجد حجوزات حرجة مثبتة حاليًا — اضغط زر «تثبيت حرج» في أي صف أدناه.') + '</p>' +
+            '</div>'
           : '<div class="rg-pinned-critical-grid">' + pinnedReservations.map(function (r) {
               var noAnsCount = Number(r.noAnswerCount || 0);
               return '<article class="rg-pinned-critical-card" data-res-id="' + esc(r.id) + '">' +
@@ -175,7 +178,7 @@
                   '<button type="button" class="btn-link-inline mono myfu-open" dir="ltr" data-id="' + esc(r.id) + '">' + esc(r.reservationNumber) + '</button>' +
                   '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                     '<span class="status-tag ' + statusClass(r.internalStatus) + '">' + esc(r.internalStatus) + '</span>' +
-                    '<button type="button" class="btn btn-sm rg-pin-btn is-pinned myfu-pin-toggle" data-id="' + esc(r.id) + '" title="' + (isEn ? 'Unpin' : 'إلغاء التثبيت') + '">📌 ' + (isEn ? 'Unpin' : 'إلغاء التثبيت') + '</button>' +
+                    '<button type="button" class="btn btn-sm rg-pin-btn is-pinned myfu-pin-toggle" data-id="' + esc(r.id) + '" title="' + (isEn ? 'Unpin' : 'إلغاء التثبيت') + '"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg> ' + (isEn ? 'Unpin' : 'إلغاء التثبيت') + '</button>' +
                   '</div>' +
                 '</div>' +
                 '<div style="font-weight:700;font-size:13.5px;"><button type="button" class="rg-customer-link" data-cust-id="' + esc(r.customerId || '') + '" data-res-id="' + esc(r.id) + '" data-phone="' + esc(r.customerPhone || '') + '">' + esc(r.customerName) + '</button> · <span class="mono cell-phone" dir="ltr" style="font-size:12px;">' + esc(r.customerPhone) + '</span></div>' +
@@ -196,6 +199,71 @@
       '</div>';
     }
 
+    function renderAssignedKanbanHtml(list) {
+      var cols = [
+        { key: 'new', targetStatus: 'جديد', shortLabel: isEn ? 'New' : 'جديد', title: isEn ? 'New / Pending' : 'جديد / قيد الانتظار', tone: 'status-info', match: function (st) { return !st || st === 'جديد' || st === 'قيد الانتظار' || st === 'معلق' || st === 'تم الإنشاء'; } },
+        { key: 'no_answer', targetStatus: 'لم يتم الحجز', shortLabel: isEn ? 'Follow-up' : 'متابعة', title: isEn ? 'Follow-up / Pending Booking' : 'متابعة / لم يتم الحجز', tone: 'status-warning', match: function (st) { return st === 'تم التواصل' || st === 'لم يرد' || st === 'بانتظار رد العميل' || st === 'لم يتم الحجز' || st === 'بانتظار الدفع'; } },
+        { key: 'active', targetStatus: 'تم الحجز', shortLabel: isEn ? 'Booked' : 'تم الحجز', title: isEn ? 'Booked / Active' : 'تم الحجز / جاري التشغيل', tone: 'status-success', match: function (st) { return st === 'مؤكد' || st === 'مقبول' || st === 'تم الحجز' || st === 'تم التسليم' || st === 'نشط الآن' || st === 'تم التمديد'; } },
+        { key: 'other', targetStatus: 'تم الاستلام', shortLabel: isEn ? 'Closed' : 'تم الاستلام', title: isEn ? 'Received / Closed' : 'تم الاستلام / منتهي', tone: 'status-neutral', match: function () { return true; } }
+      ];
+      var buckets = { new: [], no_answer: [], active: [], other: [] };
+      (list || []).forEach(function (r) {
+        var st = String(r.internalStatus || r.originalStatusAr || '').trim();
+        if (cols[0].match(st)) buckets.new.push(r);
+        else if (cols[1].match(st)) buckets.no_answer.push(r);
+        else if (cols[2].match(st)) buckets.active.push(r);
+        else buckets.other.push(r);
+      });
+      return '<div class="rg-kanban-board rg-stagger-in" data-kanban-board="myfu">' +
+        cols.map(function (col) {
+          var cards = buckets[col.key] || [];
+          return '<section class="rg-kanban-col" data-col-key="' + esc(col.key) + '" data-target-status="' + esc(col.targetStatus) + '">' +
+            '<header class="rg-kanban-col-head">' +
+              '<span class="rg-kanban-col-title"><span class="status-tag ' + col.tone + '">' + esc(col.title) + '</span></span>' +
+              '<span class="rg-kanban-col-count">' + cards.length + '</span>' +
+            '</header>' +
+            '<div class="rg-kanban-list">' +
+              (cards.length === 0
+                ? '<div class="rg-empty-state is-compact"><p class="rg-empty-desc">' + (isEn ? 'Drop booking here or use card controls' : 'اسحب الحجز هنا أو استخدم أزرار النقل') + '</p></div>'
+                : cards.map(function (r) {
+                    var noAnsCount = Number(r.noAnswerCount || 0);
+                    var initials = String(r.customerName || 'ع').trim().charAt(0) || 'ع';
+                    var isInactiveCard = Boolean(core.isInactiveReservation && core.isInactiveReservation(r));
+                    var curStatus = String(r.internalStatus || 'جديد');
+                    var movePills = isInactiveCard ? '' : cols.filter(function (c) { return c.key !== col.key; }).map(function (c) {
+                      return '<button type="button" class="rg-kanban-move-btn myfu-kanban-move" data-id="' + esc(r.id) + '" data-target-status="' + esc(c.targetStatus) + '" title="' + esc((isEn ? 'Move to ' : 'نقل إلى ') + c.title) + '">' + esc(c.shortLabel) + '</button>';
+                    }).join('');
+                    return '<article class="rg-kanban-card" data-myfu-row="' + esc(r.id) + '" data-kanban-id="' + esc(r.id) + '" data-kanban-status="' + esc(curStatus) + '" draggable="' + (isInactiveCard ? 'false' : 'true') + '">' +
+                      '<div class="rg-kanban-card-top">' +
+                        '<button type="button" class="rg-kanban-card-id btn-link-inline myfu-open" dir="ltr" data-id="' + esc(r.id) + '">' + esc(r.reservationNumber) + '</button>' +
+                        '<span class="status-tag ' + statusClass(r.internalStatus) + '">' + esc(r.internalStatus || 'جديد') + '</span>' +
+                      '</div>' +
+                      '<div style="display:flex;align-items:center;gap:8px;">' +
+                        '<span class="rg-avatar-xs">' + esc(initials) + '</span>' +
+                        '<div style="min-width:0;">' +
+                          '<div class="rg-kanban-card-title"><button type="button" class="rg-customer-link" data-cust-id="' + esc(r.customerId || '') + '" data-res-id="' + esc(r.id) + '" data-phone="' + esc(r.customerPhone || '') + '">' + esc(r.customerName) + '</button></div>' +
+                          '<div class="mono text-[11px]" style="color:var(--text-muted);" dir="ltr">' + esc(r.customerPhone || '-') + '</div>' +
+                        '</div>' +
+                      '</div>' +
+                      '<p class="rg-kanban-card-desc">' + esc(r.companyName || '') + ' · ' + esc(r.carName || '') + (r.lastUpdateText ? (' — ' + esc(r.lastUpdateText)) : '') + '</p>' +
+                      (movePills ? ('<div class="rg-kanban-move-row"><span style="font-size:10.5px;color:var(--text-muted);">' + (isEn ? 'Move:' : 'نقل:') + '</span><div class="rg-kanban-move-pills">' + movePills + '</div></div>') : '') +
+                      '<div class="rg-kanban-card-foot">' +
+                        '<button type="button" class="btn btn-sm btn-primary myfu-open" data-id="' + esc(r.id) + '">' + (isEn ? 'Open' : 'تفاصيل') + '</button>' +
+                        '<div style="display:flex;align-items:center;gap:5px;">' +
+                          renderDirectCallBtn(r) +
+                          '<button type="button" class="btn btn-sm rg-no-answer-btn myfu-no-answer" data-id="' + esc(r.id) + '">' +
+                            (isEn ? 'No Ans' : 'لم يرد') + ' <span class="rg-attempt-badge tabular-nums">' + noAnsCount + '</span>' +
+                          '</button>' +
+                        '</div>' +
+                      '</div>' +
+                    '</article>';
+                  }).join('')) +
+            '</div>' +
+          '</section>';
+        }).join('') +
+      '</div>';
+    }
+
     function renderAssignedTabHtml() {
       var aTotalPages = Math.max(1, Math.ceil(assigned.length / myFuPageSize));
       fuState.assignedPage = Math.min(aTotalPages, Math.max(1, fuState.assignedPage));
@@ -203,56 +271,63 @@
       var assignedPageItems = assigned.slice(aStart, aStart + myFuPageSize);
       return renderPinnedStripHtml() +
         (assigned.length === 0
-          ? '<div class="empty-state">لا توجد حجوزات مستلمة في قائمتك حاليًا — يمكنك استلام أي حجز من صفحة الحجوزات مباشرة.</div>'
-          : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-              '<th>رقم الحجز</th><th>العميل والمشاركة</th><th>الجوال والاتصال</th><th>الشركة والسيارة</th><th>الحالة الداخلية</th><th>آخر تحديث</th><th>إجراءات</th>' +
-            '</tr></thead><tbody>' +
-              assignedPageItems.map(function (r) {
-                var isPinned = pinnedIds.indexOf(r.id) !== -1;
-                var noAnsCount = Number(r.noAnswerCount || 0);
-                var atPinCap = !isPinned && pinnedIds.length >= maxPins;
-                return '<tr data-myfu-row="' + esc(r.id) + '">' +
-                  '<td class="mono" style="white-space:nowrap;">' +
-                    '<div><strong dir="ltr">' + esc(r.reservationNumber) + '</strong></div>' +
-                    (r.pinnedNote ? '<div class="cell-sub" style="color:var(--brand-primary);font-weight:700;">📌 ملاحظة مثبتة</div>' : '') +
-                  '</td>' +
-                  '<td>' +
-                    '<div class="cell-primary"><button type="button" class="rg-customer-link" data-cust-id="' + esc(r.customerId || '') + '" data-res-id="' + esc(r.id) + '" data-phone="' + esc(r.customerPhone || '') + '">' + esc(r.customerName) + '</button></div>' +
-                    '<div class="cell-badges">' + renderSharedBadge(r) + '</div>' +
-                  '</td>' +
-                  '<td class="mono">' +
-                    '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-                      '<span class="cell-phone" dir="ltr">' + esc(r.customerPhone) + '</span>' +
-                      renderDirectCallBtn(r) +
-                    '</div>' +
-                  '</td>' +
-                  '<td>' +
-                    '<div class="cell-primary">' + esc(r.companyName) + '</div>' +
-                    '<div class="cell-sub">' + esc(r.carName) + '</div>' +
-                  '</td>' +
-                  '<td>' +
-                    ((core.isInactiveReservation && core.isInactiveReservation(r))
-                      ? ('<span class="status-tag status-danger">' + esc(r.internalStatus || r.originalStatusAr || '-') + '</span>')
-                      : ('<select class="quick-status-select myfu-quick-status" data-id="' + esc(r.id) + '" aria-label="تحديث حالة ' + esc(r.reservationNumber) + '">' +
-                          (core.getWorkflowStatusOptions ? core.getWorkflowStatusOptions(r.internalStatus) : (core.MANUAL_WORKFLOW_STATUS_OPTIONS || core.FOLLOWUP_STATUSES)).map(function (s) {
-                            return '<option value="' + esc(s) + '"' + (r.internalStatus === s ? ' selected' : '') + '>' + esc(s) + '</option>';
-                          }).join('') +
-                        '</select>')) +
-                  '</td>' +
-                  '<td class="myfu-last-update-cell"><div class="cell-clamp-2" title="' + esc(r.lastUpdateText || '') + '">' + esc(r.lastUpdateText || '-') + '</div></td>' +
-                  '<td class="table-actions-cell"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-                    '<button type="button" class="btn btn-sm btn-primary myfu-open" data-id="' + esc(r.id) + '">متابعة / تفاصيل</button>' +
-                    '<button type="button" class="btn btn-sm rg-no-answer-btn myfu-no-answer" data-id="' + esc(r.id) + '" title="' + (isEn ? 'Log No Answer & increment counter' : 'تسجيل لم يرد ورفع العداد') + '">' +
-                      (isEn ? 'No Answer' : 'لم يرد') + ' <span class="rg-attempt-badge tabular-nums">' + noAnsCount + '</span>' +
-                    '</button>' +
-                    '<button type="button" class="btn btn-sm rg-pin-btn myfu-pin-toggle' + (isPinned ? ' is-pinned' : '') + '" data-id="' + esc(r.id) + '"' + (atPinCap ? ' data-cap-reached="true"' : '') + '>' +
-                      (isPinned ? ('📌 ' + (isEn ? 'Pinned' : 'مثبت')) : ('📌 ' + (isEn ? 'Pin' : 'تثبيت حرج'))) +
-                    '</button>' +
-                    '<button type="button" class="btn btn-sm btn-danger myfu-unclaim" data-id="' + esc(r.id) + '">إلغاء الاستلام</button>' +
-                  '</div></td>' +
-                '</tr>';
-              }).join('') +
-            '</tbody></table></div>') +
+          ? '<div class="rg-empty-state">' +
+              '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></div>' +
+              '<h4 class="rg-empty-title">لا توجد حجوزات مستلمة في قائمتك حاليًا</h4>' +
+              '<p class="rg-empty-desc">يمكنك استلام أي حجز مباشرة من جدول الحجوزات لمتابعته والتواصل مع العميل من هنا.</p>' +
+            '</div>'
+          : (fuState.displayMode === 'kanban'
+              ? renderAssignedKanbanHtml(assignedPageItems)
+              : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
+                  '<th>رقم الحجز</th><th>العميل والمشاركة</th><th>الجوال والاتصال</th><th>الشركة والسيارة</th><th>الحالة الداخلية</th><th>آخر تحديث</th><th>إجراءات</th>' +
+                '</tr></thead><tbody>' +
+                  assignedPageItems.map(function (r) {
+                    var isPinned = pinnedIds.indexOf(r.id) !== -1;
+                    var noAnsCount = Number(r.noAnswerCount || 0);
+                    var atPinCap = !isPinned && pinnedIds.length >= maxPins;
+                    return '<tr data-myfu-row="' + esc(r.id) + '">' +
+                      '<td class="mono" style="white-space:nowrap;">' +
+                        '<div><strong dir="ltr">' + esc(r.reservationNumber) + '</strong></div>' +
+                        (r.pinnedNote ? '<div class="cell-sub" style="color:var(--brand-primary);font-weight:700;display:inline-flex;align-items:center;gap:4px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg> ملاحظة مثبتة</div>' : '') +
+                      '</td>' +
+                      '<td>' +
+                        '<div class="cell-primary"><button type="button" class="rg-customer-link" data-cust-id="' + esc(r.customerId || '') + '" data-res-id="' + esc(r.id) + '" data-phone="' + esc(r.customerPhone || '') + '">' + esc(r.customerName) + '</button></div>' +
+                        '<div class="cell-badges">' + renderSharedBadge(r) + '</div>' +
+                      '</td>' +
+                      '<td class="mono">' +
+                        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                          '<span class="cell-phone" dir="ltr">' + esc(r.customerPhone) + '</span>' +
+                          renderDirectCallBtn(r) +
+                        '</div>' +
+                      '</td>' +
+                      '<td>' +
+                        '<div class="cell-primary">' + esc(r.companyName) + '</div>' +
+                        '<div class="cell-sub">' + esc(r.carName) + '</div>' +
+                      '</td>' +
+                      '<td>' +
+                        ((core.isInactiveReservation && core.isInactiveReservation(r))
+                          ? ('<span class="status-tag status-danger">' + esc(r.internalStatus || r.originalStatusAr || '-') + '</span>')
+                          : ('<select class="quick-status-select myfu-quick-status" data-id="' + esc(r.id) + '" aria-label="تحديث حالة ' + esc(r.reservationNumber) + '">' +
+                              (core.getWorkflowStatusOptions ? core.getWorkflowStatusOptions(r.internalStatus) : (core.MANUAL_WORKFLOW_STATUS_OPTIONS || core.FOLLOWUP_STATUSES)).map(function (s) {
+                                return '<option value="' + esc(s) + '"' + (r.internalStatus === s ? ' selected' : '') + '>' + esc(s) + '</option>';
+                              }).join('') +
+                            '</select>')) +
+                      '</td>' +
+                      '<td class="myfu-last-update-cell"><div class="cell-clamp-2" title="' + esc(r.lastUpdateText || '') + '">' + esc(r.lastUpdateText || '-') + '</div></td>' +
+                      '<td class="table-actions-cell"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                        '<button type="button" class="btn btn-sm btn-primary myfu-open" data-id="' + esc(r.id) + '">متابعة / تفاصيل</button>' +
+                        '<button type="button" class="btn btn-sm rg-no-answer-btn myfu-no-answer" data-id="' + esc(r.id) + '" title="' + (isEn ? 'Log No Answer & increment counter' : 'تسجيل لم يرد ورفع العداد') + '">' +
+                          (isEn ? 'No Answer' : 'لم يرد') + ' <span class="rg-attempt-badge tabular-nums">' + noAnsCount + '</span>' +
+                        '</button>' +
+                        '<button type="button" class="btn btn-sm rg-pin-btn myfu-pin-toggle' + (isPinned ? ' is-pinned' : '') + '" data-id="' + esc(r.id) + '"' + (atPinCap ? ' data-cap-reached="true"' : '') + '>' +
+                          '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg> ' +
+                          (isPinned ? (isEn ? 'Pinned' : 'مثبت') : (isEn ? 'Pin' : 'تثبيت حرج')) +
+                        '</button>' +
+                        '<button type="button" class="btn btn-sm btn-danger myfu-unclaim" data-id="' + esc(r.id) + '">إلغاء الاستلام</button>' +
+                      '</div></td>' +
+                    '</tr>';
+                  }).join('') +
+                '</tbody></table></div>')) +
         (core && typeof core.renderResultsCounterHtml === 'function'
           ? core.renderResultsCounterHtml({
               id: 'myfu-assigned-counter',
@@ -271,8 +346,10 @@
 
     function renderMentionsTabHtml() {
       if (mentionFollowUps.length === 0) {
-        return '<div class="empty-state" id="myfu-mentions-empty">' +
-          (isEn ? 'No follow-ups mentioning you via @mention yet.' : 'لا توجد متابعات تحتوي على إشارة @mention موجهة إليك حاليًا.') +
+        return '<div class="rg-empty-state" id="myfu-mentions-empty">' +
+          '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"/></svg></div>' +
+          '<h4 class="rg-empty-title">' + (isEn ? 'No @mentions yet' : 'لا توجد إشارات @mention موجهة إليك حاليًا') + '</h4>' +
+          '<p class="rg-empty-desc">' + (isEn ? 'Follow-ups mentioning you via @mention will appear here.' : 'عندما يشير إليك أحد الزملاء باستخدام @ داخل أي متابعة ستظهر هنا فوراً.') + '</p>' +
         '</div>';
       }
       var mTotalPages = Math.max(1, Math.ceil(mentionFollowUps.length / myFuPageSize));
@@ -326,7 +403,10 @@
       return '<div class="surface-card" id="myfu-history-card">' +
         '<div class="section-header"><h3 class="section-title">سجل متابعاتي السابقة</h3></div>' +
         (followUps.length === 0
-          ? '<div class="empty-state">لم تقم بتسجيل أي متابعات بعد.</div>'
+          ? '<div class="rg-empty-state is-compact">' +
+              '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div>' +
+              '<p class="rg-empty-desc">لم تقم بتسجيل أي متابعات بعد — افتح تفاصيل أي حجز مستلم لإضافة أول متابعة.</p>' +
+            '</div>'
           : '<div class="timeline-list">' + historyPageItems.map(function (f) {
               var canDeleteThisFu = Boolean(canEditAnyFollowUp || (f.employeeId && f.employeeId === currentEmpId));
               return '<div class="timeline-item">' +
@@ -377,7 +457,17 @@
                   lang: ctx.lang
                 })
               : (canExportPdf ? '<button type="button" class="btn btn-sm btn-charcoal" id="myfu-export-pdf">' + (isEn ? 'Export PDF' : 'تصدير PDF') + '</button>' : '')) +
-            '<button type="button" class="btn btn-sm' + (assigned.length > 0 ? '' : ' hidden') + '" id="myfu-ics-btn">📅 ' + (isEn ? 'Calendar .ics' : 'تقويم .ics') + '</button>' +
+            '<button type="button" class="btn btn-sm' + (assigned.length > 0 ? '' : ' hidden') + '" id="myfu-ics-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg> ' + (isEn ? 'Calendar .ics' : 'تقويم .ics') + '</button>' +
+            '<div class="rg-view-mode-switch" id="myfu-view-mode" role="group" aria-label="طريقة العرض">' +
+              '<button type="button" class="rg-view-mode-btn' + (fuState.displayMode !== 'kanban' ? ' active' : '') + '" data-myfu-view="table">' +
+                '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>' +
+                '<span>' + (isEn ? 'Table' : 'جدول') + '</span>' +
+              '</button>' +
+              '<button type="button" class="rg-view-mode-btn' + (fuState.displayMode === 'kanban' ? ' active' : '') + '" data-myfu-view="kanban">' +
+                '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="12" rx="1"/></svg>' +
+                '<span>' + (isEn ? 'Board' : 'لوحة كانبان') + '</span>' +
+              '</button>' +
+            '</div>' +
             '<div class="segmented-control" id="myfu-tabs" role="tablist" aria-label="تبويبات متابعاتي">' +
               '<button type="button" class="segmented-btn' + (fuState.tab !== 'mentions' ? ' active' : '') + '" data-myfu-tab="assigned">' +
                 (isEn ? 'My Bookings' : 'حجوزاتي المستلمة') + ' (<span class="tabular-nums" id="myfu-tab-count-assigned">' + assigned.length + '</span>)' +
@@ -596,6 +686,108 @@
         });
       });
 
+      function applyKanbanStatusTransition(rid, nextStatus, triggerEl) {
+        var targetRes = assignedById[rid] || null;
+        if (!targetRes || !nextStatus) return;
+        if (core.isInactiveReservation && core.isInactiveReservation(targetRes)) {
+          ctx.toast(isEn ? 'Inactive bookings synced from source cannot be moved manually.' : 'الحجوزات المرفوضة أو الملغاة لا يمكن تعديل حالتها يدوياً.', true);
+          return;
+        }
+        var allowedStatuses = core.getWorkflowStatusOptions ? core.getWorkflowStatusOptions(targetRes.internalStatus) : (core.MANUAL_WORKFLOW_STATUS_OPTIONS || []);
+        var studioCore = root.RGCrmStudioCore;
+        var dropCheck = studioCore && studioCore.computeKanbanDropUpdate
+          ? studioCore.computeKanbanDropUpdate(targetRes.internalStatus || 'جديد', nextStatus, allowedStatuses)
+          : { valid: true, changed: targetRes.internalStatus !== nextStatus, nextStatus: nextStatus };
+        if (!dropCheck.valid || !dropCheck.changed) return;
+
+        var prevStatus = targetRes.internalStatus || '';
+        var prevLastText = targetRes.lastUpdateText || '-';
+        var expectedUpdatedAt = targetRes.updatedAt || targetRes.lastUpdatedAt || '';
+        runWithLock(triggerEl || null, 'quickUpdateReservationStatus:' + rid, function () {
+          targetRes.internalStatus = dropCheck.nextStatus;
+          targetRes.lastUpdateText = 'تحديث سريع للحالة إلى: ' + dropCheck.nextStatus;
+          if (root.RGApi.applyOptimisticMutation) {
+            root.RGApi.applyOptimisticMutation('quickUpdateReservationStatus', {
+              reservationId: rid,
+              status: dropCheck.nextStatus
+            }, currentUser);
+          }
+          paintMyFollowUpsContent();
+          ctx.toast((isEn ? 'Booking moved to: ' : 'تم نقل الحجز إلى: ') + dropCheck.nextStatus);
+          return root.RGApi.callApi('quickUpdateReservationStatus', {
+            reservationId: rid,
+            status: dropCheck.nextStatus,
+            expectedUpdatedAt: expectedUpdatedAt,
+            _keepOptimisticCache: true,
+            _spamChecked: true
+          }).then(function (resp) {
+            if (resp && resp.success) {
+              ctx.refreshNotifications();
+            } else {
+              targetRes.internalStatus = prevStatus;
+              targetRes.lastUpdateText = prevLastText;
+              ctx.toast((resp && resp.message) || 'تعذر تحديث الحالة.', true);
+              paintMyFollowUpsContent();
+            }
+          }).catch(function () {
+            targetRes.internalStatus = prevStatus;
+            targetRes.lastUpdateText = prevLastText;
+            ctx.toast('تعذر الاتصال بالخادم أثناء تحديث الحالة.', true);
+            paintMyFollowUpsContent();
+          });
+        }, { spamAction: 'quickUpdateReservationStatus', spamSig: rid + ':' + dropCheck.nextStatus });
+      }
+
+      container.querySelectorAll('.myfu-kanban-move').forEach(function (mvBtn) {
+        mvBtn.addEventListener('click', function () {
+          applyKanbanStatusTransition(mvBtn.getAttribute('data-id'), mvBtn.getAttribute('data-target-status'), mvBtn);
+        });
+      });
+
+      var draggedKanbanId = '';
+      container.querySelectorAll('[data-kanban-board="myfu"] .rg-kanban-card[draggable="true"]').forEach(function (card) {
+        card.addEventListener('dragstart', function (ev) {
+          draggedKanbanId = card.getAttribute('data-kanban-id') || '';
+          card.classList.add('is-dragging');
+          if (ev.dataTransfer) {
+            ev.dataTransfer.effectAllowed = 'move';
+            try { ev.dataTransfer.setData('text/plain', draggedKanbanId); } catch (_e) {}
+          }
+        });
+        card.addEventListener('dragend', function () {
+          draggedKanbanId = '';
+          card.classList.remove('is-dragging');
+          container.querySelectorAll('.rg-kanban-col.is-drop-target').forEach(function (colEl) {
+            colEl.classList.remove('is-drop-target');
+          });
+        });
+      });
+
+      container.querySelectorAll('[data-kanban-board="myfu"] .rg-kanban-col[data-target-status]').forEach(function (colEl) {
+        colEl.addEventListener('dragover', function (ev) {
+          if (!draggedKanbanId) return;
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+          colEl.classList.add('is-drop-target');
+        });
+        colEl.addEventListener('dragleave', function (ev) {
+          if (ev.relatedTarget && colEl.contains(ev.relatedTarget)) return;
+          colEl.classList.remove('is-drop-target');
+        });
+        colEl.addEventListener('drop', function (ev) {
+          ev.preventDefault();
+          colEl.classList.remove('is-drop-target');
+          var dropId = draggedKanbanId;
+          if (!dropId && ev.dataTransfer) {
+            try { dropId = ev.dataTransfer.getData('text/plain') || ''; } catch (_e) {}
+          }
+          draggedKanbanId = '';
+          if (dropId) {
+            applyKanbanStatusTransition(dropId, colEl.getAttribute('data-target-status'), colEl);
+          }
+        });
+      });
+
       container.querySelectorAll('.myfu-unclaim').forEach(function (btn) {
         btn.addEventListener('click', function () {
           var rid = btn.getAttribute('data-id');
@@ -734,6 +926,21 @@
       });
     });
 
+    container.querySelectorAll('[data-myfu-view]').forEach(function (vBtn) {
+      vBtn.addEventListener('click', function () {
+        var nextMode = vBtn.getAttribute('data-myfu-view') === 'kanban' ? 'kanban' : 'table';
+        fuState.displayMode = nextMode;
+        if (nextMode === 'kanban' && fuState.tab === 'mentions') {
+          fuState.tab = 'assigned';
+        }
+        container.querySelectorAll('[data-myfu-view]').forEach(function (b) {
+          b.classList.toggle('active', b.getAttribute('data-myfu-view') === nextMode);
+        });
+        if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+        paintMyFollowUpsContent();
+      });
+    });
+
     function buildMyFuColsAndRows() {
       var myCols = [
         { key: 'reservationNumber', label: isEn ? 'Booking #' : 'رقم الحجز', formatType: 'ltr', widthWeight: 1.0 },
@@ -838,10 +1045,11 @@
           rows: fuLogRows
         });
       }
-      await root.RGReports.exportExcelWorkbook(sheets, 'rental-gate-my-followups.xlsx', {
+      var xlRes = await root.RGReports.exportExcelWorkbook(sheets, 'rental-gate-my-followups.xlsx', {
         lang: ctx.lang,
         title: repTitle
       });
+      if (xlRes && xlRes.studioOpened) return;
       ctx.toast(isEn ? 'My Follow-Ups exported to Excel.' : 'تم تصدير متابعاتي إلى ملف Excel بنجاح.');
     }
 
@@ -992,7 +1200,7 @@
                   lang: ctx.lang
                 })
               : (canExportPdfTeam ? '<button type="button" class="btn btn-sm btn-charcoal" id="tfu-export-pdf">' + (isEn ? 'Export PDF' : 'تصدير PDF') + '</button>' : '')) +
-            (canReassign ? '<button type="button" class="btn btn-sm" id="tfu-bulk-reassign-btn">🔄 تحويل جماعي للوردية</button>' : '') +
+            (canReassign ? '<button type="button" class="btn btn-sm" id="tfu-bulk-reassign-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg> تحويل جماعي للوردية</button>' : '') +
             '<button type="button" class="btn btn-sm btn-primary' + (state.employeeId ? '' : ' hidden') + '" id="tfu-open-emp-profile">فتح ملف عملاء الموظف بالكامل</button>' +
           '</div>' +
         '</div>' +
@@ -1042,7 +1250,11 @@
         (fuLoadErr
           ? '<div class="rg-error-banner" role="alert"><div class="rg-error-banner-body"><div class="rg-error-banner-title">' + (isEn ? 'Failed to load follow-ups' : 'تعذر تحميل المتابعات') + '</div><div class="rg-error-banner-msg">' + esc(fuLoadErr) + '</div></div><button type="button" class="btn btn-sm btn-primary" id="tfu-retry-btn">' + (isEn ? 'Retry' : 'إعادة المحاولة') + '</button></div>'
           : (items.length === 0
-          ? '<div class="empty-state">لا توجد متابعات مطابقة.</div>'
+          ? '<div class="rg-empty-state is-compact">' +
+              '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg></div>' +
+              '<h4 class="rg-empty-title">لا توجد متابعات مطابقة</h4>' +
+              '<p class="rg-empty-desc">جرّب تغيير الموظف أو الحالة أو التاريخ لعرض سجل متابعات الفريق.</p>' +
+            '</div>'
           : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
               '<th>رقم الحجز</th><th>العميل</th><th>الموظف</th><th>الحالة</th><th>الإجراء</th><th>الملاحظات</th><th>التاريخ والوقت</th><th>تفاصيل الحجز</th>' +
             '</tr></thead><tbody>' +
@@ -1348,7 +1560,7 @@
       }
       var dataTfu = buildTeamFuPayload();
       var repTitle = isEn ? 'Team Follow-Ups Report' : 'تقرير متابعات الفريق';
-      await root.RGReports.exportExcelWorkbook([{
+      var xlRes = await root.RGReports.exportExcelWorkbook([{
         name: isEn ? 'Team Follow-Ups' : 'متابعات الفريق',
         title: repTitle,
         periodText: dataTfu.periodText,
@@ -1366,6 +1578,7 @@
         periodText: dataTfu.periodText,
         filtersText: dataTfu.filtersText
       });
+      if (xlRes && xlRes.studioOpened) return;
       ctx.toast(isEn ? 'Team Follow-Ups exported to Excel.' : 'تم تصدير متابعات الفريق إلى ملف Excel بنجاح.');
     }
 

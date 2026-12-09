@@ -153,6 +153,18 @@
         card.classList.toggle('is-active-page', idx + 1 === cur);
       });
     }
+    if (session.thumbsListEl) {
+      var activeThumb = null;
+      session.thumbsListEl.querySelectorAll('.rg-pdf-thumb-card').forEach(function (thumb) {
+        var on = Number(thumb.getAttribute('data-thumb-page')) === cur;
+        thumb.classList.toggle('is-active', on);
+        thumb.setAttribute('aria-current', on ? 'page' : 'false');
+        if (on) activeThumb = thumb;
+      });
+      if (activeThumb && typeof activeThumb.scrollIntoView === 'function') {
+        try { activeThumb.scrollIntoView({ block: 'nearest' }); } catch (_e) {}
+      }
+    }
   }
 
   function goToPage(session, targetPage, instant) {
@@ -340,6 +352,8 @@
     var isMobileViewport = typeof window !== 'undefined' && window.innerWidth <= 900;
     var showControls = Boolean(session.enableControls && root.RGPdfControls && root.RGPdfControls.renderPanelHtml);
     var controlsExpanded = showControls && !isMobileViewport;
+    var isCompactOutlineViewport = typeof window !== 'undefined' && window.innerWidth <= 1080;
+    var outlineExpanded = !isCompactOutlineViewport;
     var controlsHtml = showControls
       ? root.RGPdfControls.renderPanelHtml({
           mode: 'studio',
@@ -367,18 +381,24 @@
             '</div>' +
             '<div class="rg-pdf-controls-center" id="rg-pdf-controls-center"></div>' +
             '<div class="rg-pdf-actions-end">' +
+              '<button type="button" class="btn btn-sm' + (outlineExpanded ? ' is-active' : '') + '" id="rg-pdf-toggle-outline-btn" aria-expanded="' + String(outlineExpanded) + '">' + (isEn ? 'Pages' : 'الصفحات') + '</button>' +
               (showControls
                 ? '<button type="button" class="btn btn-sm' + (controlsExpanded ? ' is-active' : '') + '" id="rg-pdf-toggle-ctrl-btn" aria-expanded="' + String(controlsExpanded) + '">' + (isEn ? 'PDF Settings' : 'إعدادات PDF') + '</button>'
                 : '') +
+              '<button type="button" class="btn btn-sm" id="rg-pdf-fullscreen-btn" aria-pressed="false">' + (isEn ? 'Fullscreen' : 'ملء الشاشة') + '</button>' +
               '<button type="button" class="btn btn-sm" id="rg-pdf-print-btn" disabled>' + (isEn ? 'Print' : 'طباعة') + '</button>' +
               '<button type="button" class="btn btn-sm btn-primary" id="rg-pdf-download-btn" disabled>' + (isEn ? 'Download PDF' : 'تحميل PDF') + '</button>' +
               '<button type="button" class="btn btn-sm" id="rg-pdf-close-btn">' + (isEn ? 'Close' : 'إغلاق') + '</button>' +
             '</div>' +
           '</div>' +
           '<div class="rg-pdf-studio-body">' +
-            (showControls
-              ? '<aside class="rg-pdf-studio-sidebar' + (controlsExpanded ? '' : ' is-collapsed') + '" id="rg-pdf-preview-ctrl-host" aria-label="' + esc(isEn ? 'PDF Settings' : 'إعدادات PDF') + '">' + controlsHtml + '</aside>'
-              : '') +
+            '<aside class="rg-pdf-outline-panel' + (outlineExpanded ? '' : ' is-collapsed') + '" id="rg-pdf-outline-panel" aria-label="' + esc(isEn ? 'Page Thumbnails' : 'مصغرات الصفحات') + '">' +
+              '<div class="rg-pdf-outline-head">' +
+                '<span>' + esc(isEn ? 'Pages Outline' : 'فهرس الصفحات') + '</span>' +
+                '<span class="mono tabular-nums" id="rg-pdf-outline-count">0</span>' +
+              '</div>' +
+              '<div class="rg-pdf-thumbs-list" id="rg-pdf-thumbs-list"></div>' +
+            '</aside>' +
             '<div class="rg-pdf-stage-wrap">' +
               '<div class="rg-pdf-regen-banner hidden" id="rg-pdf-regen-banner" role="status" aria-live="polite">' +
                 '<span class="rg-pdf-regen-spinner" aria-hidden="true"></span>' +
@@ -393,11 +413,15 @@
                 '</div>' +
               '</div>' +
             '</div>' +
+            (showControls
+              ? '<aside class="rg-pdf-studio-sidebar' + (controlsExpanded ? '' : ' is-collapsed') + '" id="rg-pdf-preview-ctrl-host" aria-label="' + esc(isEn ? 'PDF Settings' : 'إعدادات PDF') + '">' + controlsHtml + '</aside>'
+              : '') +
           '</div>' +
         '</div>' +
       '</div>';
 
     var backdrop = document.getElementById('rg-pdf-backdrop');
+    var modalEl = backdrop.querySelector('.rg-pdf-modal');
     backdrop.addEventListener('click', function (ev) {
       if (ev.target === backdrop) {
         closePreview();
@@ -413,6 +437,41 @@
         cancelPendingGeneration(session, 'user-cancelled');
         session.isGenerating = false;
         setRegeneratingUi(session, false);
+      });
+    }
+
+    var toggleOutlineBtn = document.getElementById('rg-pdf-toggle-outline-btn');
+    var outlineHost = document.getElementById('rg-pdf-outline-panel');
+    session.thumbsListEl = document.getElementById('rg-pdf-thumbs-list');
+    session.outlineCountEl = document.getElementById('rg-pdf-outline-count');
+    if (toggleOutlineBtn && outlineHost) {
+      toggleOutlineBtn.addEventListener('click', function () {
+        var nextCollapsed = !outlineHost.classList.contains('is-collapsed');
+        outlineHost.classList.toggle('is-collapsed', nextCollapsed);
+        toggleOutlineBtn.setAttribute('aria-expanded', String(!nextCollapsed));
+        toggleOutlineBtn.classList.toggle('is-active', !nextCollapsed);
+        if (session.artifact && (session.zoomMode === 'fit-width' || session.zoomMode === 'fit-page')) {
+          setTimeout(function () {
+            if (activeSession === session) runZoomAction(session, session.zoomMode);
+          }, 40);
+        }
+      });
+    }
+
+    var fullscreenBtn = document.getElementById('rg-pdf-fullscreen-btn');
+    if (fullscreenBtn && modalEl && backdrop) {
+      fullscreenBtn.addEventListener('click', function () {
+        var nextFs = !modalEl.classList.contains('is-fullscreen');
+        modalEl.classList.toggle('is-fullscreen', nextFs);
+        backdrop.classList.toggle('is-fullscreen', nextFs);
+        fullscreenBtn.classList.toggle('is-active', nextFs);
+        fullscreenBtn.setAttribute('aria-pressed', String(nextFs));
+        fullscreenBtn.textContent = nextFs ? (isEn ? 'Exit Fullscreen' : 'خروج من ملء الشاشة') : (isEn ? 'Fullscreen' : 'ملء الشاشة');
+        if (session.artifact && (session.zoomMode === 'fit-width' || session.zoomMode === 'fit-page')) {
+          setTimeout(function () {
+            if (activeSession === session) runZoomAction(session, session.zoomMode);
+          }, 40);
+        }
       });
     }
 
@@ -593,6 +652,29 @@
             '</div>';
           }).join('') +
         '</div>';
+    }
+
+    if (session.outlineCountEl) {
+      session.outlineCountEl.textContent = String(totalPages);
+    }
+    if (session.thumbsListEl) {
+      var sc = root.RGCrmStudioCore;
+      var thumbsMeta = (sc && typeof sc.buildPdfPageThumbnailsMeta === 'function')
+        ? sc.buildPdfPageThumbnailsMeta(pageImages, session.currentPage, lang)
+        : pageImages.map(function (src, i) {
+            return { pageNum: i + 1, src: src, label: (isEn ? 'Page ' : 'صفحة ') + (i + 1), isActive: (i + 1) === session.currentPage };
+          });
+      session.thumbsListEl.innerHTML = thumbsMeta.map(function (t) {
+        return '<button type="button" class="rg-pdf-thumb-card' + (t.isActive ? ' is-active' : '') + '" data-thumb-page="' + t.pageNum + '" aria-label="' + esc(t.label) + '" aria-current="' + (t.isActive ? 'page' : 'false') + '">' +
+          '<span class="rg-pdf-thumb-img-wrap"><img src="' + t.src + '" alt="' + esc(t.label) + '" loading="lazy" draggable="false" /></span>' +
+          '<span class="rg-pdf-thumb-label">' + esc(t.label) + '</span>' +
+        '</button>';
+      }).join('');
+      session.thumbsListEl.querySelectorAll('.rg-pdf-thumb-card').forEach(function (cardBtn) {
+        cardBtn.addEventListener('click', function () {
+          goToPage(session, Number(cardBtn.getAttribute('data-thumb-page') || 1));
+        });
+      });
     }
 
     session.stageEl = stageEl;

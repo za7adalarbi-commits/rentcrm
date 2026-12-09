@@ -5,9 +5,14 @@
   'use strict';
 
   var LEGACY_PREFS_KEY = 'rg_crm_pdf_export_prefs_v1';
+  var PDF_TEMPLATES_STORAGE_KEY = 'rg_crm_pdf_studio_templates_v1';
 
   function core() {
     return root.RGCrmCore || null;
+  }
+
+  function studioCore() {
+    return root.RGCrmStudioCore || null;
   }
 
   function getActiveUser() {
@@ -424,6 +429,95 @@
     }).join('');
   }
 
+  function loadSavedPdfTemplates() {
+    try {
+      var raw = localStorage.getItem(PDF_TEMPLATES_STORAGE_KEY);
+      var parsed = raw ? JSON.parse(raw) : [];
+      var sc = studioCore();
+      if (sc && typeof sc.normalizeSavedTemplates === 'function') {
+        return sc.normalizeSavedTemplates(parsed);
+      }
+      return Array.isArray(parsed) ? parsed.filter(function (t) { return t && t.id && t.name && t.config; }) : [];
+    } catch (_e) {
+      return [];
+    }
+  }
+
+  function saveSavedPdfTemplates(list) {
+    try {
+      localStorage.setItem(PDF_TEMPLATES_STORAGE_KEY, JSON.stringify(list || []));
+    } catch (_e) {}
+  }
+
+  function getBuiltinPdfTemplates() {
+    var sc = studioCore();
+    if (sc && Array.isArray(sc.PDF_BUILTIN_TEMPLATES) && sc.PDF_BUILTIN_TEMPLATES.length) {
+      return sc.PDF_BUILTIN_TEMPLATES;
+    }
+    return [
+      {
+        id: 'official_exec',
+        nameAr: 'التنفيذي الرسمي',
+        nameEn: 'Official Executive',
+        config: { designStyle: 'modern_minimal', primaryColor: '#D9232A', orientation: 'landscape', paperSize: 'a4', preset: 'balanced', showLogo: true, showTitle: true, showDateTime: true, showFooter: true, showPageNumbers: true, showKpis: true }
+      },
+      {
+        id: 'compact_brief',
+        nameAr: 'موجز مضغوط',
+        nameEn: 'Compact Brief',
+        config: { designStyle: 'modern_minimal', primaryColor: '#D9232A', orientation: 'landscape', paperSize: 'a4', preset: 'compact', targetPages: 1, fontSizeScale: 'small', showKpis: true }
+      },
+      {
+        id: 'archival_portrait',
+        nameAr: 'أرشيفي عمودي',
+        nameEn: 'Archival Portrait',
+        config: { designStyle: 'executive_classic', primaryColor: '#303030', orientation: 'portrait', paperSize: 'a4', preset: 'comfortable', marginPreset: 'wide', showLogo: true, showFooter: true, showPageNumbers: true }
+      }
+    ];
+  }
+
+  function renderTemplateBarHtml(isEn, state, showSaveInput) {
+    var builtins = getBuiltinPdfTemplates();
+    var saved = loadSavedPdfTemplates();
+    var activePresetId = state && state._activeTemplateId ? String(state._activeTemplateId) : '';
+    var titleLbl = isEn ? 'Templates' : 'القوالب';
+    var saveBtnLbl = isEn ? '+ Save' : '+ حفظ قالب';
+    var placeholderLbl = isEn ? 'Template name...' : 'اسم القالب...';
+    var confirmLbl = isEn ? 'Save' : 'حفظ';
+    var cancelLbl = isEn ? 'Cancel' : 'إلغاء';
+
+    return (
+      '<div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:6px;">' +
+        '<span class="rg-pdf-mini-label" style="margin:0;">' + esc(titleLbl) + '</span>' +
+        '<button type="button" class="btn-link-inline" data-role="pdf-tpl-save-toggle">' + esc(saveBtnLbl) + '</button>' +
+      '</div>' +
+      '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;width:100%;">' +
+        builtins.map(function (tpl) {
+          var isOn = activePresetId === tpl.id;
+          return '<button type="button" class="rg-pdf-tool-pill' + (isOn ? ' is-active' : '') + '" data-pdf-tpl-builtin="' + esc(tpl.id) + '">' +
+            esc(isEn ? tpl.nameEn : tpl.nameAr) +
+          '</button>';
+        }).join('') +
+        saved.map(function (tpl) {
+          var isOn = activePresetId === tpl.id;
+          return '<span style="display:inline-flex;align-items:center;gap:2px;">' +
+            '<button type="button" class="rg-pdf-tool-pill' + (isOn ? ' is-active' : '') + '" data-pdf-tpl-saved="' + esc(tpl.id) + '">' +
+              esc(tpl.name) +
+            '</button>' +
+            '<button type="button" class="btn-link-inline" data-pdf-tpl-del="' + esc(tpl.id) + '" aria-label="' + esc(isEn ? 'Delete template ' + tpl.name : 'حذف القالب ' + tpl.name) + '" title="' + esc(isEn ? 'Delete' : 'حذف') + '">×</button>' +
+          '</span>';
+        }).join('') +
+      '</div>' +
+      (showSaveInput
+        ? '<div style="display:flex;align-items:center;gap:6px;width:100%;margin-top:4px;" data-role="pdf-tpl-save-row">' +
+            '<input type="text" class="input" style="min-height:32px;padding:4px 8px;font-size:12px;flex:1;" data-role="pdf-tpl-name-inp" maxlength="50" placeholder="' + esc(placeholderLbl) + '" aria-label="' + esc(placeholderLbl) + '">' +
+            '<button type="button" class="btn btn-sm btn-primary" data-role="pdf-tpl-confirm-save">' + esc(confirmLbl) + '</button>' +
+            '<button type="button" class="btn btn-sm" data-role="pdf-tpl-cancel-save">' + esc(cancelLbl) + '</button>' +
+          '</div>'
+        : '')
+    );
+  }
+
   function renderSwitchMarkup(id, roleAttr, checked, labelText) {
     return (
       '<label class="rg-pdf-mini-switch" for="' + esc(id) + '">' +
@@ -675,6 +769,9 @@
           '<div class="rg-pdf-studio-panel-head">' +
             '<span class="rg-pdf-ctrl-heading">' + esc(s.panelTitle) + '</span>' +
             '<button type="button" class="btn-link-inline" data-role="reset-all-btn">' + esc(s.resetAllBtn) + '</button>' +
+          '</div>' +
+          '<div class="rg-pdf-template-bar" data-role="pdf-template-bar">' +
+            renderTemplateBarHtml(isEn, st, false) +
           '</div>' +
           '<div class="rg-pdf-meta-bar">' +
             '<div class="rg-pdf-est-summary" data-role="est-summary">' +
@@ -1134,7 +1231,119 @@
       });
     }
 
+    var templateBarEl = panelEl.querySelector('[data-role="pdf-template-bar"]');
+    var showSaveTplInput = false;
+
+    function bindTemplateBar() {
+      if (!templateBarEl) return;
+      templateBarEl.innerHTML = renderTemplateBarHtml(isEn, state, showSaveTplInput);
+
+      templateBarEl.querySelectorAll('[data-pdf-tpl-builtin]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-pdf-tpl-builtin');
+          var builtins = getBuiltinPdfTemplates();
+          var found = builtins.find(function (t) { return t.id === id; });
+          if (!found || !found.config) return;
+          state = resolveSettings(Object.assign({}, state, found.config));
+          state._activeTemplateId = id;
+          if (colsListEl) {
+            colsListEl.innerHTML = renderColumnsListHtml(columns, state, isEn, s);
+            bindColumnsEvents();
+          }
+          bindTemplateBar();
+          emit('template-builtin');
+        });
+      });
+
+      templateBarEl.querySelectorAll('[data-pdf-tpl-saved]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-pdf-tpl-saved');
+          var saved = loadSavedPdfTemplates();
+          var found = saved.find(function (t) { return t.id === id; });
+          if (!found || !found.config) return;
+          state = resolveSettings(Object.assign({}, state, found.config));
+          state._activeTemplateId = id;
+          if (colsListEl) {
+            colsListEl.innerHTML = renderColumnsListHtml(columns, state, isEn, s);
+            bindColumnsEvents();
+          }
+          bindTemplateBar();
+          emit('template-saved');
+        });
+      });
+
+      templateBarEl.querySelectorAll('[data-pdf-tpl-del]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-pdf-tpl-del');
+          var sc = studioCore();
+          var list = loadSavedPdfTemplates();
+          var next = (sc && typeof sc.deleteSavedTemplate === 'function')
+            ? sc.deleteSavedTemplate(list, id)
+            : list.filter(function (t) { return t.id !== id; });
+          saveSavedPdfTemplates(next);
+          if (state._activeTemplateId === id) state._activeTemplateId = '';
+          bindTemplateBar();
+        });
+      });
+
+      var toggleSaveBtn = templateBarEl.querySelector('[data-role="pdf-tpl-save-toggle"]');
+      if (toggleSaveBtn) {
+        toggleSaveBtn.addEventListener('click', function () {
+          showSaveTplInput = !showSaveTplInput;
+          bindTemplateBar();
+          if (showSaveTplInput) {
+            var inp = templateBarEl.querySelector('[data-role="pdf-tpl-name-inp"]');
+            if (inp) inp.focus();
+          }
+        });
+      }
+
+      var cancelSaveBtn = templateBarEl.querySelector('[data-role="pdf-tpl-cancel-save"]');
+      if (cancelSaveBtn) {
+        cancelSaveBtn.addEventListener('click', function () {
+          showSaveTplInput = false;
+          bindTemplateBar();
+        });
+      }
+
+      var confirmSaveBtn = templateBarEl.querySelector('[data-role="pdf-tpl-confirm-save"]');
+      var nameInpEl = templateBarEl.querySelector('[data-role="pdf-tpl-name-inp"]');
+      function commitSaveTemplate() {
+        var name = nameInpEl ? String(nameInpEl.value || '').trim() : '';
+        if (!name) {
+          if (nameInpEl) nameInpEl.focus();
+          return;
+        }
+        var snapshot = Object.assign({}, state);
+        delete snapshot._activeTemplateId;
+        var newId = 'pdf_tpl_' + Date.now();
+        var sc = studioCore();
+        var list = loadSavedPdfTemplates();
+        var next = (sc && typeof sc.upsertSavedTemplate === 'function')
+          ? sc.upsertSavedTemplate(list, { id: newId, name: name, config: snapshot })
+          : [{ id: newId, name: name, config: snapshot }].concat(list).slice(0, 20);
+        saveSavedPdfTemplates(next);
+        state._activeTemplateId = newId;
+        showSaveTplInput = false;
+        bindTemplateBar();
+      }
+      if (confirmSaveBtn) confirmSaveBtn.addEventListener('click', commitSaveTemplate);
+      if (nameInpEl) {
+        nameInpEl.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            commitSaveTemplate();
+          } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            showSaveTplInput = false;
+            bindTemplateBar();
+          }
+        });
+      }
+    }
+
     bindColumnsEvents();
+    bindTemplateBar();
     syncVisuals(cfg.actualMeta || null);
 
     return {

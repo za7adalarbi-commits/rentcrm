@@ -89,7 +89,8 @@
 
   async function render(container, ctx) {
     var t = ctx.t;
-    var state = ctx.state.problems || { status: '', priority: '', employeeId: '', search: '', page: 1 };
+    var state = ctx.state.problems || { status: '', priority: '', employeeId: '', search: '', page: 1, displayMode: 'table' };
+    if (!state.displayMode) state.displayMode = 'table';
     state.page = Math.max(1, Number(state.page || 1));
     var prbPageSize = 20;
     ctx.state.problems = state;
@@ -107,9 +108,9 @@
       if (typeof ctx.state.problemsRateVisible === 'boolean') return ctx.state.problemsRateVisible;
       try {
         var rawSaved = localStorage.getItem(RATES_VISIBLE_STORAGE_KEY);
-        return core.normalizeProblemRateVisibility ? core.normalizeProblemRateVisibility(rawSaved) : (rawSaved !== 'false');
+        return rawSaved === 'true';
       } catch (_e) {
-        return true;
+        return false;
       }
     })();
     ctx.state.problemsRateVisible = isRatesVisible;
@@ -143,35 +144,53 @@
         '<span class="rg-rate-toggle-text">' + esc(lbl) + '</span>';
     }
 
+    var prbOpenNow = items.filter(function (p) { return !isClosedStatus(p.status); }).length;
+    var prbHighNow = items.filter(function (p) { return p.priority === 'مرتفع' || p.priority === 'مرتفعة' || p.priority === 'عاجلة'; }).length;
+    var prbClosedNow = items.length - prbOpenNow;
+
     container.innerHTML =
       (canViewPrbRates ? '<div class="surface-card rg-problem-rate-card' + (isRatesVisible ? '' : ' hidden') + '" id="prb-rates-card"></div>' : '') +
-      '<div class="surface-card">' +
+      '<div class="surface-card rg-stagger-in">' +
         '<div class="section-header">' +
           '<div>' +
             '<h2 class="section-title">' + t('nav_problems') + '</h2>' +
             '<p class="section-subtitle">' + (isEn ? 'Matching problems total: ' : 'إجمالي المشكلات المطابقة: ') + '<strong class="tabular-nums" id="prb-total-count">' + items.length + '</strong></p>' +
           '</div>' +
-          ((canViewPrbRates || canExportPdf || canExportExcel) ? (
-            '<div class="toolbar-row" style="margin-bottom:0;">' +
-              (canViewPrbRates ? (
-                '<button type="button" class="btn btn-sm rg-rate-toggle-btn' + (isRatesVisible ? ' is-visible' : '') + '" id="prb-toggle-rates-btn" aria-expanded="' + (isRatesVisible ? 'true' : 'false') + '" aria-controls="prb-rates-card">' +
-                  getToggleBtnHtml(isRatesVisible) +
-                '</button>'
-              ) : '') +
-              ((root.RGExportMenu && (canExportPdf || canExportExcel))
-                ? root.RGExportMenu.renderHtml({
-                    wrapId: 'prb-export-wrap',
-                    btnId: 'prb-export-btn',
-                    small: true,
-                    canPdf: canExportPdf,
-                    canExcel: canExportExcel,
-                    lang: ctx.lang
-                  })
-                : (canExportPdf ? '<button type="button" class="btn btn-sm btn-charcoal" id="prb-export-pdf">' + (isEn ? 'Export PDF' : 'تصدير PDF') + '</button>' : '')) +
-            '</div>'
-          ) : '') +
+          '<div class="toolbar-row" style="margin-bottom:0;flex-wrap:wrap;">' +
+            '<div class="rg-view-mode-switch" id="prb-view-mode" role="group" aria-label="طريقة العرض">' +
+              '<button type="button" class="rg-view-mode-btn' + (state.displayMode !== 'kanban' ? ' active' : '') + '" data-prb-view="table">' +
+                '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>' +
+                '<span>' + (isEn ? 'Table' : 'جدول') + '</span>' +
+              '</button>' +
+              '<button type="button" class="rg-view-mode-btn' + (state.displayMode === 'kanban' ? ' active' : '') + '" data-prb-view="kanban">' +
+                '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="18" rx="1"/><rect x="14" y="3" width="7" height="12" rx="1"/></svg>' +
+                '<span>' + (isEn ? 'Kanban Board' : 'لوحة كانبان') + '</span>' +
+              '</button>' +
+            '</div>' +
+            (canViewPrbRates ? (
+              '<button type="button" class="btn btn-sm rg-rate-toggle-btn' + (isRatesVisible ? ' is-visible' : '') + '" id="prb-toggle-rates-btn" aria-expanded="' + (isRatesVisible ? 'true' : 'false') + '" aria-controls="prb-rates-card">' +
+                getToggleBtnHtml(isRatesVisible) +
+              '</button>'
+            ) : '') +
+            ((root.RGExportMenu && (canExportPdf || canExportExcel))
+              ? root.RGExportMenu.renderHtml({
+                  wrapId: 'prb-export-wrap',
+                  btnId: 'prb-export-btn',
+                  small: true,
+                  canPdf: canExportPdf,
+                  canExcel: canExportExcel,
+                  lang: ctx.lang
+                })
+              : (canExportPdf ? '<button type="button" class="btn btn-sm btn-charcoal" id="prb-export-pdf">' + (isEn ? 'Export PDF' : 'تصدير PDF') + '</button>' : '')) +
+          '</div>' +
         '</div>' +
-        '<div class="filter-grid">' +
+        '<div class="rg-emp-summary-strip" id="prb-summary-strip" style="margin-bottom:12px;">' +
+          '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--text-muted);">' + (isEn ? 'Total Tickets' : 'إجمالي المشكلات') + '</span><strong class="text-lg font-extrabold tabular-nums" id="prb-sum-total">' + totalItems + '</strong></div>' +
+          '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-warning-text);">' + (isEn ? 'Open / Active' : 'المفتوحة حالياً') + '</span><strong class="text-lg font-extrabold tabular-nums" id="prb-sum-open" style="color:var(--status-warning-text);">' + prbOpenNow + '</strong></div>' +
+          '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-danger-text);">' + (isEn ? 'High Priority' : 'أولوية مرتفعة') + '</span><strong class="text-lg font-extrabold tabular-nums" id="prb-sum-high" style="color:var(--status-danger-text);">' + prbHighNow + '</strong></div>' +
+          '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-success-text);">' + (isEn ? 'Resolved' : 'تم الحل / مغلقة') + '</span><strong class="text-lg font-extrabold tabular-nums" id="prb-sum-closed" style="color:var(--status-success-text);">' + prbClosedNow + '</strong></div>' +
+        '</div>' +
+        '<div class="filter-grid" style="margin-bottom:14px;">' +
           '<input type="search" class="input" id="prb-search" placeholder="بحث برقم المشكلة أو الحجز أو العميل..." value="' + esc(state.search || '') + '">' +
           '<select class="select" id="prb-status" aria-label="حالة المشكلة"><option value="">جميع الحالات</option>' +
             root.RGCrmCore.PROBLEM_STATUSES.map(function (s) { return '<option value="' + esc(s) + '"' + (state.status === s ? ' selected' : '') + '>' + esc(s) + '</option>'; }).join('') +
@@ -367,6 +386,66 @@
       if (pRetry) pRetry.addEventListener('click', function () { refreshProblemsRegion({ forceRefresh: true }); });
     }
 
+    function buildProblemsKanbanHtml(list) {
+      var lanes = [
+        { key: 'new', targetStatus: 'جديدة', shortLabel: isEn ? 'New' : 'جديدة', title: isEn ? 'New' : 'جديدة', tone: 'status-danger', match: function (s) { return s === 'جديدة' || s === 'مفتوحة'; } },
+        { key: 'in_progress', targetStatus: 'قيد المعالجة', shortLabel: isEn ? 'Working' : 'قيد المعالجة', title: isEn ? 'In Progress' : 'قيد المعالجة', tone: 'status-warning', match: function (s) { return s === 'قيد المعالجة' || s === 'قيد المتابعة'; } },
+        { key: 'escalated', targetStatus: 'بانتظار العميل', shortLabel: isEn ? 'Waiting' : 'بانتظار العميل', title: isEn ? 'Waiting / Escalated' : 'بانتظار رد / مصعّدة', tone: 'status-danger', match: function (s) { return s === 'بانتظار العميل' || s === 'بانتظار الشركة' || s === 'مصعّدة' || s === 'مصعدة'; } },
+        { key: 'resolved', targetStatus: 'تم الحل', shortLabel: isEn ? 'Resolved' : 'تم الحل', title: isEn ? 'Resolved / Closed' : 'تم الحل / مغلقة', tone: 'status-success', match: function (s) { return isClosedStatus(s); } }
+      ];
+      var grouped = { new: [], in_progress: [], escalated: [], resolved: [] };
+      (list || []).forEach(function (p) {
+        var s = String(p.status || '').trim();
+        if (lanes[3].match(s)) grouped.resolved.push(p);
+        else if (lanes[2].match(s)) grouped.escalated.push(p);
+        else if (lanes[1].match(s)) grouped.in_progress.push(p);
+        else grouped.new.push(p);
+      });
+      return '<div class="rg-kanban-board rg-stagger-in" data-kanban-board="problems">' +
+        lanes.map(function (lane) {
+          var cards = grouped[lane.key] || [];
+          return '<section class="rg-kanban-col" data-lane-key="' + esc(lane.key) + '" data-target-status="' + esc(lane.targetStatus) + '">' +
+            '<header class="rg-kanban-col-head">' +
+              '<span class="rg-kanban-col-title"><span class="status-tag ' + lane.tone + '">' + esc(lane.title) + '</span></span>' +
+              '<span class="rg-kanban-col-count">' + cards.length + '</span>' +
+            '</header>' +
+            '<div class="rg-kanban-list">' +
+              (cards.length === 0
+                ? '<div class="rg-empty-state is-compact"><p class="rg-empty-desc">' + (isEn ? 'Drop ticket here or use card controls' : 'اسحب التذكرة هنا أو استخدم أزرار النقل') + '</p></div>'
+                : cards.map(function (p) {
+                    var closed = isClosedStatus(p.status);
+                    var assigneeName = (p.assignedEmployeeNames && p.assignedEmployeeNames[0]) || p.createdByName || 'فريق الدعم';
+                    var initials = String(assigneeName || 'د').trim().charAt(0) || 'د';
+                    var movePills = lanes.filter(function (l) { return l.key !== lane.key; }).map(function (l) {
+                      return '<button type="button" class="rg-kanban-move-btn prb-kanban-move" data-id="' + esc(p.id) + '" data-target-status="' + esc(l.targetStatus) + '" title="' + esc((isEn ? 'Move to ' : 'نقل إلى ') + l.title) + '">' + esc(l.shortLabel) + '</button>';
+                    }).join('');
+                    return '<article class="rg-kanban-card" data-prb-row="' + esc(p.id) + '" data-kanban-id="' + esc(p.id) + '" data-kanban-status="' + esc(p.status || 'جديدة') + '" draggable="true">' +
+                      '<div class="rg-kanban-card-top">' +
+                        '<span class="rg-kanban-card-id" dir="ltr">' + esc(p.problemNumber) + '</span>' +
+                        prioBadge(p.priority) +
+                      '</div>' +
+                      '<div class="rg-kanban-card-title">' +
+                        '<button type="button" class="rg-customer-link" data-cust-id="' + esc(p.customerId || '') + '" data-res-id="' + esc(p.reservationId || '') + '">' + esc(p.customerName || '-') + '</button>' +
+                        ' · <button type="button" class="btn-link-inline mono prb-open-res" dir="ltr" data-res-id="' + esc(p.reservationId) + '" style="font-size:11.5px;">' + esc(p.reservationNumber) + '</button>' +
+                      '</div>' +
+                      '<p class="rg-kanban-card-desc">' + fmtMention(p.description, employees) + '</p>' +
+                      '<div style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);">' +
+                        '<span class="rg-avatar-xs">' + esc(initials) + '</span>' +
+                        '<span>' + esc(assigneeName) + '</span>' +
+                      '</div>' +
+                      '<div class="rg-kanban-move-row"><span style="font-size:10.5px;color:var(--text-muted);">' + (isEn ? 'Move:' : 'نقل:') + '</span><div class="rg-kanban-move-pills">' + movePills + '</div></div>' +
+                      '<div class="rg-kanban-card-foot">' +
+                        '<button type="button" class="btn btn-sm btn-primary btn-manage-prb" data-id="' + esc(p.id) + '">متابعة</button>' +
+                        ((!closed && canCloseTicketBtn) ? '<button type="button" class="btn btn-sm btn-danger btn-close-prb" data-id="' + esc(p.id) + '">إغلاق</button>' : '') +
+                      '</div>' +
+                    '</article>';
+                  }).join('')) +
+            '</div>' +
+          '</section>';
+        }).join('') +
+      '</div>';
+    }
+
     function paintProblemsRegion(list, paintOpts) {
       var pOpts = paintOpts || {};
       items = list || [];
@@ -377,37 +456,52 @@
       }
       var countEl = container.querySelector('#prb-total-count');
       if (countEl) countEl.textContent = String(effectiveTotal);
+      var sumTot = container.querySelector('#prb-sum-total');
+      var sumOpen = container.querySelector('#prb-sum-open');
+      var sumHigh = container.querySelector('#prb-sum-high');
+      var sumClosed = container.querySelector('#prb-sum-closed');
+      var openC = items.filter(function (p) { return !isClosedStatus(p.status); }).length;
+      if (sumTot) sumTot.textContent = String(effectiveTotal);
+      if (sumOpen) sumOpen.textContent = String(openC);
+      if (sumHigh) sumHigh.textContent = String(items.filter(function (p) { return p.priority === 'مرتفع' || p.priority === 'مرتفعة' || p.priority === 'عاجلة'; }).length);
+      if (sumClosed) sumClosed.textContent = String(Math.max(0, items.length - openC));
+
       var region = container.querySelector('#prb-table-region');
       if (!region) return;
       var activeSearchTrim = String(state.search || '').trim();
       var totalPages = Math.max(1, Math.ceil(effectiveTotal / prbPageSize));
       region.innerHTML = (items.length === 0
-        ? (activeSearchTrim
-            ? '<div class="empty-state">لا توجد مشكلات مطابقة للبحث "<span class="mono" dir="auto">' + esc(activeSearchTrim) + '</span>". <button type="button" class="btn btn-sm" id="prb-empty-clear-search" style="margin-inline-start:8px;">مسح البحث</button></div>'
-            : '<div class="empty-state">لا توجد مشكلات مطابقة للفلاتر الحالية.</div>')
-        : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-            '<th>رقم المشكلة</th><th>رقم الحجز</th><th>العميل</th><th>الوصف</th><th>الأولوية</th><th>الحالة</th><th>المنشئ</th><th>المسؤولون</th><th>آخر تحديث</th><th>إدارة</th>' +
-          '</tr></thead><tbody>' +
-            items.map(function (p) {
-              var closed = isClosedStatus(p.status);
-              return '<tr data-prb-row="' + esc(p.id) + '">' +
-                '<td class="mono" style="white-space:nowrap;" dir="ltr"><strong>' + esc(p.problemNumber) + '</strong></td>' +
-                '<td class="mono" style="white-space:nowrap;"><button type="button" class="btn-link-inline prb-open-res" dir="ltr" data-res-id="' + esc(p.reservationId) + '">' + esc(p.reservationNumber) + '</button></td>' +
-                '<td><button type="button" class="rg-customer-link" data-cust-id="' + esc(p.customerId || '') + '" data-res-id="' + esc(p.reservationId || '') + '">' + esc(p.customerName || '-') + '</button></td>' +
-                '<td style="max-width:260px;">' + fmtMention(p.description, employees) + '</td>' +
-                '<td>' + prioBadge(p.priority) + '</td>' +
-                '<td>' + statusBadge(p.status) + '</td>' +
-                '<td>' + esc(p.createdByName) + '</td>' +
-                '<td>' + esc((p.assignedEmployeeNames || []).join('، ') || '-') + '</td>' +
-                '<td class="mono tabular-nums" dir="ltr" style="white-space:nowrap;">' + esc(fmtDateTime(p.updatedAt, ctx)) + '</td>' +
-                '<td><div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
-                  '<button type="button" class="btn btn-sm btn-primary btn-manage-prb" data-id="' + esc(p.id) + '">متابعة / تحديث</button>' +
-                  ((!closed && canCloseTicketBtn) ? '<button type="button" class="btn btn-sm btn-danger btn-close-prb" data-id="' + esc(p.id) + '">إغلاق المشكلة</button>' : '') +
-                  (canCloseTicketBtn ? '<button type="button" class="btn btn-sm btn-danger btn-delete-prb" data-id="' + esc(p.id) + '" data-num="' + esc(p.problemNumber) + '" data-confirm="0" aria-label="' + (isEn ? ('Delete problem ' + esc(p.problemNumber)) : ('حذف المشكلة ' + esc(p.problemNumber))) + '">' + (isEn ? 'Delete' : 'حذف') + '</button>' : '') +
-                '</div></td>' +
-              '</tr>';
-            }).join('') +
-          '</tbody></table></div>') +
+        ? '<div class="rg-empty-state">' +
+            '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg></div>' +
+            '<h4 class="rg-empty-title">' + (activeSearchTrim ? 'لا توجد مشكلات مطابقة للبحث' : 'لا توجد مشكلات مطابقة للفلاتر الحالية') + '</h4>' +
+            '<p class="rg-empty-desc">' + (activeSearchTrim ? ('لم نعثر على تذاكر مطابقة للعبارة "' + esc(activeSearchTrim) + '"') : 'القائمة نظيفة تماماً أو لا توجد تذاكر ضمن التصنيف المحدد.') + '</p>' +
+            (activeSearchTrim ? '<button type="button" class="btn btn-sm btn-primary" id="prb-empty-clear-search">مسح البحث</button>' : '') +
+          '</div>'
+        : (state.displayMode === 'kanban'
+            ? buildProblemsKanbanHtml(items)
+            : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
+                '<th>رقم المشكلة</th><th>رقم الحجز</th><th>العميل</th><th>الوصف</th><th>الأولوية</th><th>الحالة</th><th>المنشئ</th><th>المسؤولون</th><th>آخر تحديث</th><th>إدارة</th>' +
+              '</tr></thead><tbody>' +
+                items.map(function (p) {
+                  var closed = isClosedStatus(p.status);
+                  return '<tr data-prb-row="' + esc(p.id) + '">' +
+                    '<td class="mono" style="white-space:nowrap;" dir="ltr"><strong>' + esc(p.problemNumber) + '</strong></td>' +
+                    '<td class="mono" style="white-space:nowrap;"><button type="button" class="btn-link-inline prb-open-res" dir="ltr" data-res-id="' + esc(p.reservationId) + '">' + esc(p.reservationNumber) + '</button></td>' +
+                    '<td><button type="button" class="rg-customer-link" data-cust-id="' + esc(p.customerId || '') + '" data-res-id="' + esc(p.reservationId || '') + '">' + esc(p.customerName || '-') + '</button></td>' +
+                    '<td style="max-width:260px;">' + fmtMention(p.description, employees) + '</td>' +
+                    '<td>' + prioBadge(p.priority) + '</td>' +
+                    '<td>' + statusBadge(p.status) + '</td>' +
+                    '<td>' + esc(p.createdByName) + '</td>' +
+                    '<td>' + esc((p.assignedEmployeeNames || []).join('، ') || '-') + '</td>' +
+                    '<td class="mono tabular-nums" dir="ltr" style="white-space:nowrap;">' + esc(fmtDateTime(p.updatedAt, ctx)) + '</td>' +
+                    '<td><div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
+                      '<button type="button" class="btn btn-sm btn-primary btn-manage-prb" data-id="' + esc(p.id) + '">متابعة / تحديث</button>' +
+                      ((!closed && canCloseTicketBtn) ? '<button type="button" class="btn btn-sm btn-danger btn-close-prb" data-id="' + esc(p.id) + '">إغلاق المشكلة</button>' : '') +
+                      (canCloseTicketBtn ? '<button type="button" class="btn btn-sm btn-danger btn-delete-prb" data-id="' + esc(p.id) + '" data-num="' + esc(p.problemNumber) + '" data-confirm="0" aria-label="' + (isEn ? ('Delete problem ' + esc(p.problemNumber)) : ('حذف المشكلة ' + esc(p.problemNumber))) + '">' + (isEn ? 'Delete' : 'حذف') + '</button>' : '') +
+                    '</div></td>' +
+                  '</tr>';
+                }).join('') +
+              '</tbody></table></div>')) +
         (core && typeof core.renderResultsCounterHtml === 'function'
           ? core.renderResultsCounterHtml({
               id: 'prb-results-counter',
@@ -560,6 +654,95 @@
           }, { spamAction: 'deleteProblem', spamSig: 'deleteProblem:' + pid });
         });
       });
+
+      function applyProblemKanbanTransition(pid, targetStatus, triggerEl) {
+        var p = items.find(function (x) { return x && x.id === pid; });
+        if (!p || !targetStatus) return;
+        var studioCore = root.RGCrmStudioCore;
+        var validStatuses = (core && core.PROBLEM_STATUSES) || ['جديدة', 'قيد المعالجة', 'بانتظار العميل', 'بانتظار الشركة', 'تم الحل', 'مغلقة'];
+        var dropCheck = studioCore && studioCore.computeKanbanDropUpdate
+          ? studioCore.computeKanbanDropUpdate(p.status || 'جديدة', targetStatus, validStatuses)
+          : { valid: true, changed: p.status !== targetStatus, nextStatus: targetStatus };
+        if (!dropCheck.valid || !dropCheck.changed) return;
+
+        runWithLock(triggerEl || null, 'updateProblem:' + pid, function () {
+          var prevItems = items.slice();
+          var prevAllProblems = allProblemsForRate.slice();
+          var payload = {
+            problemId: pid,
+            expectedUpdatedAt: p.updatedAt || '',
+            status: dropCheck.nextStatus,
+            priority: p.priority || 'متوسط',
+            note: (isEn ? 'Moved to ' : 'تحديث الحالة إلى ') + dropCheck.nextStatus
+          };
+          var user = root.RGAuth.getUser();
+          if (root.RGApi.applyOptimisticMutation) {
+            root.RGApi.applyOptimisticMutation('updateProblem', payload, user);
+          }
+          var optUpdated = (core && core.applyOptimisticProblemPatch)
+            ? core.applyOptimisticProblemPatch(p, payload, user, employees)
+            : Object.assign({}, p, { status: dropCheck.nextStatus });
+          filterAndApplyLocalProblem(optUpdated);
+          ctx.toast((isEn ? 'Ticket moved to: ' : 'تم نقل التذكرة إلى: ') + dropCheck.nextStatus);
+          return syncProblemUpdateInBackground(payload, ctx, function () {
+            items = prevItems;
+            allProblemsForRate = prevAllProblems;
+            paintProblemsRegion(items);
+            if (isRatesVisible) paintProblemRatesCard(allProblemsForRate);
+            refreshProblemsRegion({ forceRefresh: true, silentRefresh: true });
+          });
+        }, { spamAction: 'updateProblem', spamSig: pid + ':' + dropCheck.nextStatus });
+      }
+
+      region.querySelectorAll('.prb-kanban-move').forEach(function (mvBtn) {
+        mvBtn.addEventListener('click', function () {
+          applyProblemKanbanTransition(mvBtn.getAttribute('data-id'), mvBtn.getAttribute('data-target-status'), mvBtn);
+        });
+      });
+
+      var draggedPrbId = '';
+      region.querySelectorAll('[data-kanban-board="problems"] .rg-kanban-card[draggable="true"]').forEach(function (card) {
+        card.addEventListener('dragstart', function (ev) {
+          draggedPrbId = card.getAttribute('data-kanban-id') || '';
+          card.classList.add('is-dragging');
+          if (ev.dataTransfer) {
+            ev.dataTransfer.effectAllowed = 'move';
+            try { ev.dataTransfer.setData('text/plain', draggedPrbId); } catch (_e) {}
+          }
+        });
+        card.addEventListener('dragend', function () {
+          draggedPrbId = '';
+          card.classList.remove('is-dragging');
+          region.querySelectorAll('.rg-kanban-col.is-drop-target').forEach(function (colEl) {
+            colEl.classList.remove('is-drop-target');
+          });
+        });
+      });
+
+      region.querySelectorAll('[data-kanban-board="problems"] .rg-kanban-col[data-target-status]').forEach(function (colEl) {
+        colEl.addEventListener('dragover', function (ev) {
+          if (!draggedPrbId) return;
+          ev.preventDefault();
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+          colEl.classList.add('is-drop-target');
+        });
+        colEl.addEventListener('dragleave', function (ev) {
+          if (ev.relatedTarget && colEl.contains(ev.relatedTarget)) return;
+          colEl.classList.remove('is-drop-target');
+        });
+        colEl.addEventListener('drop', function (ev) {
+          ev.preventDefault();
+          colEl.classList.remove('is-drop-target');
+          var dropId = draggedPrbId;
+          if (!dropId && ev.dataTransfer) {
+            try { dropId = ev.dataTransfer.getData('text/plain') || ''; } catch (_e) {}
+          }
+          draggedPrbId = '';
+          if (dropId) {
+            applyProblemKanbanTransition(dropId, colEl.getAttribute('data-target-status'), colEl);
+          }
+        });
+      });
     }
 
     async function refreshProblemsRegion(opts) {
@@ -612,6 +795,18 @@
     } else {
       paintProblemsRegion(items, { total: totalItems });
     }
+
+    container.querySelectorAll('[data-prb-view]').forEach(function (vBtn) {
+      vBtn.addEventListener('click', function () {
+        var nextMode = vBtn.getAttribute('data-prb-view') === 'kanban' ? 'kanban' : 'table';
+        state.displayMode = nextMode;
+        container.querySelectorAll('[data-prb-view]').forEach(function (b) {
+          b.classList.toggle('active', b.getAttribute('data-prb-view') === nextMode);
+        });
+        if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+        paintProblemsRegion(items, { total: totalItems });
+      });
+    });
 
     var searchTimer = null;
     var prbSearchInput = document.getElementById('prb-search');
@@ -746,7 +941,7 @@
       }
       var dataExp = buildProblemsExportPayload();
       var repTitle = isEn ? 'Problems & Tickets Report' : 'تقرير المشكلات والتذاكر';
-      await root.RGReports.exportExcelWorkbook([{
+      var xlRes = await root.RGReports.exportExcelWorkbook([{
         name: isEn ? 'Problems' : 'سجل المشكلات',
         title: repTitle,
         filtersText: dataExp.filterParts,
@@ -763,6 +958,7 @@
         title: repTitle,
         filtersText: dataExp.filterParts
       });
+      if (xlRes && xlRes.studioOpened) return;
       if (ctx && ctx.toast) ctx.toast(isEn ? 'Problems exported to Excel successfully.' : 'تم تصدير سجل المشكلات إلى Excel بنجاح.');
     }
 
