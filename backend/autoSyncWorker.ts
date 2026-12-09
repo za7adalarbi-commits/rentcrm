@@ -8,9 +8,11 @@ import { logBackendError } from './logger.js';
 import { subscribeCrmEvents } from './realtime.js';
 import { resolveServerConfig } from './serverConfig.js';
 import {
+  computeRgTokenHash,
   emitSyncWorkerStatusRealtime,
   ensureWorkerStateRow,
   flushSheetsMirrorOutbox,
+  isRgAuthFailure,
   pullFromRentalGateDirect,
   readWorkerStateRow,
   recordWorkerSyncOutcome,
@@ -25,7 +27,7 @@ export interface AutoSyncCycleOptions {
 
 export interface AutoSyncCycleResult {
   executed: boolean;
-  reason: 'completed' | 'disabled' | 'not_due' | 'already_in_progress' | 'no_token' | 'error';
+  reason: 'completed' | 'disabled' | 'not_due' | 'already_in_progress' | 'no_token' | 'auth_paused' | 'error';
   nextRunAt: string | null;
   importedCount?: number;
   updatedCount?: number;
@@ -110,6 +112,42 @@ export async function runAutoSyncCycle(
       await emitSyncWorkerStatusRealtime(executor, 'syncWorkerStopped').catch(() => undefined);
     }
     return { executed: false, reason: 'disabled', nextRunAt: null };
+  }
+
+  if (!options.forceDue && serverCfg.rgToken) {
+    try {
+      const ckRes = await executor.query<any>(
+        `SELECT * FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
+      );
+      const ck = ckRes.rows?.find((c: any) => String(c.source || '') === 'rental_gate_direct') || ckRes.rows?.[0];
+      if (ck && String(ck.last_status || '') === 'auth_error') {
+        let meta: Record<string, any> = {};
+        try {
+          meta = typeof ck.meta === 'string' ? JSON.parse(ck.meta) : (ck.meta || {});
+        } catch {
+          meta = {};
+        }
+        const activeTokenHash = computeRgTokenHash(serverCfg.rgToken);
+        if (meta?.authBlocked === true && activeTokenHash && String(meta.authBlockedTokenHash || '') === activeTokenHash) {
+          const authMsg = String(ck.last_error || meta.authBlockedMessage || 'RG_API_UNAUTHORIZED_401: توكن Rental Gate غير مصرح به أو منتهي الصلاحية.');
+          if (prevRow?.status !== 'error' || String(prevRow?.last_error || '') !== authMsg || prevRow?.next_run_at !== null) {
+            await executor.query(
+              `UPDATE sync_worker_state
+               SET status = 'error',
+                   last_error = $1,
+                   next_run_at = NULL,
+                   worker_heartbeat_at = $2::timestamptz,
+                   updated_at = NOW()
+               WHERE id = 'primary'`,
+              [authMsg.slice(0, 500), new Date(nowMs).toISOString()]
+            ).catch(() => undefined);
+          }
+          return { executed: false, reason: 'auth_paused', nextRunAt: null, error: authMsg };
+        }
+      }
+    } catch {
+      // Non-fatal on partial mocks
+    }
   }
 
   let nextRunAt = prevRow?.next_run_at
@@ -248,6 +286,14 @@ export async function runAutoSyncCycle(
     if (msg.includes('SYNC_IN_PROGRESS')) {
       return { executed: false, reason: 'already_in_progress', nextRunAt };
     }
+    if (isRgAuthFailure(err)) {
+      return {
+        executed: false,
+        reason: 'auth_paused',
+        nextRunAt: null,
+        error: msg
+      };
+    }
     if (err?.isSyncCancelled || msg.includes('SYNC_CANCELLED')) {
       const updatedState = await readWorkerStateRow(executor);
       const cancelNext = updatedState?.next_run_at
@@ -292,6 +338,7 @@ async function computeSleepDelayMs(executor: DbExecutor): Promise<number> {
     ], 2);
     const cfg = normalizeAutoSyncConfig(settingsMap);
     if (!cfg.enabled) return 30000;
+    if (stateRow?.status === 'error' && !stateRow?.next_run_at) return 30000;
     const nextRunMs = stateRow?.next_run_at ? Date.parse(String(stateRow.next_run_at)) : 0;
     if (!nextRunMs || !Number.isFinite(nextRunMs)) {
       return Math.min(cfg.intervalSeconds * 1000, 1000);

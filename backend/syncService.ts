@@ -142,6 +142,8 @@ export interface SyncBatchPayload {
   sourceBreakdown?: SyncSourceBreakdown;
   excludedFilteredCount?: number;
   rangeFilteredCount?: number;
+  dedupeCollapsedCount?: number;
+  resNonProbeDuplicatesSkipped?: number;
   duplicateSourceRowsSkipped?: number;
 }
 
@@ -1888,12 +1890,14 @@ export async function ingestIncrementalSyncBatch(
       const savedOrUpdatedCount = importedCount + updatedCount;
       const excludedCnt = num(payload?.excludedFilteredCount, excludedSourceIds.length);
       const rangeCnt = num(payload?.rangeFilteredCount, 0);
+      const dedupeCollapsedCnt = Math.max(0, num((payload as any)?.dedupeCollapsedCount, 0));
+      const resDupPageCnt = Math.max(0, num((payload as any)?.resNonProbeDuplicatesSkipped, 0));
       const totalInSource = num(
         payload?.totalInSource,
         reservationBatch.length + failedRecords.filter((f) => f.entityType !== 'extension').length
       );
       unfetchedSourceGap = (!payload?.isRetryPass && payload?.totalInSource !== undefined)
-        ? Math.max(0, totalInSource - (reservationBatch.length + backfillFailedIds.length + excludedCnt + rangeCnt))
+        ? Math.max(0, totalInSource - (reservationBatch.length + backfillFailedIds.length + excludedCnt + rangeCnt + dedupeCollapsedCnt + resDupPageCnt))
         : 0;
 
       const syncComplete =
@@ -5602,6 +5606,21 @@ export function sanitizeExcludedStatusesList(rawList: unknown): string[] {
 
 let activePullInFlight = false;
 
+export function computeRgTokenHash(token: unknown): string {
+  const clean = normalizeRgToken(token);
+  if (!clean) return '';
+  return crypto.createHash('sha256').update(clean).digest('hex');
+}
+
+export function isRgAuthFailure(err: unknown): boolean {
+  const anyErr = err as any;
+  if (anyErr && (anyErr.httpStatus === 401 || anyErr.httpStatus === 403 || anyErr.isAuthError === true)) {
+    return true;
+  }
+  const msg = String(anyErr?.message || err || '');
+  return /RG_API_(?:UNAUTHORIZED_401|FORBIDDEN_403)|RG_API_HTTP_40[13]|HTTP_40[13]|Token has expired|UNAUTHORIZED/i.test(msg);
+}
+
 interface ActiveSyncRunState {
   runId: string;
   triggerType: 'auto' | 'manual';
@@ -5618,14 +5637,15 @@ interface ActiveSyncRunState {
   retryCount: number;
   apiResponseMs: number;
   dbProcessingMs: number;
+  authError?: Error | null;
   abortController: AbortController | null;
 }
 
 let activeSyncRunState: ActiveSyncRunState | null = null;
 
-export function getActiveSyncRunState(): Omit<ActiveSyncRunState, 'abortController'> | null {
+export function getActiveSyncRunState(): Omit<ActiveSyncRunState, 'abortController' | 'authError'> | null {
   if (!activeSyncRunState) return null;
-  const { abortController: _ac, ...safeState } = activeSyncRunState;
+  const { abortController: _ac, authError: _ae, ...safeState } = activeSyncRunState;
   return { ...safeState };
 }
 
@@ -6003,8 +6023,10 @@ export async function pullFromRentalGateDirect(
     retryCount: 0,
     apiResponseMs: 0,
     dbProcessingMs: 0,
+    authError: null,
     abortController: runAbortController
   };
+  let resolvedRgTokenHash = '';
   const throwIfSyncCancelled = () => {
     if (activeSyncRunState?.runId === runId && activeSyncRunState.cancelRequested) {
       const cancelErr: any = new Error('SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان.');
@@ -6023,6 +6045,7 @@ export async function pullFromRentalGateDirect(
           : tokenCheck.message
       );
     }
+    resolvedRgTokenHash = computeRgTokenHash(tokenCheck.token);
     const authHeaders = buildRgAuthHeaders(tokenCheck.token);
 
     const baseApi = normalizeRgApiBaseUrl(serverCfg.rgApiBaseUrl);
@@ -6129,6 +6152,9 @@ export async function pullFromRentalGateDirect(
         try {
           resp = await fetchWithRetry(targetUrl);
         } catch (netErr: any) {
+          if (activeSyncRunState?.runId === runId && activeSyncRunState.authError && !activeSyncRunState.cancelRequested) {
+            throw activeSyncRunState.authError;
+          }
           if (netErr?.isSyncCancelled) throw netErr;
           errorMsg = String(netErr?.message || 'NETWORK_ERROR').slice(0, 200);
           if (optional) {
@@ -6140,7 +6166,8 @@ export async function pullFromRentalGateDirect(
               complete: false,
               error: errorMsg,
               reportedTotalElements: latestReportedTotalElements,
-              duplicateRowsSkipped
+              duplicateRowsSkipped,
+              nonProbeDuplicatesSkipped
             };
           }
           throw new Error(`RG_API_NETWORK_ERROR (${endpoint}): ${errorMsg}`);
@@ -6150,7 +6177,12 @@ export async function pullFromRentalGateDirect(
           const errBody = await resp.text().catch(() => '');
           errorMsg = `HTTP_${resp.status}: ${errBody.slice(0, 160)}`;
           if (resp.status === 401 || resp.status === 403) {
-            throw buildRgHttpError(resp.status, errBody.slice(0, 160));
+            const authErr = buildRgHttpError(resp.status, errBody.slice(0, 160), endpoint);
+            if (activeSyncRunState?.runId === runId && !activeSyncRunState.authError) {
+              activeSyncRunState.authError = authErr;
+            }
+            try { runAbortController?.abort(authErr); } catch {}
+            throw authErr;
           }
           if (optional) {
             complete = false;
@@ -6161,10 +6193,11 @@ export async function pullFromRentalGateDirect(
               complete: false,
               error: errorMsg,
               reportedTotalElements: latestReportedTotalElements,
-              duplicateRowsSkipped
+              duplicateRowsSkipped,
+              nonProbeDuplicatesSkipped
             };
           }
-          throw buildRgHttpError(resp.status, errBody.slice(0, 200));
+          throw buildRgHttpError(resp.status, errBody.slice(0, 200), endpoint);
         }
         const json: any = await resp.json();
         if (json && typeof json === 'object' && !Array.isArray(json) && json.success === false && !json.data && !json.content && !json.items) {
@@ -6311,7 +6344,8 @@ export async function pullFromRentalGateDirect(
         complete,
         error: errorMsg,
         reportedTotalElements: latestReportedTotalElements,
-        duplicateRowsSkipped
+        duplicateRowsSkipped,
+        nonProbeDuplicatesSkipped
       };
     };
 
@@ -6394,7 +6428,12 @@ export async function pullFromRentalGateDirect(
       try {
         const resp = await fetchWithRetry(buildRentalGateEndpointUrl(baseApi, `reservations/${encodeURIComponent(sid)}`));
         if (resp.status === 401 || resp.status === 403) {
-          throw buildRgHttpError(resp.status);
+          const authErr = buildRgHttpError(resp.status, '', `reservations/${sid}`);
+          if (activeSyncRunState?.runId === runId && !activeSyncRunState.authError) {
+            activeSyncRunState.authError = authErr;
+          }
+          try { runAbortController?.abort(authErr); } catch {}
+          throw authErr;
         }
         if (!resp.ok) return null;
         const rawJson: any = await resp.json().catch(() => null);
@@ -6670,6 +6709,7 @@ export async function pullFromRentalGateDirect(
       extensionsTotalCount: dedupedExt.length
     };
 
+    const dedupeCollapsedCount = Math.max(0, enrichedResItems.length - dedupedAllRes.length);
     const totalInSource = Math.max(
       dedupedAllRes.length + backfillFailedIds.length,
       num(resPaged.reportedTotalElements, 0)
@@ -6705,6 +6745,8 @@ export async function pullFromRentalGateDirect(
       sourceBreakdown,
       excludedFilteredCount,
       rangeFilteredCount,
+      dedupeCollapsedCount,
+      resNonProbeDuplicatesSkipped: resPaged.nonProbeDuplicatesSkipped,
       duplicateSourceRowsSkipped:
         resPaged.duplicateRowsSkipped + extPaged.duplicateRowsSkipped + canPaged.duplicateRowsSkipped + rccPaged.duplicateRowsSkipped,
       reservations: filteredRes,
@@ -6996,49 +7038,114 @@ export async function pullFromRentalGateDirect(
     };
   } catch (err: any) {
     const errIso = new Date().toISOString();
-    const isCancelled = Boolean(err?.isSyncCancelled || (activeSyncRunState?.runId === runId && activeSyncRunState.cancelRequested));
+    const rootAuthErr =
+      activeSyncRunState?.runId === runId && activeSyncRunState.authError && !activeSyncRunState.cancelRequested
+        ? activeSyncRunState.authError
+        : null;
+    const effectiveErr = rootAuthErr || err;
+    const isCancelled = Boolean(
+      !rootAuthErr &&
+      ((activeSyncRunState?.runId === runId && activeSyncRunState.cancelRequested) || err?.isSyncCancelled)
+    );
+    const isAuthErr = !isCancelled && isRgAuthFailure(effectiveErr);
     const errMsg = isCancelled
       ? 'SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان دون التأثير على البيانات المحفوظة.'
-      : String(err?.message || 'فشلت عملية السحب من Rental Gate API.');
+      : String(effectiveErr?.message || 'فشلت عملية السحب من Rental Gate API.');
     const durationMs = Math.max(1, Date.now() - pullStartedMs);
-    const errLogId = generateId('SYNC');
-    await executor.query(
-      `INSERT INTO sync_log (
-        id, triggered_by_id, triggered_by_name, status, imported_count, updated_count,
-        extensions_count, pages_fetched, error_message, duration_ms, started_at, finished_at
-      ) VALUES ($1,$2,$3,$4,0,0,0,0,$5,$6,$7::timestamptz,$8::timestamptz)`,
-      [
-        errLogId,
-        str(actor?.id || 'SYSTEM_AUTO_SYNC'),
-        str(actor?.name || 'المزامنة التلقائية'),
-        isCancelled ? 'cancelled' : 'error',
-        errMsg.slice(0, 500),
-        durationMs,
-        pullStartedIso,
-        errIso
-      ]
-    ).catch(() => undefined);
-    await executor.query(
-      `UPDATE sync_log
-       SET run_id = $2,
-           api_response_ms = $3,
-           db_processing_ms = $4,
-           failed_count = $5,
-           retry_count = $6,
-           cancelled = $7
-       WHERE id = $1`,
-      [
-        errLogId,
-        runId,
-        activeSyncRunState?.runId === runId ? activeSyncRunState.apiResponseMs : 0,
-        activeSyncRunState?.runId === runId ? activeSyncRunState.dbProcessingMs : 0,
-        isCancelled ? 0 : 1,
-        activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
-        isCancelled
-      ]
-    ).catch(() => undefined);
-    if (!isCancelled) {
-      await logBackendError(executor, 'syncService', `pullFromRentalGateDirect:${triggerType}`, err).catch(() => undefined);
+
+    let alreadyBlockedSameToken = false;
+    if (isAuthErr && resolvedRgTokenHash) {
+      try {
+        const existingCkRes = await executor.query<any>(
+          `SELECT * FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
+        );
+        const prevCk = existingCkRes.rows?.[0];
+        let prevMeta: Record<string, any> = {};
+        if (prevCk?.meta) {
+          try {
+            prevMeta = typeof prevCk.meta === 'string' ? JSON.parse(prevCk.meta) : { ...(prevCk.meta || {}) };
+          } catch {
+            prevMeta = {};
+          }
+        }
+        alreadyBlockedSameToken = Boolean(
+          prevCk?.last_status === 'auth_error' &&
+          prevMeta.authBlocked === true &&
+          str(prevMeta.authBlockedTokenHash) === resolvedRgTokenHash
+        );
+        await executor.query(
+          `INSERT INTO sync_checkpoints (
+             source, last_sync_at, last_successful_at, last_cursor, last_batch_count,
+             last_status, last_error, meta, updated_at
+           ) VALUES ($1,$2::timestamptz,NULL,'',0,'auth_error',$3,$4::jsonb,$2::timestamptz)
+           ON CONFLICT (source) DO UPDATE SET
+             last_sync_at = EXCLUDED.last_sync_at,
+             last_status = 'auth_error',
+             last_error = EXCLUDED.last_error,
+             meta = EXCLUDED.meta,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            'rental_gate_direct',
+            errIso,
+            errMsg.slice(0, 500),
+            JSON.stringify({
+              ...prevMeta,
+              authBlocked: true,
+              authBlockedStatus: Number((effectiveErr as any)?.httpStatus || 401),
+              authBlockedTokenHash: resolvedRgTokenHash,
+              authBlockedAt: prevMeta.authBlockedAt && alreadyBlockedSameToken ? prevMeta.authBlockedAt : errIso,
+              lastBlockedAttemptAt: errIso,
+              authBlockedMessage: errMsg.slice(0, 300)
+            })
+          ]
+        ).catch(() => undefined);
+      } catch {
+        // Non-fatal on partial mocks
+      }
+    }
+
+    const shouldWriteSyncLog = !isAuthErr || !alreadyBlockedSameToken || triggerType === 'manual';
+    if (shouldWriteSyncLog) {
+      const errLogId = generateId('SYNC');
+      await executor.query(
+        `INSERT INTO sync_log (
+          id, triggered_by_id, triggered_by_name, status, imported_count, updated_count,
+          extensions_count, pages_fetched, error_message, duration_ms, started_at, finished_at
+        ) VALUES ($1,$2,$3,$4,0,0,0,0,$5,$6,$7::timestamptz,$8::timestamptz)`,
+        [
+          errLogId,
+          str(actor?.id || 'SYSTEM_AUTO_SYNC'),
+          str(actor?.name || 'المزامنة التلقائية'),
+          isCancelled ? 'cancelled' : 'error',
+          errMsg.slice(0, 500),
+          durationMs,
+          pullStartedIso,
+          errIso
+        ]
+      ).catch(() => undefined);
+      await executor.query(
+        `UPDATE sync_log
+         SET run_id = $2,
+             api_response_ms = $3,
+             db_processing_ms = $4,
+             failed_count = $5,
+             retry_count = $6,
+             cancelled = $7
+         WHERE id = $1`,
+        [
+          errLogId,
+          runId,
+          activeSyncRunState?.runId === runId ? activeSyncRunState.apiResponseMs : 0,
+          activeSyncRunState?.runId === runId ? activeSyncRunState.dbProcessingMs : 0,
+          isCancelled ? 0 : 1,
+          activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
+          isCancelled
+        ]
+      ).catch(() => undefined);
+    }
+
+    if (!isCancelled && !(isAuthErr && alreadyBlockedSameToken)) {
+      await logBackendError(executor, 'syncService', `pullFromRentalGateDirect:${triggerType}`, effectiveErr).catch(() => undefined);
     }
     await recordWorkerSyncOutcome(executor, {
       triggerType,
@@ -7055,6 +7162,17 @@ export async function pullFromRentalGateDirect(
       remainingCount: activeSyncRunState?.runId === runId ? activeSyncRunState.remainingCount : 0,
       errorMessage: errMsg
     });
+    if (isAuthErr) {
+      await executor.query(
+        `UPDATE sync_worker_state
+         SET status = 'error',
+             next_run_at = NULL,
+             last_error = $1,
+             updated_at = NOW()
+         WHERE id = 'primary'`,
+        [errMsg.slice(0, 500)]
+      ).catch(() => undefined);
+    }
     if (activeSyncRunState?.runId === runId) {
       activeSyncRunState.phase = isCancelled ? 'cancelled' : 'error';
     }
@@ -7063,7 +7181,7 @@ export async function pullFromRentalGateDirect(
       isCancelled ? 'syncWorkerCancelled' : 'syncWorkerError',
       actor?.id || 'SYSTEM_AUTO_SYNC'
     ).catch(() => undefined);
-    throw err;
+    throw effectiveErr;
   } finally {
     activePullInFlight = false;
     if (activeSyncRunState?.runId === runId) {

@@ -2228,7 +2228,6 @@
           lastUpdatedById: actUser.id || rec.lastUpdatedById,
           lastUpdatedByName: actUser.name || rec.lastUpdatedByName,
           lastUpdatedAt: nowIso,
-          updatedAt: nowIso,
           statusHistory: nextHist
         });
         var strFields = [
@@ -2306,8 +2305,7 @@
           lastUpdateText: lastTxtF || rec.lastUpdateText,
           lastUpdatedById: actUser.id || rec.lastUpdatedById,
           lastUpdatedByName: actUser.name || rec.lastUpdatedByName,
-          lastUpdatedAt: nowIso,
-          updatedAt: nowIso
+          lastUpdatedAt: nowIso
         });
       };
       if (resIdFuEdit && localReservationsByNs[nsFuEdit] && localReservationsByNs[nsFuEdit].byId[resIdFuEdit]) {
@@ -12307,20 +12305,60 @@
             }).catch(function () {}));
           }
           if (!transportUrl) syncSandboxSnapshotToIdb(ns);
-        } else if (action === 'quickUpdateReservationStatus' && parsed.data && parsed.data.reservation) {
-          pendingIdbOps.push(writeLocalReservationsState(ns, [parsed.data.reservation], false).idbPromise);
-          if (localDetailsByNs[ns] && localDetailsByNs[ns][parsed.data.reservation.id]) {
-            var curDet = localDetailsByNs[ns][parsed.data.reservation.id];
-            setLocalDetailState(ns, Object.assign({}, curDet, {
-              reservation: parsed.data.reservation,
-              followUps: parsed.data.followUp ? [parsed.data.followUp].concat((curDet.followUps || []).filter(function (f) { return String(f.id || '').indexOf('FU_OPT_') !== 0; })) : (curDet.followUps || [])
+        } else if (
+          parsed.data &&
+          ((parsed.data.reservation && parsed.data.reservation.id) ||
+            (action === 'updateReservationDetails' && parsed.data.id))
+        ) {
+          var srvRes = parsed.data.reservation || parsed.data;
+          var srvFu = parsed.data.followUp || null;
+          pendingIdbOps.push(writeLocalReservationsState(ns, [srvRes], false).idbPromise);
+          if (localDetailsByNs[ns] && localDetailsByNs[ns][srvRes.id]) {
+            var curDetSrv = localDetailsByNs[ns][srvRes.id];
+            var nextFuSrv = curDetSrv.followUps || [];
+            if (srvFu && srvFu.id) {
+              nextFuSrv = [srvFu].concat(nextFuSrv.filter(function (f) {
+                return f && f.id !== srvFu.id && String(f.id || '').indexOf('FU_OPT_') !== 0;
+              }));
+            }
+            setLocalDetailState(ns, Object.assign({}, curDetSrv, {
+              reservation: Object.assign({}, curDetSrv.reservation || {}, srvRes),
+              followUps: nextFuSrv
             }));
           }
-        } else if (action === 'updateReservationDetails' && parsed.data && parsed.data.id) {
-          pendingIdbOps.push(writeLocalReservationsState(ns, [parsed.data], false).idbPromise);
-          if (localDetailsByNs[ns] && localDetailsByNs[ns][parsed.data.id]) {
-            setLocalDetailState(ns, Object.assign({}, localDetailsByNs[ns][parsed.data.id], { reservation: parsed.data }));
-          }
+          patchCachedScopes(['reservations', 'followUps'], function (data, actName, entryKey) {
+            if (actName === 'getReservations' && Array.isArray(data.items)) {
+              return patchReservationCachedQuery(data, entryKey, [srvRes], []);
+            }
+            if (actName === 'getReservationDetails' && data.reservation && data.reservation.id === srvRes.id) {
+              var nextCachedFus = data.followUps || [];
+              if (srvFu && srvFu.id) {
+                nextCachedFus = [srvFu].concat(nextCachedFus.filter(function (f) {
+                  return f && f.id !== srvFu.id && String(f.id || '').indexOf('FU_OPT_') !== 0;
+                }));
+              }
+              return Object.assign({}, data, {
+                reservation: Object.assign({}, data.reservation, srvRes),
+                followUps: nextCachedFus
+              });
+            }
+            if (actName === 'getMyFollowUps' && Array.isArray(data.assignedReservations)) {
+              var replacedAssigned = data.assignedReservations.map(function (ar) {
+                return ar && ar.id === srvRes.id ? Object.assign({}, ar, srvRes) : ar;
+              });
+              var nextMyFus = data.followUps || [];
+              if (srvFu && srvFu.id) {
+                nextMyFus = [srvFu].concat(nextMyFus.filter(function (f) {
+                  return f && f.id !== srvFu.id && String(f.id || '').indexOf('FU_OPT_') !== 0;
+                }));
+              }
+              return Object.assign({}, data, { assignedReservations: replacedAssigned, followUps: nextMyFus });
+            }
+            return undefined;
+          });
+          patchTodayRadarCaches(function (rr) {
+            return rr && rr.id === srvRes.id ? Object.assign({}, rr, srvRes) : rr;
+          });
         } else if (action === 'bulkReassignSelectedReservations' && parsed.data && Array.isArray(parsed.data.updatedReservations) && parsed.data.updatedReservations.length > 0) {
           pendingIdbOps.push(writeLocalReservationsState(ns, parsed.data.updatedReservations, false).idbPromise);
           parsed.data.updatedReservations.forEach(function (ur) {
@@ -12399,15 +12437,33 @@
               });
             }
             if (action === 'updateProblem' && parsed.data && parsed.data.id) {
-              patchCachedScopes(['problems'], function (data, actName, entryKey) {
+              patchCachedScopes(['problems', 'reservations'], function (data, actName, entryKey) {
                 if (actName === 'getProblems' && Array.isArray(data.items)) {
                   return patchProblemCachedQuery(data, entryKey, [parsed.data], []);
                 }
                 if (actName === 'getProblemDetails' && data.problem && data.problem.id === parsed.data.id) {
                   return Object.assign({}, data, { problem: Object.assign({}, data.problem, parsed.data) });
                 }
+                if (actName === 'getReservationDetails' && Array.isArray(data.problems)) {
+                  var hasPrbInDet = data.problems.some(function (it) { return it && it.id === parsed.data.id; });
+                  if (hasPrbInDet) {
+                    return Object.assign({}, data, {
+                      problems: data.problems.map(function (it) {
+                        return it && it.id === parsed.data.id ? Object.assign({}, it, parsed.data) : it;
+                      })
+                    });
+                  }
+                }
                 return undefined;
               });
+              if (parsed.data.reservationId && localDetailsByNs[ns] && localDetailsByNs[ns][parsed.data.reservationId]) {
+                var curPrbDet = localDetailsByNs[ns][parsed.data.reservationId];
+                setLocalDetailState(ns, Object.assign({}, curPrbDet, {
+                  problems: (curPrbDet.problems || []).map(function (it) {
+                    return it && it.id === parsed.data.id ? Object.assign({}, it, parsed.data) : it;
+                  })
+                }));
+              }
             }
             if (action === 'deleteProblem' && parsed.data && parsed.data.id) {
               var confirmedDelId = String(parsed.data.id);
@@ -12432,10 +12488,13 @@
           try {
             if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
               var mutScopes = (core && core.getCacheInvalidationScopes) ? core.getCacheInvalidationScopes(action) : [];
+              var mutReservation = (parsed.data && parsed.data.reservation) ||
+                (action === 'updateReservationDetails' && parsed.data && parsed.data.id ? parsed.data : null);
               document.dispatchEvent(new CustomEvent('rg:mutationcomplete', {
                 detail: {
                   action: action,
                   scopes: mutScopes,
+                  reservation: mutReservation,
                   reservationId: (payload && payload.reservationId) || (parsed.data && (parsed.data.reservationId || (parsed.data.reservation && parsed.data.reservation.id))) || '',
                   at: Date.now()
                 }
@@ -12447,16 +12506,65 @@
         if (spamState && spamSig && spamState.signatures && !(parsed && parsed.spamBlocked)) {
           delete spamState.signatures[spamSig];
         }
+        var conflictInfo = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : null;
+        var conflictSrvRec = conflictInfo && conflictInfo.serverRecord && conflictInfo.serverRecord.id ? conflictInfo.serverRecord : null;
         if (payload && payload._keepOptimisticCache) {
           var rolledBack = restoreLatestOptimisticSnapshot(action);
+          if (conflictSrvRec) {
+            if (conflictInfo.entityType === 'Problem') {
+              patchCachedScopes(['problems'], function (data, actName, entryKey) {
+                if (actName === 'getProblems' && Array.isArray(data.items)) {
+                  return patchProblemCachedQuery(data, entryKey, [conflictSrvRec], []);
+                }
+                if (actName === 'getProblemDetails' && data.problem && data.problem.id === conflictSrvRec.id) {
+                  return Object.assign({}, data, { problem: conflictSrvRec });
+                }
+                return undefined;
+              });
+            } else if (conflictInfo.entityType === 'Reservation' || conflictSrvRec.reservationNumber) {
+              await writeLocalReservationsState(ns, [conflictSrvRec], false).idbPromise.catch(function () {});
+              if (localDetailsByNs[ns] && localDetailsByNs[ns][conflictSrvRec.id]) {
+                setLocalDetailState(ns, Object.assign({}, localDetailsByNs[ns][conflictSrvRec.id], {
+                  reservation: Object.assign({}, localDetailsByNs[ns][conflictSrvRec.id].reservation || {}, conflictSrvRec)
+                }));
+              }
+              patchCachedScopes(['reservations', 'followUps'], function (data, actName, entryKey) {
+                if (actName === 'getReservations' && Array.isArray(data.items)) {
+                  return patchReservationCachedQuery(data, entryKey, [conflictSrvRec], []);
+                }
+                if (actName === 'getReservationDetails' && data.reservation && data.reservation.id === conflictSrvRec.id) {
+                  return Object.assign({}, data, { reservation: Object.assign({}, data.reservation, conflictSrvRec) });
+                }
+                if (actName === 'getMyFollowUps' && Array.isArray(data.assignedReservations)) {
+                  return Object.assign({}, data, {
+                    assignedReservations: data.assignedReservations.map(function (ar) {
+                      return ar && ar.id === conflictSrvRec.id ? Object.assign({}, ar, conflictSrvRec) : ar;
+                    })
+                  });
+                }
+                return undefined;
+              });
+              patchTodayRadarCaches(function (rr) {
+                return rr && rr.id === conflictSrvRec.id ? Object.assign({}, rr, conflictSrvRec) : rr;
+              });
+            }
+          }
           try {
             if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function') {
               document.dispatchEvent(new CustomEvent('rg:optimisticrollback', {
-                detail: { action: action, rolledBack: rolledBack, at: Date.now() }
+                detail: {
+                  action: action,
+                  rolledBack: rolledBack,
+                  serverRecord: conflictSrvRec,
+                  conflictingFields: (conflictInfo && Array.isArray(conflictInfo.conflictingFields)) ? conflictInfo.conflictingFields : [],
+                  message: (parsed && parsed.message) || '',
+                  error: (parsed && parsed.error) || '',
+                  at: Date.now()
+                }
               }));
             }
           } catch (_rbErr) {}
-          if (core && core.getCacheInvalidationScopes) {
+          if (core && core.getCacheInvalidationScopes && !conflictSrvRec) {
             await clearCache(core.getCacheInvalidationScopes(action));
           }
         }

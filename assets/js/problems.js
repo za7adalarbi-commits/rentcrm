@@ -55,10 +55,11 @@
     return Promise.resolve().then(fn);
   }
 
-  function syncProblemUpdateInBackground(payload, ctx, onErrorRefresh) {
+  function syncProblemUpdateInBackground(payload, ctx, onErrorRefresh, onSuccessSync) {
     var reqPayload = Object.assign({ _keepOptimisticCache: true, _spamChecked: true }, payload);
     return root.RGApi.callApi('updateProblem', reqPayload).then(function (res) {
       if (res && res.success) {
+        if (onSuccessSync && res.data && res.data.id) onSuccessSync(res.data);
         if (ctx && ctx.refreshNotifications) ctx.refreshNotifications();
       } else {
         if (ctx && ctx.toast) ctx.toast((res && res.message) || 'تعذر مزامنة تحديث المشكلة.', true);
@@ -590,6 +591,13 @@
             var closePayload = {
               problemId: pid,
               expectedUpdatedAt: p.updatedAt || '',
+              baseSnapshot: {
+                status: p.status || '',
+                priority: p.priority || '',
+                description: p.description || '',
+                customerName: p.customerName || '',
+                assignedEmployeeIds: Array.isArray(p.assignedEmployeeIds) ? p.assignedEmployeeIds.slice() : []
+              },
               status: 'مغلقة',
               priority: p.priority || 'متوسط',
               note: 'تم إغلاق المشكلة'
@@ -609,6 +617,8 @@
               paintProblemsRegion(items);
               if (isRatesVisible) paintProblemRatesCard(allProblemsForRate);
               refreshProblemsRegion({ forceRefresh: true, silentRefresh: true });
+            }, function (srvPrb) {
+              filterAndApplyLocalProblem(srvPrb);
             });
           }, { spamAction: 'updateProblem', spamSig: pid + ':مغلقة' });
         });
@@ -671,6 +681,13 @@
           var payload = {
             problemId: pid,
             expectedUpdatedAt: p.updatedAt || '',
+            baseSnapshot: {
+              status: p.status || '',
+              priority: p.priority || '',
+              description: p.description || '',
+              customerName: p.customerName || '',
+              assignedEmployeeIds: Array.isArray(p.assignedEmployeeIds) ? p.assignedEmployeeIds.slice() : []
+            },
             status: dropCheck.nextStatus,
             priority: p.priority || 'متوسط',
             note: (isEn ? 'Moved to ' : 'تحديث الحالة إلى ') + dropCheck.nextStatus
@@ -690,6 +707,8 @@
             paintProblemsRegion(items);
             if (isRatesVisible) paintProblemRatesCard(allProblemsForRate);
             refreshProblemsRegion({ forceRefresh: true, silentRefresh: true });
+          }, function (srvPrb) {
+            filterAndApplyLocalProblem(srvPrb);
           });
         }, { spamAction: 'updateProblem', spamSig: pid + ':' + dropCheck.nextStatus });
       }
@@ -1256,6 +1275,13 @@
       var payload = {
         problemId: problem.id,
         expectedUpdatedAt: problem.updatedAt || '',
+        baseSnapshot: {
+          status: problem.status || '',
+          priority: problem.priority || '',
+          description: problem.description || '',
+          customerName: problem.customerName || '',
+          assignedEmployeeIds: Array.isArray(problem.assignedEmployeeIds) ? problem.assignedEmployeeIds.slice() : []
+        },
         status: nextStatus,
         priority: nextPrio,
         assignedEmployeeIds: selectedEmpIds,
@@ -1277,6 +1303,7 @@
         var optUpdated = root.RGCrmCore && root.RGCrmCore.applyOptimisticProblemPatch
           ? root.RGCrmCore.applyOptimisticProblemPatch(problem, payload, user, empList)
           : Object.assign({}, problem, payload);
+        if (optUpdated && optUpdated.baseSnapshot) delete optUpdated.baseSnapshot;
 
         if (onSaved) onSaved(optUpdated);
         if (ctx && ctx.toast) {
@@ -1285,6 +1312,8 @@
 
         return syncProblemUpdateInBackground(payload, ctx, function () {
           if (onSaved) onSaved(null);
+        }, function (srvPrb) {
+          if (onSaved) onSaved(srvPrb);
         });
       }, { spamAction: 'updateProblem', spamSig: problem.id + ':' + nextStatus + ':' + nextPrio + ':' + noteVal });
       return true;

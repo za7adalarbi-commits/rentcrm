@@ -3612,6 +3612,18 @@ export function resetSchemaInitFlagForTesting(): void {
 
 export function resetPoolTelemetryForTesting(): void {
   const state = getPgSingletonState();
+  state.activeQueries = 0;
+  state.activeTransactions = 0;
+  state.totalQueriesExecuted = 0;
+  state.totalQueryDurationMs = 0;
+  state.maxQueryTimeMs = 0;
+  state.concurrentRequests = 0;
+  state.peakConcurrentRequests = 0;
+  state.failedRequests = 0;
+  state.timeoutCount = 0;
+  state.slowQueriesCount = 0;
+  state.retriedQueriesCount = 0;
+  state.recentSlowQueries = [];
   state.poolErrorsCount = 0;
   state.lastPoolError = '';
   state.lastPoolErrorAt = '';
@@ -3622,7 +3634,13 @@ export function resetPoolTelemetryForTesting(): void {
   state.lastSqlErrorAt = '';
   state.connectionErrorsCount = 0;
   state.lastConnectionErrorAt = '';
-  state.timeoutCount = 0;
+  state.transactionFailures = 0;
+  state.poolRecoveryCount = 0;
+  state.connectionAcquisitionTimeouts = 0;
+  state.lastAcquisitionTimeoutAt = '';
+  state.poolExhaustionCount = 0;
+  state.lastPoolExhaustionAt = '';
+  state.lastQueryAt = '';
 }
 
 export function recordPgErrorForTesting(

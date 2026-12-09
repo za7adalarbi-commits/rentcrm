@@ -6232,8 +6232,12 @@
       });
       document.addEventListener('rg:optimisticrollback', function (ev) {
         var det = (ev && ev.detail) || {};
-        pushSyncDiagnostic('conflict', 'warn', 'تم التراجع عن تعديل محلي لعدم حفظه على الخادم ومزامنة الحالة الصحيحة', String(det.action || ''));
-        toast((state.prefs.lang === 'en') ? 'Change was not confirmed on server — synchronized latest database state.' : 'تعذر اعتماد التعديل أو تم تغييره من مستخدم آخر — تمت مزامنة أحدث بيانات من الخادم.', true);
+        var cleanConflictMsg = String(det.message || '').replace(/^CONFLICT_STALE_DATA:\s*/i, '').trim();
+        var fallbackRollbackMsg = (state.prefs.lang === 'en')
+          ? 'Change was not confirmed on server — synchronized latest database state.'
+          : 'تعذر اعتماد التعديل أو تم تغييره من مستخدم آخر — تمت مزامنة أحدث بيانات من الخادم.';
+        pushSyncDiagnostic('conflict', 'warn', cleanConflictMsg || 'تم التراجع عن تعديل محلي لعدم حفظه على الخادم ومزامنة الحالة الصحيحة', String(det.action || ''));
+        toast((det.error === 'CONFLICT_STALE_DATA' && cleanConflictMsg) ? cleanConflictMsg : fallbackRollbackMsg, true);
         runDeltaSync().catch(function () {});
         refreshCurrentRouteAndNotifications({ manual: true }).catch(function () {});
       });

@@ -1253,14 +1253,29 @@
             return root.RGApi.callApi('quickUpdateReservationStatus', {
               reservationId: rid,
               status: nextStatus,
+              baseStatus: prevStatusVal,
               expectedUpdatedAt: expectedUpdatedAt,
               _keepOptimisticCache: true,
               _spamChecked: true
             }).then(function (resp) {
               if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  var srvQRes = resp.data.reservation;
+                  currentItems = currentItems.map(function (item) {
+                    return item && item.id === rid ? Object.assign({}, item, srvQRes) : item;
+                  });
+                  if (Array.isArray(radarRawReservations)) {
+                    radarRawReservations = radarRawReservations.map(function (item) {
+                      return item && item.id === rid ? Object.assign({}, item, srvQRes) : item;
+                    });
+                  }
+                }
                 ctx.refreshNotifications();
               } else {
-                currentItems = prevItems;
+                var srvConflictQ = (resp && resp.data && resp.data.serverRecord && resp.data.serverRecord.id === rid) ? resp.data.serverRecord : null;
+                currentItems = srvConflictQ
+                  ? prevItems.map(function (item) { return item && item.id === rid ? Object.assign({}, item, srvConflictQ) : item; })
+                  : prevItems;
                 paintCurrentItems();
                 if (resp && resp.error === 'CONFLICT_STALE_DATA') {
                   ctx.toast(resp.message || 'تم تعديل هذا الحجز من مستخدم آخر، جاري تحديث البيانات...', true);
@@ -1327,6 +1342,17 @@
               _spamChecked: true
             }).then(function (resp) {
               if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  var srvClaimR = resp.data.reservation;
+                  currentItems = currentItems.map(function (item) {
+                    return item && item.id === rid ? Object.assign({}, item, srvClaimR) : item;
+                  });
+                  if (Array.isArray(radarRawReservations)) {
+                    radarRawReservations = radarRawReservations.map(function (item) {
+                      return item && item.id === rid ? Object.assign({}, item, srvClaimR) : item;
+                    });
+                  }
+                }
                 ctx.refreshNotifications();
               } else {
                 currentItems = prevItems;
@@ -1386,6 +1412,17 @@
               _spamChecked: true
             }).then(function (resp) {
               if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  var srvUnclaimR = resp.data.reservation;
+                  currentItems = currentItems.map(function (item) {
+                    return item && item.id === rid ? Object.assign({}, item, srvUnclaimR) : item;
+                  });
+                  if (Array.isArray(radarRawReservations)) {
+                    radarRawReservations = radarRawReservations.map(function (item) {
+                      return item && item.id === rid ? Object.assign({}, item, srvUnclaimR) : item;
+                    });
+                  }
+                }
                 ctx.refreshNotifications();
               } else {
                 currentItems = prevItems;
@@ -3371,6 +3408,12 @@
               _spamChecked: true
             }).then(function (resp) {
               if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  Object.assign(target, resp.data.reservation);
+                  currentItems = currentItems.map(function (item) {
+                    return item && item.id === rid ? Object.assign({}, item, resp.data.reservation) : item;
+                  });
+                }
                 ctx.refreshNotifications();
               } else {
                 target.assignedEmployeeIds = prevAssignedIds;
@@ -4831,6 +4874,7 @@
               var saveQsResp = await root.RGApi.callApi('quickUpdateReservationStatus', {
                 reservationId: r.id,
                 status: qsVal,
+                baseStatus: r.internalStatus || '',
                 note: qVal,
                 expectedUpdatedAt: r.updatedAt || r.lastUpdatedAt || '',
                 _keepOptimisticCache: true
@@ -4839,7 +4883,11 @@
                 ctx.toast((saveQsResp && saveQsResp.message) || 'تعذر تحديث الحالة.', true);
                 return false;
               }
-              notifyParentUpdated();
+              if (saveQsResp.data && saveQsResp.data.reservation) {
+                d.reservation = Object.assign({}, d.reservation, saveQsResp.data.reservation);
+                r = d.reservation;
+              }
+              notifyParentUpdated(d.reservation);
               ctx.toast('تم تحديث الحالة والملاحظة بنجاح.');
               return true;
             }
@@ -4850,13 +4898,19 @@
               var savePinResp = await root.RGApi.callApi('saveReservationPinnedNote', {
                 reservationId: r.id,
                 note: pinVal,
+                basePinnedNote: initialPinnedNote,
+                expectedUpdatedAt: r.updatedAt || r.lastUpdatedAt || '',
                 _keepOptimisticCache: true
               });
               if (!savePinResp || !savePinResp.success) {
                 ctx.toast((savePinResp && savePinResp.message) || 'تعذر حفظ الملاحظة المثبتة.', true);
                 return false;
               }
-              notifyParentUpdated();
+              if (savePinResp.data && savePinResp.data.reservation) {
+                d.reservation = Object.assign({}, d.reservation, savePinResp.data.reservation);
+                r = d.reservation;
+              }
+              notifyParentUpdated(d.reservation);
               ctx.toast('تم حفظ الملاحظة المثبتة.');
               return true;
             }
@@ -4950,7 +5004,14 @@
             notifyParentUpdated();
             ctx.toast('تم استلام الحجز في قائمتك بنجاح.');
             return root.RGApi.callApi('claimReservation', { reservationId: r.id, _keepOptimisticCache: true, _spamChecked: true }).then(function (resp) {
-              if (resp && resp.success) ctx.refreshNotifications();
+              if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  d.reservation = Object.assign({}, d.reservation, resp.data.reservation);
+                  r = d.reservation;
+                  notifyParentUpdated(d.reservation);
+                }
+                ctx.refreshNotifications();
+              }
               else { ctx.toast((resp && resp.message) || 'تعذر استلام الحجز.', true); reopenSelf(null); }
             }).catch(function () {
               ctx.toast('تعذر الاتصال بالخادم.', true);
@@ -4982,7 +5043,14 @@
             notifyParentUpdated();
             ctx.toast('تم إلغاء استلام الحجز من حسابك.');
             return root.RGApi.callApi('unclaimReservation', { reservationId: r.id, _keepOptimisticCache: true, _spamChecked: true }).then(function (resp) {
-              if (resp && resp.success) ctx.refreshNotifications();
+              if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  d.reservation = Object.assign({}, d.reservation, resp.data.reservation);
+                  r = d.reservation;
+                  notifyParentUpdated(d.reservation);
+                }
+                ctx.refreshNotifications();
+              }
               else { ctx.toast((resp && resp.message) || 'تعذر إلغاء الاستلام.', true); reopenSelf(null); }
             }).catch(function () {
               ctx.toast('تعذر الاتصال بالخادم.', true);
@@ -5057,15 +5125,29 @@
             paintDrawer();
             notifyParentUpdated();
             ctx.toast('تم تحديث حالة الحجز إلى: ' + nextStatus);
+            var prevDrawerStatusVal = r.internalStatus || '';
             return root.RGApi.callApi('quickUpdateReservationStatus', {
               reservationId: r.id,
               status: nextStatus,
+              baseStatus: prevDrawerStatusVal,
               note: quickNote,
               expectedUpdatedAt: expectedUpdatedAt,
               _keepOptimisticCache: true,
               _spamChecked: true
             }).then(function (resp) {
-              if (resp && resp.success) ctx.refreshNotifications();
+              if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  d.reservation = Object.assign({}, d.reservation, resp.data.reservation);
+                  r = d.reservation;
+                  if (resp.data.followUp && resp.data.followUp.id) {
+                    d.followUps = [resp.data.followUp].concat((d.followUps || []).filter(function (f) {
+                      return f && f.id !== resp.data.followUp.id && String(f.id || '').indexOf('FU_OPT_') !== 0;
+                    }));
+                  }
+                  notifyParentUpdated(d.reservation);
+                }
+                ctx.refreshNotifications();
+              }
               else { ctx.toast((resp && resp.message) || 'تعذر تحديث الحالة.', true); reopenSelf(null); }
             }).catch(function () {
               ctx.toast('تعذر الاتصال بالخادم.', true);
@@ -5114,7 +5196,14 @@
               _keepOptimisticCache: true,
               _spamChecked: true
             }).then(function (resp) {
-              if (resp && resp.success) ctx.refreshNotifications();
+              if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  d.reservation = Object.assign({}, d.reservation, resp.data.reservation);
+                  r = d.reservation;
+                  notifyParentUpdated(d.reservation);
+                }
+                ctx.refreshNotifications();
+              }
               else { ctx.toast((resp && resp.message) || 'تعذر إزالة الموظف.', true); reopenSelf(null); }
             }).catch(function () {
               ctx.toast('تعذر الاتصال بالخادم.', true);
@@ -5158,7 +5247,14 @@
               _keepOptimisticCache: true,
               _spamChecked: true
             }).then(function (resp) {
-              if (resp && resp.success) ctx.refreshNotifications();
+              if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  d.reservation = Object.assign({}, d.reservation, resp.data.reservation);
+                  r = d.reservation;
+                  notifyParentUpdated(d.reservation);
+                }
+                ctx.refreshNotifications();
+              }
               else { ctx.toast((resp && resp.message) || 'تعذر حفظ الإسناد.', true); reopenSelf(null); }
             }).catch(function () {
               ctx.toast('تعذر الاتصال بالخادم.', true);
@@ -5243,7 +5339,19 @@
             _keepOptimisticCache: true,
             _spamChecked: true
           }).then(function (resp) {
-            if (resp && resp.success) ctx.refreshNotifications();
+            if (resp && resp.success) {
+              if (resp.data && resp.data.reservation) {
+                d.reservation = Object.assign({}, d.reservation, resp.data.reservation);
+                r = d.reservation;
+                if (resp.data.followUp && resp.data.followUp.id) {
+                  d.followUps = [resp.data.followUp].concat((d.followUps || []).filter(function (f) {
+                    return f && f.id !== resp.data.followUp.id && String(f.id || '').indexOf('FU_OPT_') !== 0;
+                  }));
+                }
+                notifyParentUpdated(d.reservation);
+              }
+              ctx.refreshNotifications();
+            }
             else { ctx.toast((resp && resp.message) || 'تعذر حفظ المتابعة.', true); reopenSelf(null); }
           }).catch(function () {
             ctx.toast('تعذر الاتصال بالخادم أثناء حفظ المتابعة.', true);
@@ -5481,7 +5589,19 @@
               _keepOptimisticCache: true,
               _spamChecked: true
             }).then(function (resp) {
-              if (resp && resp.success) ctx.refreshNotifications();
+              if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  d.reservation = Object.assign({}, d.reservation, resp.data.reservation);
+                  r = d.reservation;
+                  if (resp.data.followUp && resp.data.followUp.id) {
+                    d.followUps = [resp.data.followUp].concat((d.followUps || []).filter(function (f) {
+                      return f && f.id !== resp.data.followUp.id && String(f.id || '').indexOf('FU_OPT_') !== 0;
+                    }));
+                  }
+                  notifyParentUpdated(d.reservation);
+                }
+                ctx.refreshNotifications();
+              }
               else { ctx.toast((resp && resp.message) || 'تعذر تسجيل محاولة الاتصال.', true); reopenSelf(null); }
             }).catch(function () {
               ctx.toast('تعذر الاتصال بالخادم.', true);
@@ -5501,6 +5621,8 @@
         var pinnedForm = document.getElementById('drawer-pinned-note-form');
         var savePinnedNoteValue = function (noteVal, triggerBtn) {
           var clean = String(noteVal || '').trim();
+          var prevPinned = initialPinnedNote;
+          var expectedPinAt = r.updatedAt || r.lastUpdatedAt || '';
           var nowIso = new Date().toISOString();
           runWithLock(triggerBtn, 'savePinnedNote:' + r.id, function () {
             d.reservation = Object.assign({}, r, {
@@ -5509,6 +5631,7 @@
               pinnedNoteByName: clean ? user.name : '',
               pinnedNoteUpdatedAt: clean ? nowIso : ''
             });
+            r = d.reservation;
             if (root.RGApi.applyOptimisticMutation) {
               root.RGApi.applyOptimisticMutation('saveReservationPinnedNote', { reservationId: r.id, note: clean }, user);
             }
@@ -5518,10 +5641,19 @@
             return root.RGApi.callApi('saveReservationPinnedNote', {
               reservationId: r.id,
               note: clean,
+              basePinnedNote: prevPinned,
+              expectedUpdatedAt: expectedPinAt,
               _keepOptimisticCache: true,
               _spamChecked: true
             }).then(function (resp) {
-              if (resp && resp.success) ctx.refreshNotifications();
+              if (resp && resp.success) {
+                if (resp.data && resp.data.reservation) {
+                  d.reservation = Object.assign({}, d.reservation, resp.data.reservation);
+                  r = d.reservation;
+                  notifyParentUpdated(d.reservation);
+                }
+                ctx.refreshNotifications();
+              }
               else { ctx.toast((resp && resp.message) || 'تعذر حفظ الملاحظة المثبتة.', true); reopenSelf(null); }
             }).catch(function () {
               ctx.toast('تعذر الاتصال بالخادم.', true);
@@ -5823,6 +5955,10 @@
       };
     }
 
+    var initialEditBaseSnapshot = buildEditResPayload();
+    delete initialEditBaseSnapshot.reservationId;
+    delete initialEditBaseSnapshot.expectedUpdatedAt;
+
     function executeEditResSave(fromGuard) {
       var formEl = document.getElementById('res-edit-form');
       if (root.RGCrmDatePicker && root.RGCrmDatePicker.validateContainerDates && formEl) {
@@ -5838,6 +5974,7 @@
       }
       var editUser = root.RGAuth && root.RGAuth.getUser ? root.RGAuth.getUser() : null;
       var payload = buildEditResPayload();
+      payload.baseSnapshot = initialEditBaseSnapshot;
       var isResCurrentlyInactive = Boolean(root.RGCrmCore && root.RGCrmCore.isInactiveReservation && root.RGCrmCore.isInactiveReservation(reservation));
       if (isResCurrentlyInactive) {
         payload.internalStatus = reservation.internalStatus;
@@ -5864,10 +6001,10 @@
         root.RGApi.applyOptimisticMutation('updateReservationDetails', payload, editUser);
       }
       var patchedResObj = Object.assign({}, reservation, payload, {
-        updatedAt: new Date().toISOString(),
         lastUpdatedAt: new Date().toISOString(),
         lastUpdatedByName: (editUser && editUser.name) || reservation.lastUpdatedByName
       });
+      delete patchedResObj.baseSnapshot;
       ctx.toast('تم حفظ تعديلات تفاصيل الحجز بنجاح.');
       if (!fromGuard) {
         if (onSaved) onSaved(patchedResObj);
@@ -5875,6 +6012,9 @@
       }
       return root.RGApi.callApi('updateReservationDetails', Object.assign({ _keepOptimisticCache: true, _spamChecked: true }, payload)).then(function (res) {
         if (res && res.success) {
+          if (res.data && res.data.id && onSaved) {
+            onSaved(res.data);
+          }
           ctx.refreshNotifications();
           return true;
         }

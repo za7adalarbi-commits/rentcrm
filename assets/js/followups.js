@@ -653,11 +653,15 @@
             return root.RGApi.callApi('quickUpdateReservationStatus', {
               reservationId: rid,
               status: nextStatus,
+              baseStatus: prevStatus,
               expectedUpdatedAt: expectedUpdatedAt,
               _keepOptimisticCache: true,
               _spamChecked: true
             }).then(function (resp) {
               if (resp && resp.success) {
+                if (targetRes && resp.data && resp.data.reservation) {
+                  Object.assign(targetRes, resp.data.reservation);
+                }
                 ctx.refreshNotifications();
               } else {
                 if (targetRes) {
@@ -717,11 +721,15 @@
           return root.RGApi.callApi('quickUpdateReservationStatus', {
             reservationId: rid,
             status: dropCheck.nextStatus,
+            baseStatus: prevStatus,
             expectedUpdatedAt: expectedUpdatedAt,
             _keepOptimisticCache: true,
             _spamChecked: true
           }).then(function (resp) {
             if (resp && resp.success) {
+              if (resp.data && resp.data.reservation) {
+                Object.assign(targetRes, resp.data.reservation);
+              }
               ctx.refreshNotifications();
             } else {
               targetRes.internalStatus = prevStatus;

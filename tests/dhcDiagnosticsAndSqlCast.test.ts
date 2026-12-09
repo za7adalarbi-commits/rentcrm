@@ -569,13 +569,21 @@ test('5. Database Health stays healthy on unrelated RG_API_HTTP_404 logs & cold 
 });
 
 test('6. Data Integrity cleanly separates 0-anomaly healthy state vs CRITICAL missingFromNeonCount > 5', async () => {
+  const runsMissing: any[] = [];
   const execMissing = createMockExecutor(async (sql, params = []) => {
-    if (sql.includes('INSERT INTO health_center_runs')) return { rows: [], rowCount: 1 };
-    if (sql.includes('FROM health_center_runs')) return { rows: [], rowCount: 0 };
+    if (sql.includes('INSERT INTO health_center_runs')) {
+      runsMissing.unshift({
+        id: params[0], scope: params[1], overall_status: params[2], triggered_by_id: params[3],
+        triggered_by_name: params[4], duration_ms: params[5], summary_json: params[6], sections_json: params[7],
+        error_message: '', started_at: params[8], finished_at: params[9]
+      });
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('FROM health_center_runs')) return { rows: runsMissing, rowCount: runsMissing.length };
     if (sql.includes('FROM settings')) {
       return {
         rows: [
-          { key: 'rg_api_token', value: 'valid_test_rg_token_123456' },
+          { key: 'rg_token', value: 'valid_test_rg_token_123456' },
           { key: 'rg_api_base_url', value: 'https://api.rentalgate.net/api' }
         ],
         rowCount: 2
@@ -634,9 +642,17 @@ test('6. Data Integrity cleanly separates 0-anomaly healthy state vs CRITICAL mi
 });
 
 test('7. Frozen Rows Protection never sets protectedMode=true when actualTestPassed is null', async () => {
+  const runsUnverified: any[] = [];
   const execUnverified = createMockExecutor(async (sql, params = []) => {
-    if (sql.includes('INSERT INTO health_center_runs')) return { rows: [], rowCount: 1 };
-    if (sql.includes('FROM health_center_runs')) return { rows: [], rowCount: 0 };
+    if (sql.includes('INSERT INTO health_center_runs')) {
+      runsUnverified.unshift({
+        id: params[0], scope: params[1], overall_status: params[2], triggered_by_id: params[3],
+        triggered_by_name: params[4], duration_ms: params[5], summary_json: params[6], sections_json: params[7],
+        error_message: '', started_at: params[8], finished_at: params[9]
+      });
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('FROM health_center_runs')) return { rows: runsUnverified, rowCount: runsUnverified.length };
     if (sql.includes('FROM sync_worker_state') && sql.includes("id = 'primary'")) {
       return { rows: [{ id: 'primary', status: 'running', is_syncing: false, auto_sync_enabled: true, consecutive_errors: 0 }], rowCount: 1 };
     }

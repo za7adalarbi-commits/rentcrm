@@ -3,6 +3,8 @@ import {
   hashPassword,
   mapEmployeeRow,
   normalizeLoginUsername,
+  requireAuth,
+  requirePermission,
   type AuthSession
 } from '../backend/auth.js';
 import {
@@ -137,7 +139,28 @@ export default async function handler(req: any, res: any) {
       }
     }
 
+    const envDbConfigured = isDatabaseConfigured();
     if (action === 'pingGasUrl') {
+      if (envDbConfigured) {
+        try {
+          const exec = createPgExecutor();
+          await ensureSchemaInitialized(exec);
+          const session = await requireAuth(exec, token);
+          if (String(payload.gasUrl || '').trim()) {
+            requirePermission(session, 'manage_settings');
+          }
+        } catch (authErr: any) {
+          const msg = String(authErr?.message || 'UNAUTHORIZED: يلزم تسجيل الدخول لاستخدام فحص Google Apps Script.');
+          const status = /^FORBIDDEN/i.test(msg) ? 403 : 401;
+          res.status(status).json({
+            success: false,
+            message: msg,
+            data: null,
+            error: /^FORBIDDEN/i.test(msg) ? 'FORBIDDEN' : 'UNAUTHORIZED'
+          });
+          return;
+        }
+      }
       const targetGasUrl = await resolveServerFallbackGasUrl(payload.gasUrl);
       const pingRes = await fetchGasServerSide(targetGasUrl, 'ping', '', {});
       res.status(200).json(pingRes);
@@ -150,18 +173,60 @@ export default async function handler(req: any, res: any) {
         res.status(200).json({ success: false, message: 'إجراء Google Apps Script مطلوب.', data: null, error: 'MISSING_ACTION' });
         return;
       }
-      const targetGasUrl = await resolveServerFallbackGasUrl(payload.gasUrl);
+      const requestedGasUrl = String(payload.gasUrl || '').trim();
+      const effectiveToken = String(payload.token || token || '').trim();
+      if (envDbConfigured) {
+        try {
+          const exec = createPgExecutor();
+          await ensureSchemaInitialized(exec);
+          const session = await requireAuth(exec, effectiveToken || token);
+          if (requestedGasUrl) {
+            requirePermission(session, 'manage_settings');
+          }
+        } catch (authErr: any) {
+          const msg = String(authErr?.message || 'UNAUTHORIZED: يلزم تسجيل الدخول للوصول إلى وسيط Google Apps Script.');
+          const status = /^FORBIDDEN/i.test(msg) ? 403 : 401;
+          res.status(status).json({
+            success: false,
+            message: msg,
+            data: null,
+            error: /^FORBIDDEN/i.test(msg) ? 'FORBIDDEN' : 'UNAUTHORIZED'
+          });
+          return;
+        }
+      } else {
+        const preAuthGasActions = new Set(['ping', 'login', 'getMe']);
+        if (!effectiveToken && !preAuthGasActions.has(targetAction)) {
+          res.status(401).json({
+            success: false,
+            message: 'UNAUTHORIZED: يلزم توكن جلسة صالح لتنفيذ هذا الإجراء عبر وسيط Apps Script.',
+            data: null,
+            error: 'UNAUTHORIZED'
+          });
+          return;
+        }
+        const serverGasUrl = await resolveServerFallbackGasUrl('');
+        if (serverGasUrl && requestedGasUrl && requestedGasUrl !== serverGasUrl && !effectiveToken && targetAction !== 'ping') {
+          res.status(403).json({
+            success: false,
+            message: 'FORBIDDEN: لا يمكن تجاوز رابط Apps Script المعتمد بدون جلسة مصادق عليها.',
+            data: null,
+            error: 'FORBIDDEN'
+          });
+          return;
+        }
+      }
+      const targetGasUrl = await resolveServerFallbackGasUrl(requestedGasUrl);
       const proxyRes = await fetchGasServerSide(
         targetGasUrl,
         targetAction,
-        String(payload.token || token || ''),
+        effectiveToken,
         (payload.payload && typeof payload.payload === 'object') ? payload.payload : {}
       );
       res.status(200).json(proxyRes);
       return;
     }
 
-    const envDbConfigured = isDatabaseConfigured();
     if (!envDbConfigured) {
       if (action === 'getSetupCapabilities') {
         const caps = await getSetupCapabilities();
@@ -186,7 +251,6 @@ export default async function handler(req: any, res: any) {
 
       if (action === 'applyUnifiedConnectionSetup') {
         try {
-          const isServerless = process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
           const actorRole = String(payload.actorRole || '').trim();
           if (actorRole && actorRole !== 'general_manager' && actorRole !== 'developer') {
             res.status(403).json({
@@ -203,37 +267,16 @@ export default async function handler(req: any, res: any) {
           const confirmPwd = String(payload.adminPassword || '').trim();
           const inputDbUrl = String(payload.databaseUrl || '').trim();
           const envSecretCheck = verifySetupEnvSecret(confirmPwd);
-          if (isServerless) {
-            if (!confirmPwd) {
-              res.status(403).json({
-                success: false,
-                message: 'ADMIN_VERIFY_REQUIRED: على استضافة Vercel السحابية يرجى إدخال كلمة مرور المدير العام لتأكيد الربط، أو ضبط DATABASE_URL في إعدادات البيئة في Vercel.',
-                data: null,
-                error: 'ADMIN_VERIFY_REQUIRED'
-              });
-              return;
-            }
-            if (inputDbUrl && /^postgres(ql)?:\/\//i.test(inputDbUrl)) {
-              await testDatabaseConnection(inputDbUrl);
-              await resetPoolForReconfig(inputDbUrl);
-              verifiedExecutor = createPgExecutor();
-              verifiedSession = await verifyGeneralManagerCredentials(
-                verifiedExecutor,
-                payload.adminUsername || 'admin',
-                confirmPwd
-              );
-            } else if (!envSecretCheck.configured || !envSecretCheck.valid) {
-              res.status(403).json({
-                success: false,
-                message: !envSecretCheck.configured
-                  ? 'FORBIDDEN: يرجى إدخال رابط DATABASE_URL للتحقق من حساب المدير العام أو ضبط SETUP_ADMIN_PASSWORD في متغيرات بيئة الخادم.'
-                  : 'FORBIDDEN: كلمة مرور المدير العام غير صحيحة.',
-                data: null,
-                error: 'FORBIDDEN'
-              });
-              return;
-            }
-          } else if (inputDbUrl && /^postgres(ql)?:\/\//i.test(inputDbUrl) && confirmPwd) {
+          if (!confirmPwd) {
+            res.status(403).json({
+              success: false,
+              message: 'ADMIN_VERIFY_REQUIRED: يرجى إدخال كلمة مرور المدير العام لتأكيد الربط، أو ضبط DATABASE_URL في إعدادات البيئة.',
+              data: null,
+              error: 'ADMIN_VERIFY_REQUIRED'
+            });
+            return;
+          }
+          if (inputDbUrl && /^postgres(ql)?:\/\//i.test(inputDbUrl)) {
             await testDatabaseConnection(inputDbUrl);
             await resetPoolForReconfig(inputDbUrl);
             verifiedExecutor = createPgExecutor();
@@ -242,6 +285,16 @@ export default async function handler(req: any, res: any) {
               payload.adminUsername || 'admin',
               confirmPwd
             );
+          } else if (!envSecretCheck.configured || !envSecretCheck.valid) {
+            res.status(403).json({
+              success: false,
+              message: !envSecretCheck.configured
+                ? 'FORBIDDEN: يرجى إدخال رابط DATABASE_URL للتحقق من حساب المدير العام أو ضبط SETUP_ADMIN_PASSWORD في متغيرات بيئة الخادم.'
+                : 'FORBIDDEN: كلمة مرور المدير العام غير صحيحة.',
+              data: null,
+              error: 'FORBIDDEN'
+            });
+            return;
           }
 
           const result = await applyUnifiedConnectionSetup({

@@ -451,7 +451,8 @@ test('Shift Handover fixes Asia/Riyadh naive timestamps, multi-day movement wind
     shiftWindow: summary.shiftWindow,
     preset: 'custom',
     dateFrom: '2026-11-28',
-    dateTo: '2026-11-29'
+    dateTo: '2026-11-29',
+    nowMs: nowRef
   });
   const exclRow = diag.excluded.find((x: any) => x.id === 'RES_HEALTHY_EXCLUDED');
   assert.ok(exclRow, 'Excluded booking must be listed in diagnostics');

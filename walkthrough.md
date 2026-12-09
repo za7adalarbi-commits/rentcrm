@@ -1,34 +1,80 @@
-# Rental Gate CRM — Full-Stack Audit & Root-Cause Remediation Walkthrough
-
-## Executive Summary
-Conducted a comprehensive engineering, functional, data-integrity, security, and UI/UX audit across the Rental Gate CRM application (`backend/`, `database/`, `assets/js/`, `assets/css/`, `src/assets/js/`, and `tests/`). All root-cause defects identified across timezone consistency, calendar visibility, filtered exports, employee deduplication, developer RBAC, dependency hygiene, and test fixtures were fixed and verified against automated suites and headless Chromium.
-
----
-
 # Security Summary
-- **Developer Role Governance & Safeguards**: Non-developer accounts (`general_manager`, `supervisor`, `agent`) are strictly blocked across both PostgreSQL backend transactions (`backend/queries.ts`) and sandbox endpoints (`assets/js/api.js`) from creating, editing, disabling, deleting, or overriding UI settings of `developer` accounts. Developer accounts can now safely manage and remove secondary `developer` accounts while retaining hard guards against self-deletion, self-disabling, or deleting/demoting the last active `developer` or `general_manager`.
-- **Idempotency & Account Deduplication**: Enforced request-level idempotency (`clientRequestId`) on `createEmployee` across frontend modals (`assets/js/employees.js`), backend persistence (`backend/queries.ts`), and sandbox handlers (`assets/js/api.js`), paired with normalized duplicate detection for usernames (Arabic numeral folding + case-insensitive), emails, and canonical Saudi mobile numbers (`05XXXXXXXX` / `+9665XXXXXXXX`). Added case-insensitive unique database indexes (`idx_users_username_lower_unique`, `idx_employees_username_lower_unique`) in schema definitions and startup migrations.
-- **Dependency Surface Cleanup**: Removed the unused legacy `xlsx` dependency from `package.json` and migrated Excel round-trip test assertions cleanly to `exceljs`, eliminating known parser risks while maintaining full branded XLSX export support.
-- **No Sensitive Secret Exposure**: Confirmed public configuration payloads and Settings responses never expose secret tokens or connection credentials to browser state.
+
+**Reviewed Files**: 14  
+**Issues Resolved**: 3
+
+### Issues Resolved
+| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
+|---|---|---|---|---|---|---|
+| Unauthenticated Script Proxy | `api/crm.ts` | 140 | `gasProxy` ran before database check and authentication validation, letting an unauthenticated caller forward requests to Google Apps Script even when PostgreSQL authentication was active. | High | Fixed | Required authenticated sessions via `requireAuth` when PostgreSQL is configured, required settings permission for custom script URLs, and restricted unauthenticated requests in script-only mode to pre-login actions (`ping`, `login`, `getMe`). |
+| Unauthenticated Ping Target Override | `api/crm.ts` | 140 | When PostgreSQL was active, `pingGasUrl` allowed unauthenticated callers to probe arbitrary external script deployment URLs. | Medium | Fixed | Added session authentication (`requireAuth`) before `pingGasUrl` and restricted custom `gasUrl` parameters to authorized settings managers. |
+| Unauthenticated Local Initial Setup | `api/crm.ts` | 201 | On non-serverless hosts without `DATABASE_URL` configured, `applyUnifiedConnectionSetup` skipped administrator password verification when connecting a new database or overriding setup mode. | High | Fixed | Removed the non-serverless bypass so administrator credentials (`adminPassword` verified against the target database manager account or server `SETUP_ADMIN_PASSWORD`) are required everywhere. |
+
+### Safeguards Verified
+| Area | File | How It's Protected |
+|---|---|---|
+| Outbound Target Validation | `backend/gasProxy.ts` | Enforces HTTPS and restricts script target and redirect hostnames to `script.google.com` and `.googleusercontent.com`. |
+| Rental Gate External API Validation | `backend/rgApiClient.ts` | Restricts HTTPS outbound API fetches strictly to allowlisted Rental Gate hosts (`api.rentalgate.net`, `admin.rentalgate.net`). |
+| Database Queries | `backend/queries.ts` | All queries use parameterized `$1..$N` bindings with explicit PostgreSQL type casts and optimistic concurrency version checks (`OptimisticConflictError`) logging conflicts to `activity_log`. |
+| Mirror & API Secrets | `backend/syncService.ts` | Uses AES-256-GCM encrypted server settings for `rgToken` and `syncApiSecret` and validates `/api/sync` with constant-time secret comparison (`verifySharedSecret`), without returning secret values to browsers. |
+| Dependency Lockfile Review | `bun.lock` | Ran read-only `bun audit` against `bun.lock`; flagged transitive advisories exist only inside upstream packages (`jspdf > dompurify`, `exceljs > unzipper`, `vite > esbuild`, `vite-plugin-pwa > workbox-build > glob/minimatch`), with no untrusted user archives or untrusted raw template strings passed to them. |
 
 ---
 
 ## PoC Verification
 
-### 1. Timezone Consistency (`Asia/Riyadh` UTC+3)
-- **Fix**: Added `getRiyadhDateTimeParts()` in `backend/auth.ts` and `toRiyadhParts()` in `assets/js/api.js`; updated auth login/logout logs, `logActivity`, `addFollowUp`, `quickUpdateReservationStatus`, `recordNoAnswerFollowUp`, `getTodayAndRadar`, `getDashboard`, and `getReports` SQL pre-filters to compute dates and timestamps in `Asia/Riyadh` (UTC+3). Fixed `assets/js/core.js` (mirrored to `backend/coreBridge.cjs`) so explicit ISO timestamps evaluate in UTC+3 while wall-clock naive dates/times remain free of browser host timezone drift.
-- **Verification**: Verified via unit/integration tests simulating `2026-11-25T21:30:00.000Z` midnight rollover — producing `2026-11-26` and `00:30:00` consistently across core helpers, backend queries, and sandbox storage.
+### 1. Unauthenticated Script Proxy Bypass (`gasProxy` & `pingGasUrl`)
 
-### 2. Pickup & Return Calendar (`التسليم والاستلام`) & Lifecycle Views
-- **Fix**: Removed the 200-row cap for calendar range requests (`calendarMode: true`, `calendarFrom`/`calendarTo`, up to `2500` items) in both `backend/queries.ts` and `assets/js/api.js`, and hydrated `extensions` onto calendar items. Updated `assets/js/core.js` (`extractReservationCalendarEvents`) and `assets/js/reservations.js` (`resolveActiveCalendarFetchRange`, `calendarLoadedWindow`) to auto-fetch uncovered date windows when navigating Day/Week/Month views and display `متأخر` (`.is-overdue`) and `منجز` (`.is-completed`) status tags with dedicated Light/Dark contrast rules in `assets/css/style.css`. Restored `.rg-lifecycle-table-wrap`, `.rg-lifecycle-table`, and `.rg-lifecycle-banner-card` classes in `assets/js/reservations.js` and removed the undefined `naText` reference.
-- **Verification**: Verified calendar queries returning 225 records with hydrated extensions, verified overdue/completed badge rendering across Week Dark and Month Light/Dark views in headless Chromium, and confirmed `Rejected` (`الحجوزات المرفوضة`) and `Cancelled` (`الحجوزات الملغاة`) tables render cleanly.
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Missing Authentication Check on Proxy Route |
+| Impact | High |
+| Affected File | `api/crm.ts:140` |
+| Test Scenario | `POST /api/crm` with `{ "action": "gasProxy", "payload": { "action": "pullReservations" } }` and no `token` while `DATABASE_URL` is configured |
 
-### 3. Complete Filtered Exports & Reports Follow-Up Filtering
-- **Fix**: Added paginated collection (`resolveExportSourceRows` with `exportMode: true`) in `assets/js/reservations.js` so Reservations Excel and PDF exports fetch all matching pages instead of capping at the active UI page. Updated all four `getTeamFollowUps` export calls in `assets/js/reports.js` to pass `employeeId`, `dateFrom`, and `dateTo`.
-- **Verification**: Verified backend `exportMode` pagination across >200 rows and confirmed `reports.js` export invocations pass full employee and date range parameters.
+#### How It Was Fixed
+Moved `pingGasUrl` and `gasProxy` behind `envDbConfigured` awareness. When PostgreSQL is active, callers must provide a valid session token checked via `requireAuth`; custom script URLs also require `manage_settings`. In script-only mode, unauthenticated calls are restricted strictly to `ping`, `login`, and `getMe`.
 
-### 4. Automated Tests, Build, Typecheck & Live Browser Inspection
-- `npm test`: **216 / 216** tests pass (`0` failures across `tests/auditRemediationSuite.test.ts`, `tests/backendSync.test.ts`, `tests/inactiveAndUiSuite.test.ts`, `tests/excelAndUnifiedExport.test.ts`, and remaining suites).
-- `npm run lint` (`tsc --noEmit`): Passed with zero TypeScript errors.
-- `vite build`: Compiled cleanly.
-- Headless Chromium (`playwright-cli`) live verification across Login, Dashboard, Reservations (Calendar Month Light, Calendar Week Dark, Rejected, Cancelled, Mobile `390x844`), Reports, and Employees: zero console errors, zero uncaught page errors, zero failed HTTP responses, and zero horizontal overflow (`scrollWidth <= clientWidth`).
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Request enters `handler` in `api/crm.ts:114` with `action: 'gasProxy'` and empty `token` | Reaches `gasProxy` branch at line `162` |
+| 2 | `if (envDbConfigured)` evaluates true (`isDatabaseConfigured() === true`) | Enters auth gate at line `169` |
+| 3 | Calls `requireAuth(exec, '')` with empty token | Throws `UNAUTHORIZED`, returns HTTP `401` and does not invoke `fetchGasServerSide` |
+
+#### Conclusion
+**Fix Verified** — Unauthenticated callers can no longer invoke `gasProxy` or custom-target `pingGasUrl` when PostgreSQL authentication is enabled, nor execute privileged script actions anonymously.
+
+---
+
+### 2. Unauthenticated Non-Serverless Initial Setup Override
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Missing Administrator Verification on Setup Route |
+| Impact | High |
+| Affected File | `api/crm.ts:201` |
+| Test Scenario | `POST /api/crm` with `{ "action": "applyUnifiedConnectionSetup", "payload": { "mode": "neon", "databaseUrl": "postgresql://evil/db" } }` without `adminPassword` when `VERCEL` is unset |
+
+#### How It Was Fixed
+Unified the verification requirement across serverless and non-serverless runtimes so `applyUnifiedConnectionSetup` in unconfigured-database state always requires `adminPassword` (checked against the target database's active manager/developer credentials or server `SETUP_ADMIN_PASSWORD`).
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Request enters `applyUnifiedConnectionSetup` branch in `api/crm.ts:183` | `confirmPwd` is empty |
+| 2 | Hits guard at `api/crm.ts:201` (`if (!confirmPwd)`) | Bypass impossible regardless of `VERCEL` env |
+| 3 | Response returned | HTTP `403` with `error: 'ADMIN_VERIFY_REQUIRED'` |
+
+#### Conclusion
+**Fix Verified** — Initial setup cannot be invoked or re-pointed without verified administrator credentials on any hosting environment.
+
+---
+
+### 3. Multi-User OCC, Sync Circuit Breaker & Deduplication Reconciliation
+- **Multi-User Editing Synchronization**: Updated `backend/queries.ts`, `backend/router.ts`, `assets/js/api.js`, `assets/js/reservations.js`, `assets/js/followups.js`, `assets/js/problems.js`, `assets/js/customers.js`, and `assets/js/app.js` (mirrored to `src/assets/js/app.js`) so canonical server `updatedAt` syncs back on every mutation, non-conflicting fields auto-merge safely, and true field collisions return `CONFLICT_STALE_DATA` with `serverRecord` and write an audit row to `activity_log`.
+- **Rental Gate 401/403 Auth Circuit Breaker**: Added sibling `AbortController` abort and persistent `auth_error` checkpoint tracking per `sha256(rgToken)` hash so an expired or unauthorized token halts automated retry spam cleanly until a new token is saved or sync is resumed.
+- **Deduplication Reconciliation**: Passed `dedupeCollapsedCount` and `resNonProbeDuplicatesSkipped` into `ingestIncrementalSyncBatch`, eliminating false-positive `unfetchedSourceGap` discrepancies while preserving exact detection of missing upstream records.
+- **Google Apps Script VM Verification**: Verified `google-apps-script/*.gs` under Node `vm` for frozen header preservation, zero `deleteRow` invocations, mirror secret verification, and `RES_1463` (`endDate: 2026-12-07`) upsert integrity.

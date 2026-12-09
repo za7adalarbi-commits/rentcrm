@@ -579,6 +579,13 @@
             var payload = {
               noteId: note.id,
               expectedUpdatedAt: note.updatedAt || '',
+              baseSnapshot: {
+                title: note.title || '',
+                content: note.content || '',
+                noteType: note.noteType || '',
+                statusId: note.statusId || '',
+                isInternal: Boolean(note.isInternal)
+              },
               title: (overlay.querySelector('#ne-title') || {}).value || '',
               noteType: (overlay.querySelector('#ne-type') || {}).value || note.noteType,
               statusId: (overlay.querySelector('#ne-status') || {}).value || note.statusId,

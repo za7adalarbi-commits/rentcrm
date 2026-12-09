@@ -669,14 +669,96 @@ function isDbExecutorObj(client: DbClient): client is DbExecutor {
   return Boolean(client && typeof (client as DbExecutor).withTransaction === 'function');
 }
 
-function assertOptimisticLock(existingUpdatedAt: string, expectedUpdatedAt: unknown): void {
+export class OptimisticConflictError extends Error {
+  conflictDetails: Record<string, any>;
+  constructor(message: string, conflictDetails: Record<string, any>) {
+    super(message);
+    this.name = 'OptimisticConflictError';
+    this.conflictDetails = { conflict: true, ...conflictDetails };
+  }
+}
+
+async function recordOccConflictActivity(
+  executor: DbExecutor,
+  user: any,
+  entityType: string,
+  entityId: string,
+  label: string,
+  conflictingFields: string[],
+  expectedUpdatedAt: string,
+  serverUpdatedAt: string
+): Promise<void> {
+  try {
+    const fieldHint = conflictingFields.length ? ` الحقول المتعارضة: ${conflictingFields.join('، ')}` : '';
+    await logActivity(
+      executor,
+      user,
+      'تعارض تعديل متزامن',
+      entityType,
+      label || entityId,
+      `تم رفض تعديل متزامن على نسخة قديمة (${expectedUpdatedAt.slice(0, 19)} مقابل ${serverUpdatedAt.slice(0, 19)}).${fieldHint}`
+    );
+  } catch {
+    // Non-fatal conflict log
+  }
+}
+
+function isTimestampStale(existingUpdatedAt: string, expectedUpdatedAt: unknown): { stale: boolean; curMs: number; expMs: number; exp: string } {
   const exp = str(expectedUpdatedAt);
-  if (!exp) return;
+  if (!exp) return { stale: false, curMs: NaN, expMs: NaN, exp: '' };
   const expMs = Date.parse(exp);
   const curMs = Date.parse(str(existingUpdatedAt));
-  if (!isNaN(expMs) && !isNaN(curMs) && curMs - expMs > 1000) {
-    throw new Error('CONFLICT_STALE_DATA: تم تعديل هذا السجل بواسطة مستخدم آخر. تم تحديث البيانات، يرجى المراجعة وإعادة المحاولة.');
+  const stale = !isNaN(expMs) && !isNaN(curMs) && curMs - expMs > 1000;
+  return { stale, curMs, expMs, exp };
+}
+
+function assertOptimisticLock(
+  existingUpdatedAt: string,
+  expectedUpdatedAt: unknown,
+  conflictMeta?: Record<string, any>
+): void {
+  const { stale } = isTimestampStale(existingUpdatedAt, expectedUpdatedAt);
+  if (stale) {
+    const msg = 'CONFLICT_STALE_DATA: تم تعديل هذا السجل بواسطة مستخدم آخر. تم تحديث البيانات، يرجى المراجعة وإعادة المحاولة.';
+    if (conflictMeta) {
+      throw new OptimisticConflictError(msg, {
+        expectedUpdatedAt: str(expectedUpdatedAt),
+        serverUpdatedAt: str(existingUpdatedAt),
+        ...conflictMeta
+      });
+    }
+    throw new Error(msg);
   }
+}
+
+function hasStatusChangedAfterMs(resObj: Record<string, any>, expMs: number): boolean {
+  const hist = Array.isArray(resObj?.statusHistory) ? resObj.statusHistory : [];
+  for (let i = hist.length - 1; i >= 0; i--) {
+    const entry = hist[i];
+    const chMs = Date.parse(str(entry?.changedAt || entry?.at || ''));
+    if (!isNaN(chMs) && chMs - expMs > 1000) {
+      if (str(entry?.previousStatus) !== str(entry?.newStatus) || entry?.source === 'quick_status' || entry?.source === 'supervisor_edit') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function valuesEqualForOcc(a: any, b: any): boolean {
+  if (a === b) return true;
+  if ((a === null || a === undefined || a === '') && (b === null || b === undefined || b === '')) return true;
+  if (typeof a === 'number' || typeof b === 'number') {
+    const na = Number(a ?? 0);
+    const nb = Number(b ?? 0);
+    if (!isNaN(na) && !isNaN(nb)) return Math.abs(na - nb) < 0.0001;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    const aa = Array.isArray(a) ? a : [];
+    const bb = Array.isArray(b) ? b : [];
+    return aa.length === bb.length && aa.every((v, idx) => String(v) === String(bb[idx]));
+  }
+  return str(a) === str(b);
 }
 
 function shiftIsoDateDays(isoDate: string, deltaDays: number): string {
@@ -2292,7 +2374,40 @@ export async function quickUpdateReservationStatus(
     if (crmCore.isInactiveReservation(resObj)) {
       throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن تعديل حالة حجز مرفوض أو ملغى يدوياً؛ الحالة مقيدة بالموقع الخارجي.');
     }
-    assertOptimisticLock(resObj.updatedAt, payload.expectedUpdatedAt);
+    const staleCheckQ = isTimestampStale(resObj.updatedAt, payload.expectedUpdatedAt);
+    if (staleCheckQ.stale) {
+      const baseSt = payload.baseStatus !== undefined ? str(payload.baseStatus) : '';
+      const serverChangedStatus =
+        (baseSt !== '' && baseSt !== str(resObj.internalStatus)) ||
+        (baseSt === '' && hasStatusChangedAfterMs(resObj, staleCheckQ.expMs));
+      const sameTargetStatus = str(resObj.internalStatus) === newStatus;
+      // Allow safe non-conflicting merge when another user changed unrelated fields (e.g. claim/pin) without modifying status
+      if (serverChangedStatus && !sameTargetStatus) {
+        const redactedServer = redactReservationForUser(resObj, session.user);
+        await recordOccConflictActivity(
+          executor,
+          session.user,
+          'Reservation',
+          resObj.id,
+          resObj.reservationNumber,
+          ['internalStatus'],
+          staleCheckQ.exp,
+          str(resObj.updatedAt)
+        );
+        throw new OptimisticConflictError(
+          'CONFLICT_STALE_DATA: تم تغيير حالة هذا الحجز بواسطة مستخدم آخر. تمت مزامنة أحدث حالة من الخادم.',
+          {
+            entityType: 'Reservation',
+            entityId: resObj.id,
+            reservationNumber: resObj.reservationNumber,
+            expectedUpdatedAt: staleCheckQ.exp,
+            serverUpdatedAt: str(resObj.updatedAt),
+            conflictingFields: ['internalStatus'],
+            serverRecord: redactedServer
+          }
+        );
+      }
+    }
     const prevStatus = str(resObj.internalStatus);
     const nowDateQ = new Date();
     const nowIso = nowDateQ.toISOString();
@@ -2430,10 +2545,80 @@ export async function updateReservationDetails(
     const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
     if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
     const existing = mapReservationRowToClient(resQuery.rows[0], false);
-    assertOptimisticLock(existing.updatedAt, payload.expectedUpdatedAt);
+    const staleCheckDet = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt);
+    let effectivePayload = payload;
+    if (staleCheckDet.stale) {
+      const baseSnap = payload.baseSnapshot && typeof payload.baseSnapshot === 'object' ? payload.baseSnapshot : null;
+      const trackFields = [
+        'customerName', 'customerPhone', 'customerEmail', 'customerIdNumber',
+        'companyName', 'companyNumber', 'newCompanyName', 'branchName', 'deliverBranchName',
+        'carName', 'carCategory', 'plateNumber', 'startDate', 'startTime', 'endDate', 'endTime',
+        'extendedUntilDate', 'extendedUntilTime', 'pickupTypeAr', 'returnTypeAr',
+        'paymentMethod', 'paymentStatus', 'daysCount', 'extendedDaysCount', 'totalDaysCount',
+        'extensionsCount', 'baseAmount', 'extensionsAmount', 'totalAmount',
+        'priority', 'internalStatus', 'lastUpdateText'
+      ];
+      if (baseSnap) {
+        const clientDirtyFields = trackFields.filter((f) => payload[f] !== undefined && !valuesEqualForOcc(payload[f], baseSnap[f]));
+        const overlapping = clientDirtyFields.filter((f) => !valuesEqualForOcc(existing[f], baseSnap[f]));
+        if (overlapping.length > 0) {
+          const redactedServer = redactReservationForUser(existing, session.user);
+          await recordOccConflictActivity(
+            executor,
+            session.user,
+            'Reservation',
+            existing.id,
+            existing.reservationNumber,
+            overlapping,
+            staleCheckDet.exp,
+            str(existing.updatedAt)
+          );
+          throw new OptimisticConflictError(
+            `CONFLICT_STALE_DATA: تعارض تعديل متزامن في الحقول (${overlapping.join('، ')}). تم تحديث البيانات من الخادم.`,
+            {
+              entityType: 'Reservation',
+              entityId: existing.id,
+              reservationNumber: existing.reservationNumber,
+              expectedUpdatedAt: staleCheckDet.exp,
+              serverUpdatedAt: str(existing.updatedAt),
+              conflictingFields: overlapping,
+              serverRecord: redactedServer
+            }
+          );
+        }
+        // Safe non-conflicting field merge: apply ONLY fields actually edited by this user onto latest server record
+        const mergedPatch: Record<string, any> = { reservationId: resId };
+        for (const df of clientDirtyFields) mergedPatch[df] = payload[df];
+        effectivePayload = mergedPatch;
+      } else {
+        const redactedServer = redactReservationForUser(existing, session.user);
+        await recordOccConflictActivity(
+          executor,
+          session.user,
+          'Reservation',
+          existing.id,
+          existing.reservationNumber,
+          ['details'],
+          staleCheckDet.exp,
+          str(existing.updatedAt)
+        );
+        throw new OptimisticConflictError(
+          'CONFLICT_STALE_DATA: تم تعديل هذا الحجز بواسطة مستخدم آخر. تم تحديث البيانات، يرجى المراجعة وإعادة المحاولة.',
+          {
+            entityType: 'Reservation',
+            entityId: existing.id,
+            reservationNumber: existing.reservationNumber,
+            expectedUpdatedAt: staleCheckDet.exp,
+            serverUpdatedAt: str(existing.updatedAt),
+            conflictingFields: ['details'],
+            serverRecord: redactedServer
+          }
+        );
+      }
+    }
 
-    const nextStatus = payload.internalStatus !== undefined ? str(payload.internalStatus) : existing.internalStatus;
-    if (payload.internalStatus !== undefined && nextStatus !== existing.internalStatus) {
+    const nextStatus = effectivePayload.internalStatus !== undefined ? str(effectivePayload.internalStatus) : existing.internalStatus;
+    if (effectivePayload.internalStatus !== undefined && nextStatus !== existing.internalStatus) {
       if (!crmCore.isValidWorkflowStatus(nextStatus)) {
         throw new Error('VALIDATION_ERROR: الحالة المحددة غير معتمدة.');
       }
@@ -2452,20 +2637,20 @@ export async function updateReservationDetails(
         changedAt: nowIso,
         changedById: session.user.id,
         changedByName: session.user.name,
-        note: payload.lastUpdateText !== undefined ? str(payload.lastUpdateText) : 'تحديث الحالة من المشرف / الإدارة'
+        note: effectivePayload.lastUpdateText !== undefined ? str(effectivePayload.lastUpdateText) : 'تحديث الحالة من المشرف / الإدارة'
       });
     }
 
-    const nextDaysCount = payload.daysCount !== undefined ? Math.max(0, Math.round(num(payload.daysCount, existing.daysCount))) : existing.daysCount;
-    const nextExtDaysCount = payload.extendedDaysCount !== undefined ? Math.max(0, Math.round(num(payload.extendedDaysCount, existing.extendedDaysCount))) : existing.extendedDaysCount;
-    const nextTotalDaysCount = payload.totalDaysCount !== undefined
-      ? Math.max(0, Math.round(num(payload.totalDaysCount, nextDaysCount + nextExtDaysCount)))
+    const nextDaysCount = effectivePayload.daysCount !== undefined ? Math.max(0, Math.round(num(effectivePayload.daysCount, existing.daysCount))) : existing.daysCount;
+    const nextExtDaysCount = effectivePayload.extendedDaysCount !== undefined ? Math.max(0, Math.round(num(effectivePayload.extendedDaysCount, existing.extendedDaysCount))) : existing.extendedDaysCount;
+    const nextTotalDaysCount = effectivePayload.totalDaysCount !== undefined
+      ? Math.max(0, Math.round(num(effectivePayload.totalDaysCount, nextDaysCount + nextExtDaysCount)))
       : (nextDaysCount + nextExtDaysCount);
-    const nextExtCount = payload.extensionsCount !== undefined ? Math.max(0, Math.round(num(payload.extensionsCount, existing.extensionsCount))) : existing.extensionsCount;
-    const nextBaseAmount = payload.baseAmount !== undefined ? num(payload.baseAmount, existing.baseAmount) : existing.baseAmount;
-    const nextExtAmount = payload.extensionsAmount !== undefined ? num(payload.extensionsAmount, existing.extensionsAmount) : existing.extensionsAmount;
-    const nextTotalAmount = payload.totalAmount !== undefined
-      ? num(payload.totalAmount, Number((nextBaseAmount + nextExtAmount).toFixed(2)))
+    const nextExtCount = effectivePayload.extensionsCount !== undefined ? Math.max(0, Math.round(num(effectivePayload.extensionsCount, existing.extensionsCount))) : existing.extensionsCount;
+    const nextBaseAmount = effectivePayload.baseAmount !== undefined ? num(effectivePayload.baseAmount, existing.baseAmount) : existing.baseAmount;
+    const nextExtAmount = effectivePayload.extensionsAmount !== undefined ? num(effectivePayload.extensionsAmount, existing.extensionsAmount) : existing.extensionsAmount;
+    const nextTotalAmount = effectivePayload.totalAmount !== undefined
+      ? num(effectivePayload.totalAmount, Number((nextBaseAmount + nextExtAmount).toFixed(2)))
       : existing.totalAmount;
 
     const existingLifecycle = crmCore.getReservationLifecycleKind(existing);
@@ -2474,30 +2659,30 @@ export async function updateReservationDetails(
 
     const nextObj: Record<string, any> = {
       ...existing,
-      customerName: payload.customerName !== undefined ? str(payload.customerName) : existing.customerName,
-      customerPhone: payload.customerPhone !== undefined ? str(payload.customerPhone) : existing.customerPhone,
-      customerEmail: payload.customerEmail !== undefined ? str(payload.customerEmail) : existing.customerEmail,
-      customerIdNumber: (payload.customerIdNumber !== undefined && crmCore.canUserViewCustomerId(session.user))
-        ? str(payload.customerIdNumber)
+      customerName: effectivePayload.customerName !== undefined ? str(effectivePayload.customerName) : existing.customerName,
+      customerPhone: effectivePayload.customerPhone !== undefined ? str(effectivePayload.customerPhone) : existing.customerPhone,
+      customerEmail: effectivePayload.customerEmail !== undefined ? str(effectivePayload.customerEmail) : existing.customerEmail,
+      customerIdNumber: (effectivePayload.customerIdNumber !== undefined && crmCore.canUserViewCustomerId(session.user))
+        ? str(effectivePayload.customerIdNumber)
         : existing.customerIdNumber,
-      companyName: payload.companyName !== undefined ? str(payload.companyName) : existing.companyName,
-      companyNumber: payload.companyNumber !== undefined ? str(payload.companyNumber) : existing.companyNumber,
-      newCompanyName: payload.newCompanyName !== undefined ? str(payload.newCompanyName) : existing.newCompanyName,
-      branchName: payload.branchName !== undefined ? str(payload.branchName) : existing.branchName,
-      deliverBranchName: payload.deliverBranchName !== undefined ? str(payload.deliverBranchName) : existing.deliverBranchName,
-      carName: payload.carName !== undefined ? str(payload.carName) : existing.carName,
-      carCategory: payload.carCategory !== undefined ? str(payload.carCategory) : existing.carCategory,
-      plateNumber: payload.plateNumber !== undefined ? str(payload.plateNumber) : existing.plateNumber,
-      startDate: payload.startDate !== undefined ? str(payload.startDate) : existing.startDate,
-      startTime: payload.startTime !== undefined ? str(payload.startTime) : existing.startTime,
-      endDate: payload.endDate !== undefined ? str(payload.endDate) : existing.endDate,
-      endTime: payload.endTime !== undefined ? str(payload.endTime) : existing.endTime,
-      extendedUntilDate: payload.extendedUntilDate !== undefined ? str(payload.extendedUntilDate) : existing.extendedUntilDate,
-      extendedUntilTime: payload.extendedUntilTime !== undefined ? str(payload.extendedUntilTime) : existing.extendedUntilTime,
-      pickupTypeAr: payload.pickupTypeAr !== undefined ? str(payload.pickupTypeAr) : existing.pickupTypeAr,
-      returnTypeAr: payload.returnTypeAr !== undefined ? str(payload.returnTypeAr) : existing.returnTypeAr,
-      paymentMethod: payload.paymentMethod !== undefined ? str(payload.paymentMethod) : existing.paymentMethod,
-      paymentStatus: payload.paymentStatus !== undefined ? str(payload.paymentStatus) : existing.paymentStatus,
+      companyName: effectivePayload.companyName !== undefined ? str(effectivePayload.companyName) : existing.companyName,
+      companyNumber: effectivePayload.companyNumber !== undefined ? str(effectivePayload.companyNumber) : existing.companyNumber,
+      newCompanyName: effectivePayload.newCompanyName !== undefined ? str(effectivePayload.newCompanyName) : existing.newCompanyName,
+      branchName: effectivePayload.branchName !== undefined ? str(effectivePayload.branchName) : existing.branchName,
+      deliverBranchName: effectivePayload.deliverBranchName !== undefined ? str(effectivePayload.deliverBranchName) : existing.deliverBranchName,
+      carName: effectivePayload.carName !== undefined ? str(effectivePayload.carName) : existing.carName,
+      carCategory: effectivePayload.carCategory !== undefined ? str(effectivePayload.carCategory) : existing.carCategory,
+      plateNumber: effectivePayload.plateNumber !== undefined ? str(effectivePayload.plateNumber) : existing.plateNumber,
+      startDate: effectivePayload.startDate !== undefined ? str(effectivePayload.startDate) : existing.startDate,
+      startTime: effectivePayload.startTime !== undefined ? str(effectivePayload.startTime) : existing.startTime,
+      endDate: effectivePayload.endDate !== undefined ? str(effectivePayload.endDate) : existing.endDate,
+      endTime: effectivePayload.endTime !== undefined ? str(effectivePayload.endTime) : existing.endTime,
+      extendedUntilDate: effectivePayload.extendedUntilDate !== undefined ? str(effectivePayload.extendedUntilDate) : existing.extendedUntilDate,
+      extendedUntilTime: effectivePayload.extendedUntilTime !== undefined ? str(effectivePayload.extendedUntilTime) : existing.extendedUntilTime,
+      pickupTypeAr: effectivePayload.pickupTypeAr !== undefined ? str(effectivePayload.pickupTypeAr) : existing.pickupTypeAr,
+      returnTypeAr: effectivePayload.returnTypeAr !== undefined ? str(effectivePayload.returnTypeAr) : existing.returnTypeAr,
+      paymentMethod: effectivePayload.paymentMethod !== undefined ? str(effectivePayload.paymentMethod) : existing.paymentMethod,
+      paymentStatus: effectivePayload.paymentStatus !== undefined ? str(effectivePayload.paymentStatus) : existing.paymentStatus,
       daysCount: nextDaysCount,
       extendedDaysCount: nextExtDaysCount,
       totalDaysCount: nextTotalDaysCount,
@@ -2506,19 +2691,19 @@ export async function updateReservationDetails(
       extensionsAmount: nextExtAmount,
       totalAmount: nextTotalAmount,
       hasExtensions: Boolean(nextExtCount > 0 || nextExtDaysCount > 0 || existing.hasExtensions),
-      priority: payload.priority !== undefined ? str(payload.priority) : existing.priority,
+      priority: effectivePayload.priority !== undefined ? str(effectivePayload.priority) : existing.priority,
       internalStatus: nextStatus,
-      rejectionReason: payload.rejectionReason !== undefined ? str(payload.rejectionReason) : existing.rejectionReason,
-      carStatusAtRequest: payload.carStatusAtRequest !== undefined ? str(payload.carStatusAtRequest) : existing.carStatusAtRequest,
-      refundAmount: payload.refundAmount !== undefined ? num(payload.refundAmount, 0) : num(existing.refundAmount, 0),
+      rejectionReason: effectivePayload.rejectionReason !== undefined ? str(effectivePayload.rejectionReason) : existing.rejectionReason,
+      carStatusAtRequest: effectivePayload.carStatusAtRequest !== undefined ? str(effectivePayload.carStatusAtRequest) : existing.carStatusAtRequest,
+      refundAmount: effectivePayload.refundAmount !== undefined ? num(effectivePayload.refundAmount, 0) : num(existing.refundAmount, 0),
       rejectedById: isRejTarget ? (str(existing.rejectedById) || session.user.id) : '',
       rejectedByName: isRejTarget ? (str(existing.rejectedByName) || session.user.name) : '',
       rejectedAt: isRejTarget ? (str(existing.rejectedAt) || nowIso) : '',
-      cancellationReason: payload.cancellationReason !== undefined ? str(payload.cancellationReason) : existing.cancellationReason,
+      cancellationReason: effectivePayload.cancellationReason !== undefined ? str(effectivePayload.cancellationReason) : existing.cancellationReason,
       cancelledById: isCanTarget ? (str(existing.cancelledById) || session.user.id) : '',
       cancelledByName: isCanTarget ? (str(existing.cancelledByName) || session.user.name) : '',
       cancelledAt: isCanTarget ? (str(existing.cancelledAt) || nowIso) : '',
-      lastUpdateText: payload.lastUpdateText !== undefined ? str(payload.lastUpdateText) : `تعديل بيانات الحجز بواسطة ${session.user.name}`,
+      lastUpdateText: effectivePayload.lastUpdateText !== undefined ? str(effectivePayload.lastUpdateText) : `تعديل بيانات الحجز بواسطة ${session.user.name}`,
       lastUpdatedById: session.user.id,
       lastUpdatedByName: session.user.name,
       lastUpdatedAt: nowIso,
@@ -2611,7 +2796,7 @@ export async function updateReservationDetails(
     ]);
     await upsertCustomersFromReservationsTx(tx, [nextObj], {
       source: 'manual_res_edit',
-      overwriteProfileFields: Boolean(payload.customerName !== undefined || payload.customerPhone !== undefined || payload.customerEmail !== undefined || payload.customerIdNumber !== undefined)
+      overwriteProfileFields: Boolean(effectivePayload.customerName !== undefined || effectivePayload.customerPhone !== undefined || effectivePayload.customerEmail !== undefined || effectivePayload.customerIdNumber !== undefined)
     });
 
     await logActivity(tx, session.user, 'تعديل بيانات حجز', 'Reservation', existing.reservationNumber, 'تعديل تفاصيل الحجز بواسطة المشرف / الإدارة', diffs);
@@ -2640,7 +2825,39 @@ export async function saveReservationPinnedNote(
     const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
     if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
     const existing = mapReservationRowToClient(resQuery.rows[0], false);
-    assertOptimisticLock(existing.updatedAt, payload.expectedUpdatedAt);
+    const stalePin = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt);
+    if (stalePin.stale) {
+      const pinCurMs = Date.parse(str(existing.pinnedNoteUpdatedAt));
+      const basePin = payload.basePinnedNote !== undefined ? str(payload.basePinnedNote) : null;
+      const pinConflicted = basePin !== null
+        ? basePin !== str(existing.pinnedNote)
+        : (!isNaN(pinCurMs) && pinCurMs - stalePin.expMs > 1000 && str(existing.pinnedNote) !== note);
+      if (pinConflicted) {
+        const redactedServer = redactReservationForUser(existing, session.user);
+        await recordOccConflictActivity(
+          executor,
+          session.user,
+          'Reservation',
+          existing.id,
+          existing.reservationNumber,
+          ['pinnedNote'],
+          stalePin.exp,
+          str(existing.updatedAt)
+        );
+        throw new OptimisticConflictError(
+          'CONFLICT_STALE_DATA: تم تعديل الملاحظة المثبتة بواسطة مستخدم آخر. تم تحديث البيانات من الخادم.',
+          {
+            entityType: 'Reservation',
+            entityId: existing.id,
+            reservationNumber: existing.reservationNumber,
+            expectedUpdatedAt: stalePin.exp,
+            serverUpdatedAt: str(existing.updatedAt),
+            conflictingFields: ['pinnedNote'],
+            serverRecord: redactedServer
+          }
+        );
+      }
+    }
 
     const nowIso = new Date().toISOString();
     const byId = note ? session.user.id : '';
@@ -3550,17 +3767,58 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
       const pRes = await tx.query(`SELECT * FROM problems WHERE id = $1 FOR UPDATE`, [problemId]);
       if (!pRes.rows[0]) throw new Error('NOT_FOUND: المشكلة غير موجودة.');
       const existing = formatProblemRow(pRes.rows[0]);
-      assertOptimisticLock(existing.updatedAt, payload.expectedUpdatedAt);
+      const stalePrb = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt);
+      let effPrbPayload = payload;
+      if (stalePrb.stale) {
+        const basePrb = payload.baseSnapshot && typeof payload.baseSnapshot === 'object' ? payload.baseSnapshot : null;
+        const prbFields = ['status', 'priority', 'description', 'customerName', 'assignedEmployeeIds'];
+        if (basePrb) {
+          const prbDirty = prbFields.filter((f) => payload[f] !== undefined && !valuesEqualForOcc(payload[f], basePrb[f]));
+          const prbOverlap = prbDirty.filter((f) => !valuesEqualForOcc(existing[f], basePrb[f]));
+          if (prbOverlap.length > 0) {
+            await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, prbOverlap, stalePrb.exp, str(existing.updatedAt));
+            throw new OptimisticConflictError(
+              `CONFLICT_STALE_DATA: تم تعديل التذكرة بواسطة مستخدم آخر في (${prbOverlap.join('، ')}).`,
+              {
+                entityType: 'Problem',
+                entityId: problemId,
+                problemNumber: existing.problemNumber,
+                expectedUpdatedAt: stalePrb.exp,
+                serverUpdatedAt: str(existing.updatedAt),
+                conflictingFields: prbOverlap,
+                serverRecord: existing
+              }
+            );
+          }
+          const mergedPrb: Record<string, any> = { problemId, note: payload.note };
+          for (const df of prbDirty) mergedPrb[df] = payload[df];
+          effPrbPayload = mergedPrb;
+        } else {
+          await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, ['status'], stalePrb.exp, str(existing.updatedAt));
+          throw new OptimisticConflictError(
+            'CONFLICT_STALE_DATA: تم تعديل هذه التذكرة بواسطة مستخدم آخر. تم تحديث البيانات، يرجى المراجعة وإعادة المحاولة.',
+            {
+              entityType: 'Problem',
+              entityId: problemId,
+              problemNumber: existing.problemNumber,
+              expectedUpdatedAt: stalePrb.exp,
+              serverUpdatedAt: str(existing.updatedAt),
+              conflictingFields: ['status'],
+              serverRecord: existing
+            }
+          );
+        }
+      }
 
-      const nextStatus = payload.status !== undefined ? str(payload.status) : existing.status;
-      const nextPrio = payload.priority !== undefined ? str(payload.priority) : existing.priority;
-      const nextDesc = payload.description !== undefined && str(payload.description) ? str(payload.description) : existing.description;
-      const nextCust = payload.customerName !== undefined && str(payload.customerName) ? str(payload.customerName) : existing.customerName;
+      const nextStatus = effPrbPayload.status !== undefined ? str(effPrbPayload.status) : existing.status;
+      const nextPrio = effPrbPayload.priority !== undefined ? str(effPrbPayload.priority) : existing.priority;
+      const nextDesc = effPrbPayload.description !== undefined && str(effPrbPayload.description) ? str(effPrbPayload.description) : existing.description;
+      const nextCust = effPrbPayload.customerName !== undefined && str(effPrbPayload.customerName) ? str(effPrbPayload.customerName) : existing.customerName;
 
       let nextEmpIds = existing.assignedEmployeeIds;
       let nextEmpNames = existing.assignedEmployeeNames;
-      if (Array.isArray(payload.assignedEmployeeIds)) {
-        nextEmpIds = payload.assignedEmployeeIds.map((x: any) => str(x)).filter(Boolean);
+      if (Array.isArray(effPrbPayload.assignedEmployeeIds)) {
+        nextEmpIds = effPrbPayload.assignedEmployeeIds.map((x: any) => str(x)).filter(Boolean);
         const empRes = await tx.query(`SELECT id, name FROM employees WHERE id = ANY($1::text[])`, [nextEmpIds]);
         const eMap = new Map(empRes.rows.map((e) => [str(e.id), str(e.name)]));
         nextEmpNames = nextEmpIds.map((id: string) => eMap.get(id) || id);
@@ -3696,7 +3954,22 @@ export async function deleteProblem(executor: DbExecutor, session: AuthSession, 
       const pRes = await tx.query(`SELECT * FROM problems WHERE id = $1 FOR UPDATE`, [problemId]);
       if (!pRes.rows[0]) throw new Error('NOT_FOUND: المشكلة غير موجودة.');
       const existing = formatProblemRow(pRes.rows[0]);
-      assertOptimisticLock(existing.updatedAt, payload.expectedUpdatedAt);
+      const staleDelPrb = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt);
+      if (staleDelPrb.stale) {
+        await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, ['status', 'description'], staleDelPrb.exp, str(existing.updatedAt));
+        throw new OptimisticConflictError(
+          'CONFLICT_STALE_DATA: تم تعديل هذه التذكرة بواسطة مستخدم آخر قبل الحذف. تم تحديث البيانات، يرجى المراجعة.',
+          {
+            entityType: 'Problem',
+            entityId: problemId,
+            problemNumber: existing.problemNumber,
+            expectedUpdatedAt: staleDelPrb.exp,
+            serverUpdatedAt: str(existing.updatedAt),
+            conflictingFields: ['status', 'description'],
+            serverRecord: existing
+          }
+        );
+      }
 
       await runTxOptional(
         tx,
@@ -5948,7 +6221,25 @@ export async function saveApiToken(executor: DbExecutor, session: AuthSession, p
     connection = await testRentalGateConnection(executor, session).catch(() => null);
   }
 
-  invalidateScopes(executor, ['settings']);
+  await executor.query(
+    `UPDATE sync_worker_state
+     SET status = CASE WHEN auto_sync_enabled THEN 'running' ELSE 'stopped' END,
+         consecutive_errors = 0,
+         last_error = '',
+         next_run_at = CASE WHEN auto_sync_enabled THEN NOW() + INTERVAL '5 seconds' ELSE NULL END,
+         updated_at = NOW()
+     WHERE id = 'primary'`
+  ).catch(() => undefined);
+  await executor.query(
+    `UPDATE sync_checkpoints
+     SET last_status = CASE WHEN last_status = 'auth_error' THEN 'idle' ELSE last_status END,
+         last_error = CASE WHEN last_error ~* '401|403|UNAUTHORIZED|FORBIDDEN|Token has expired' THEN '' ELSE last_error END,
+         meta = COALESCE(meta, '{}'::jsonb) - 'authBlocked' - 'authBlockedTokenHash' - 'authBlockedStatus' - 'authBlockedAt' - 'authBlockedMessage' - 'lastBlockedAttemptAt',
+         updated_at = NOW()
+     WHERE source = 'rental_gate_direct'`
+  ).catch(() => undefined);
+
+  invalidateScopes(executor, ['settings', 'sync']);
   await logActivity(executor, session.user, 'تحديث توكن Rental Gate', 'Settings', 'RG_TOKEN', 'تم تشفير التوكن وحفظه بأمان في قاعدة البيانات السحابية للربط التلقائي');
   return { saved: true, hasRgToken: true, hasDirectToken: true, connection };
 }
@@ -9188,19 +9479,59 @@ export async function updateCustomerNote(
     const cur = q.rows[0];
     if (!cur) throw new Error('NOT_FOUND: الملاحظة غير موجودة.');
 
-    assertOptimisticLock(cur.updated_at instanceof Date ? cur.updated_at.toISOString() : str(cur.updated_at), payload.expectedUpdatedAt);
-
+    const curUpdIso = cur.updated_at instanceof Date ? cur.updated_at.toISOString() : str(cur.updated_at);
     const existingObj = formatCustomerNoteRow(cur);
+    const staleNote = isTimestampStale(curUpdIso, payload.expectedUpdatedAt);
+    let effNotePayload = payload;
+    if (staleNote.stale) {
+      const baseNote = payload.baseSnapshot && typeof payload.baseSnapshot === 'object' ? payload.baseSnapshot : null;
+      const noteFields = ['title', 'content', 'noteType', 'statusId', 'isInternal'];
+      if (baseNote) {
+        const noteDirty = noteFields.filter((f) => payload[f] !== undefined && !valuesEqualForOcc(payload[f], baseNote[f]));
+        const noteOverlap = noteDirty.filter((f) => !valuesEqualForOcc(existingObj[f], baseNote[f]));
+        if (noteOverlap.length > 0) {
+          await recordOccConflictActivity(executor, session.user, 'CustomerNote', noteId, existingObj.title || noteId, noteOverlap, staleNote.exp, curUpdIso);
+          throw new OptimisticConflictError(
+            `CONFLICT_STALE_DATA: تم تعديل الملاحظة بواسطة مستخدم آخر في (${noteOverlap.join('، ')}).`,
+            {
+              entityType: 'CustomerNote',
+              entityId: noteId,
+              expectedUpdatedAt: staleNote.exp,
+              serverUpdatedAt: curUpdIso,
+              conflictingFields: noteOverlap,
+              serverRecord: existingObj
+            }
+          );
+        }
+        const mergedNote: Record<string, any> = { noteId };
+        for (const df of noteDirty) mergedNote[df] = payload[df];
+        effNotePayload = mergedNote;
+      } else {
+        await recordOccConflictActivity(executor, session.user, 'CustomerNote', noteId, existingObj.title || noteId, ['content'], staleNote.exp, curUpdIso);
+        throw new OptimisticConflictError(
+          'CONFLICT_STALE_DATA: تم تعديل الملاحظة بواسطة مستخدم آخر. تم تحديث البيانات، يرجى المراجعة وإعادة المحاولة.',
+          {
+            entityType: 'CustomerNote',
+            entityId: noteId,
+            expectedUpdatedAt: staleNote.exp,
+            serverUpdatedAt: curUpdIso,
+            conflictingFields: ['content'],
+            serverRecord: existingObj
+          }
+        );
+      }
+    }
+
     assertCustomerNoteButtonAllowed(config, 'edit_note', session.user, existingObj);
 
     const nextPayload = {
-      ...payload,
-      title: payload.title !== undefined ? payload.title : existingObj.title,
-      content: payload.content !== undefined ? payload.content : existingObj.content,
-      noteType: payload.noteType !== undefined ? payload.noteType : existingObj.noteType,
-      isInternal: payload.isInternal !== undefined ? payload.isInternal : existingObj.isInternal,
-      reservationId: payload.reservationId !== undefined ? payload.reservationId : existingObj.reservationId,
-      statusId: payload.statusId !== undefined ? payload.statusId : existingObj.statusId
+      ...effNotePayload,
+      title: effNotePayload.title !== undefined ? effNotePayload.title : existingObj.title,
+      content: effNotePayload.content !== undefined ? effNotePayload.content : existingObj.content,
+      noteType: effNotePayload.noteType !== undefined ? effNotePayload.noteType : existingObj.noteType,
+      isInternal: effNotePayload.isInternal !== undefined ? effNotePayload.isInternal : existingObj.isInternal,
+      reservationId: effNotePayload.reservationId !== undefined ? effNotePayload.reservationId : existingObj.reservationId,
+      statusId: effNotePayload.statusId !== undefined ? effNotePayload.statusId : existingObj.statusId
     };
     const mergedStatuses = statuses.map((s) =>
       s.id === existingObj.statusId && !payload.statusId ? { ...s, isActive: true } : s
@@ -9756,6 +10087,14 @@ export async function resumeAutoSync(
            updated_at = NOW()
        WHERE id = 'primary'`,
       [cfg.intervalSeconds, cfg.value, cfg.unit, nextRunAt]
+    ).catch(() => undefined);
+    await tx.query(
+      `UPDATE sync_checkpoints
+       SET last_status = CASE WHEN last_status = 'auth_error' THEN 'idle' ELSE last_status END,
+           last_error = CASE WHEN last_status = 'auth_error' THEN '' ELSE last_error END,
+           meta = COALESCE(meta, '{}'::jsonb) - 'authBlocked' - 'authBlockedTokenHash' - 'authBlockedStatus' - 'authBlockedAt' - 'authBlockedMessage' - 'lastBlockedAttemptAt',
+           updated_at = NOW()
+       WHERE source = 'rental_gate_direct'`
     ).catch(() => undefined);
     await logActivity(tx, session.user, 'استئناف المزامنة التلقائية', 'Settings', 'auto_sync', `تم استئناف الجدولة كل ${cfg.intervalSeconds} ثانية بواسطة ${session.user.name}`);
   });

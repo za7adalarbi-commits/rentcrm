@@ -623,7 +623,7 @@ export async function dispatchCrmRequest(
     return {
       success: false,
       message: msg,
-      data: null,
+      data: (err && typeof err === 'object' && err.conflictDetails) ? err.conflictDetails : null,
       error: errorCode
     };
   }

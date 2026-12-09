@@ -1310,7 +1310,7 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
   };
 }
 
-async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: boolean) {
+async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: boolean, fetchFn?: typeof fetch) {
   const queryErrors: Array<{ step: string; message: string }> = [];
   const capDi = async <T = any>(step: string, fn: () => Promise<{ rows: T[] }>, fallbackRows: T[] = []) => {
     try {
@@ -1467,7 +1467,7 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
       const rgSnap = await fetchRentalGateSnapshotReadOnly(executor, {
         scopes: ['reservations', 'extensions', 'cancelled', 'company_changes'],
         maxPages: 80
-      });
+      }, fetchFn);
       const neonResQ = await executor.query(
         `SELECT id, source_reservation_id, reservation_number, reference_number, internal_status, original_status_code, original_status_ar,
                 is_source_cancelled, is_source_rejected, customer_name, customer_phone, start_date, end_date, car_name, company_name, extensions_count
@@ -3128,11 +3128,11 @@ export async function runDatabaseHealthCenterScan(
   if (scope === 'all' || scope === 'schema_integrity') {
     sections.schema_integrity = await collectSchemaIntegrity(executor);
   }
+  const fetchFn = typeof payload.fetchFn === 'function' ? payload.fetchFn : undefined;
   if (scope === 'all' || scope === 'data_integrity') {
-    sections.data_integrity = await collectDataIntegritySection(executor, compareWithRg);
+    sections.data_integrity = await collectDataIntegritySection(executor, compareWithRg, fetchFn);
   }
   if (scope === 'all' || scope === 'sync_health') {
-    const fetchFn = typeof payload.fetchFn === 'function' ? payload.fetchFn : undefined;
     sections.sync_health = await collectSyncHealth(executor, { testLiveConnections, fetchFn });
   }
 
