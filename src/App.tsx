@@ -21,37 +21,6 @@ function readDocumentPrefs(): { lang: SyncLang; isDark: boolean } {
   return { lang, isDark };
 }
 
-function RefreshIcon({ className }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
-      <path d="M21 3v5h-5" />
-      <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
-      <path d="M8 16H3v5" />
-    </svg>
-  );
-}
-
-function ShieldCheckIcon({ className }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
-      <path d="m9 12 2 2 4-4" />
-    </svg>
-  );
-}
-
-function EyeOffIcon({ className }: { className?: string }) {
-  return (
-    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" />
-      <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" />
-      <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" />
-      <path d="m2 2 20 20" />
-    </svg>
-  );
-}
-
 export function GlobalLoadingOverlay() {
   const [state, dispatch] = useReducer(
     reduceSyncOverlayState,
@@ -137,19 +106,13 @@ export function GlobalLoadingOverlay() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [visible]);
 
+  if (!visible || !primaryTask) return null;
+
   const lang = prefs.lang;
   const isEn = lang === 'en';
-  const copy = primaryTask
-    ? getSyncActionCopy(primaryTask.action, lang)
-    : getSyncActionCopy('', lang);
-  const elapsedLabel = primaryTask
-    ? formatElapsedSeconds(earliestStartedAt, nowMs, lang)
-    : '';
+  const copy = getSyncActionCopy(primaryTask.action, lang);
+  const elapsedLabel = formatElapsedSeconds(earliestStartedAt, nowMs, lang);
   const extraCount = Math.max(0, state.activeTasks.length - 1);
-
-  if (!visible || !primaryTask) {
-    return null;
-  }
 
   return (
     <div
@@ -159,16 +122,30 @@ export function GlobalLoadingOverlay() {
       aria-live="polite"
       aria-busy="true"
       dir={isEn ? 'ltr' : 'rtl'}
-      className="rg-sync-backdrop fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm dark:bg-black/75"
+      className="rg-sync-backdrop-enter fixed inset-0 z-[9999] flex items-center justify-center bg-black/55 p-4 backdrop-blur-md dark:bg-black/75"
     >
-      <div className="rg-sync-card relative w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
-        {/* Top accent bar */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#D91F2B] via-[#ff4b57] to-[#D91F2B]" />
+      <div className="rg-sync-overlay-surface rg-sync-card-enter relative w-full max-w-md overflow-hidden rounded-[22px] border p-6">
+        {/* Top Burgundy accent bar */}
+        <div className="pointer-events-none absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#8E1736] via-[#B81D46] to-[#580A1F]" />
 
         <div className="flex items-start gap-4">
-          {/* Brand Royal Red spinner emblem */}
-          <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[#D91F2B]/10 text-[#D91F2B] dark:bg-[#D91F2B]/20">
-            <RefreshIcon className="h-6 w-6 animate-spin" />
+          {/* Brand Burgundy spinner emblem */}
+          <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[#8E1736]/10 text-[#8E1736] dark:bg-[#C81E4C]/20 dark:text-[#FB7185]">
+            <svg
+              className="h-5 w-5 animate-spin"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
             <span className="sr-only">
               {isEn ? 'Synchronizing' : 'جاري المزامنة'}
             </span>
@@ -176,48 +153,60 @@ export function GlobalLoadingOverlay() {
 
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-[#D91F2B] uppercase">
-                <ShieldCheckIcon className="h-3.5 w-3.5" />
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-[#8E1736] uppercase dark:text-[#FB7185]">
+                <svg
+                  className="h-3.5 w-3.5"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" />
+                  <path d="m9 12 2 2 4-4" />
+                </svg>
                 {isEn ? 'Rental Gate Sync' : 'مزامنة النظام الفورية'}
               </span>
               {elapsedLabel ? (
                 <span
                   data-testid="global-sync-elapsed"
-                  className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs font-semibold text-slate-600 dark:bg-zinc-800 dark:text-zinc-300"
+                  className="rg-sync-overlay-chip rounded-md px-2 py-0.5 text-xs font-semibold"
                 >
                   {elapsedLabel}
                 </span>
               ) : null}
             </div>
 
-            <h2 className="mt-1.5 text-base font-bold leading-snug text-slate-900 dark:text-white">
+            <h2 className="mt-1.5 text-base font-bold leading-snug">
               {copy.title}
             </h2>
-            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
+            <p className="rg-sync-overlay-sub mt-1 text-xs leading-relaxed">
               {copy.subtitle}
             </p>
           </div>
         </div>
 
         {/* Subtle animated progress track */}
-        <div className="mt-5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-zinc-800">
+        <div className="mt-5 h-1.5 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
           <div
-            className={`h-full w-2/5 rounded-full bg-[#D91F2B] ${
+            className={`h-full w-2/5 rounded-full bg-[#8E1736] dark:bg-[#C81E4C] ${
               isEn ? 'rg-sync-bar-ltr' : 'rg-sync-bar-rtl'
             }`}
           />
         </div>
 
         <div className="mt-4 flex items-center justify-between gap-3">
-          <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">
+          <div className="rg-sync-overlay-muted text-xs font-medium">
             {primaryTask.total ? (
-              <span>
+              <span className="tabular-nums">
                 {isEn
                   ? `${primaryTask.total} pending operations`
                   : `${primaryTask.total} عمليات معلقة`}
               </span>
             ) : extraCount > 0 ? (
-              <span>
+              <span className="tabular-nums">
                 {isEn
                   ? `+${extraCount} active sync task(s)`
                   : `+${extraCount} مهام مزامنة نشطة`}
@@ -235,9 +224,23 @@ export function GlobalLoadingOverlay() {
             type="button"
             data-testid="global-sync-dismiss"
             onClick={() => dispatch({ type: 'dismiss', nowMs: Date.now() })}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-[#D91F2B]/30 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            className="rg-sync-overlay-dismiss inline-flex cursor-pointer items-center gap-1.5 rounded-[11px] px-3 py-1.5 text-xs font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#8E1736]"
           >
-            <EyeOffIcon className="h-3.5 w-3.5" />
+            <svg
+              className="h-3.5 w-3.5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+              <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
+              <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
+              <line x1="2" x2="22" y1="2" y2="22" />
+            </svg>
             <span>{isEn ? 'Run in background' : 'إخفاء في الخلفية'}</span>
           </button>
         </div>

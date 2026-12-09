@@ -4,22 +4,12 @@
 @source "../assets/js/**/*.js";
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
-/* Rental Gate Brand Utility Helpers */
+/* Rental Gate Brand Utility & Motion Layer */
 @layer base {
   html,
   body {
     font-family: 'IBM Plex Sans Arabic', 'Plus Jakarta Sans', 'Segoe UI', Tahoma, Arial, sans-serif;
   }
-}
-
-@keyframes rg-sync-fade-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-@keyframes rg-sync-card-in {
-  from { opacity: 0; transform: scale(0.97) translateY(4px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
 }
 
 @keyframes rg-sync-bar-ltr {
@@ -32,19 +22,74 @@
   100% { transform: translateX(-260%); }
 }
 
-.rg-sync-backdrop {
-  animation: rg-sync-fade-in 0.12s ease-out both;
-}
-
-.rg-sync-card {
-  animation: rg-sync-card-in 0.12s ease-out both;
-}
-
 .rg-sync-bar-ltr {
-  animation: rg-sync-bar-ltr 1.25s ease-in-out infinite;
+  animation: rg-sync-bar-ltr 1.25s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 .rg-sync-bar-rtl {
-  animation: rg-sync-bar-rtl 1.25s ease-in-out infinite;
+  animation: rg-sync-bar-rtl 1.25s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
+.rg-sync-overlay-surface {
+  background: var(--glass-l3, rgba(255, 255, 255, 0.94));
+  backdrop-filter: var(--glass-blur-heavy, blur(24px) saturate(170%));
+  -webkit-backdrop-filter: var(--glass-blur-heavy, blur(24px) saturate(170%));
+  border-color: var(--border-strong, rgba(41, 41, 41, 0.16));
+  color: var(--text-primary, #292929);
+  box-shadow: var(--glass-shadow-elevated, 0 24px 56px -14px rgba(41, 41, 41, 0.18)), var(--glass-highlight, inset 0 1px 0 rgba(255, 255, 255, 0.95));
+}
+
+.rg-sync-overlay-sub {
+  color: var(--text-secondary, #4B4B4B);
+}
+
+.rg-sync-overlay-muted {
+  color: var(--text-muted, #686868);
+}
+
+.rg-sync-overlay-chip {
+  background: var(--bg-surface-subtle, rgba(243, 244, 246, 0.9));
+  border: 1px solid var(--border-hairline, rgba(41, 41, 41, 0.09));
+  color: var(--text-secondary, #4B4B4B);
+  font-family: var(--font-mono, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.rg-sync-overlay-dismiss {
+  background: var(--bg-surface-subtle, rgba(243, 244, 246, 0.85));
+  border: 1px solid var(--border-strong, rgba(41, 41, 41, 0.16));
+  color: var(--text-primary, #292929);
+}
+
+.rg-sync-overlay-dismiss:hover {
+  background: var(--bg-hover, #ffffff);
+  border-color: var(--border-hover, rgba(142, 23, 54, 0.36));
+  color: var(--brand-primary, #8E1736);
+}
+
+@keyframes rg-sync-backdrop-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes rg-sync-card-pop {
+  from { opacity: 0; transform: translateY(8px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.rg-sync-backdrop-enter {
+  animation: rg-sync-backdrop-fade 0.14s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+}
+
+.rg-sync-card-enter {
+  animation: rg-sync-card-pop 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rg-sync-bar-ltr,
+  .rg-sync-bar-rtl,
+  .rg-sync-backdrop-enter,
+  .rg-sync-card-enter {
+    animation: none !important;
+  }
+}
