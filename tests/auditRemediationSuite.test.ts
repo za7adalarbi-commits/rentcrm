@@ -171,6 +171,8 @@ function createTargetedMockExecutor(): DbExecutor & { state: Record<string, any[
     }
     if (sql.startsWith('INSERT INTO activity_log')) {
       const hasChanges = sql.includes('changes');
+      const hasOpSource = sql.includes('operation_source');
+      const dateIdx = hasChanges ? (hasOpSource ? 10 : 9) : 8;
       state.activity_log.push({
         id: params[0],
         user_id: params[1],
@@ -178,8 +180,8 @@ function createTargetedMockExecutor(): DbExecutor & { state: Record<string, any[
         entity_type: params[5],
         entity_id: params[6],
         details: params[7],
-        log_date: hasChanges ? params[9] : params[8],
-        log_time: hasChanges ? params[10] : params[9]
+        log_date: params[dateIdx],
+        log_time: params[dateIdx + 1]
       });
       return { rows: [], rowCount: 1 };
     }

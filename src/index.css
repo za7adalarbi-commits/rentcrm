@@ -4,12 +4,36 @@
 @source "../assets/js/**/*.js";
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
+/* Unified Performance & Animation Design Tokens */
+:root {
+  --rg-dur-micro: 120ms;
+  --rg-dur-base: 220ms;
+  --rg-dur-panel: 300ms;
+  --rg-dur-ambient: 1800ms;
+  --rg-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --rg-ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --rg-focus-ring: 0 0 0 3px rgba(142, 23, 54, 0.24);
+}
+
+html[data-theme="dark"],
+html.dark {
+  --rg-focus-ring: 0 0 0 3px rgba(244, 63, 94, 0.32);
+}
+
 /* Rental Gate Brand Utility & Motion Layer */
 @layer base {
   html,
   body {
     font-family: 'IBM Plex Sans Arabic', 'Plus Jakarta Sans', 'Segoe UI', Tahoma, Arial, sans-serif;
   }
+}
+
+html[data-reduced-motion="true"] *,
+html[data-reduced-motion="true"] *::before,
+html[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
 }
 
 @keyframes rg-sync-bar-ltr {

@@ -1,0 +1,158 @@
+/*
+From Uiverse.io by _2944 - https://uiverse.io/_2944/weak-squid-36
+MIT License, Copyright (c) _2944 (Матвій Овчинніков)
+*/
+
+.wrapper {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  vertical-align: middle;
+}
+
+.switch {
+  --switch-w: 54px;
+  --switch-h: 28px;
+  --circle-s: 22px;
+  --circle-offset: 3px;
+  --active-bg: #10b981;
+  --active-glow: rgba(16, 185, 129, 0.45);
+  --inactive-bg: #ef4444;
+  --inactive-glow: rgba(239, 68, 68, 0.38);
+  --unavailable-bg: #64748b;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: var(--switch-w);
+  height: var(--switch-h);
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  background: transparent;
+  outline: none;
+  flex-shrink: 0;
+}
+
+.switch:focus-visible .slider {
+  box-shadow: var(--rg-focus-ring, 0 0 0 3px rgba(142, 23, 54, 0.26));
+}
+
+.slider {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--inactive-bg);
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.25),
+    0 0 12px var(--inactive-glow);
+  transition:
+    background var(--rg-dur-base, 220ms) ease,
+    box-shadow var(--rg-dur-base, 220ms) ease,
+    opacity var(--rg-dur-micro, 120ms) ease;
+}
+
+.sliderActive {
+  background: var(--active-bg);
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.18),
+    0 0 14px var(--active-glow);
+  animation: rgSwitchPulseActive 2.2s ease-in-out infinite;
+}
+
+.sliderUnavailable {
+  background: var(--unavailable-bg);
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.2);
+  opacity: 0.72;
+}
+
+.circle {
+  position: absolute;
+  top: var(--circle-offset);
+  left: var(--circle-offset);
+  width: var(--circle-s);
+  height: var(--circle-s);
+  border-radius: 50%;
+  background: #ffffff;
+  color: #dc2626;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  transform: translate3d(0, 0, 0) rotate(0deg);
+  transition:
+    transform var(--rg-dur-panel, 300ms) var(--rg-ease-spring, cubic-bezier(0.16, 1, 0.3, 1)),
+    color var(--rg-dur-base, 220ms) ease;
+}
+
+.circleActive {
+  color: #059669;
+  transform: translate3d(calc(var(--switch-w) - var(--circle-s) - var(--circle-offset) * 2), 0, 0) rotate(360deg);
+}
+
+.isRtl .circle {
+  left: auto;
+  right: var(--circle-offset);
+  transform: translate3d(0, 0, 0) rotate(0deg);
+}
+
+.isRtl .circleActive {
+  transform: translate3d(calc(-1 * (var(--switch-w) - var(--circle-s) - var(--circle-offset) * 2)), 0, 0) rotate(-360deg);
+}
+
+.switch:disabled {
+  cursor: not-allowed;
+}
+
+.spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid rgba(15, 23, 42, 0.22);
+  border-top-color: #0f172a;
+  animation: rgSwitchSpin 0.7s linear infinite;
+}
+
+.statusText {
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.textActive {
+  color: var(--status-success-text, #047857);
+}
+
+.textDisabled {
+  color: var(--status-danger-text, #b91c1c);
+}
+
+.textUnavailable {
+  color: var(--text-muted, #64748b);
+}
+
+@keyframes rgSwitchPulseActive {
+  0%, 100% {
+    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.18), 0 0 10px rgba(16, 185, 129, 0.35);
+  }
+  50% {
+    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.18), 0 0 18px rgba(16, 185, 129, 0.65);
+  }
+}
+
+@keyframes rgSwitchSpin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sliderActive,
+  .spinner {
+    animation: none !important;
+  }
+  .circle,
+  .slider {
+    transition: background 0.1s ease !important;
+  }
+}

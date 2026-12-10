@@ -127,6 +127,9 @@ test('1. SQL errors (42P18 / 42703) are attributed as SQL errors, NOT pg_pool co
       if (sql.includes('FROM error_logs') && sql.includes('total_24h')) {
         return { rows: [{ total_24h: 0, total_7d: 1, sql_errs: 1, tx_errs: 0, sync_errs: 0 }], rowCount: 1 };
       }
+      if (sql.includes('FROM error_logs') && sql.includes('resolution_status')) {
+        return { rows: [], rowCount: 0 };
+      }
       if (sql.includes('FROM error_logs')) {
         return {
           rows: [{

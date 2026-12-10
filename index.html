@@ -59,6 +59,7 @@
           var navPos = prefs && (prefs.sidebarPosition === 'top' || prefs.sidebarPosition === 'bottom') ? prefs.sidebarPosition : 'side';
           var timeFmt = prefs && prefs.timeFormat === '12h' ? '12h' : '24h';
           var tzMode = prefs && (prefs.timezoneMode === 'sa' || prefs.timezoneMode === 'eg') ? prefs.timezoneMode : 'both';
+          var reduceMotion = prefs && (prefs.reduceAnimations === true || prefs.reduce_animations === true) ? 'true' : 'false';
           var html = document.documentElement;
           html.setAttribute('data-theme', theme);
           html.setAttribute('lang', lang);
@@ -66,6 +67,7 @@
           html.setAttribute('data-nav-pos', navPos);
           html.setAttribute('data-time-format', timeFmt);
           html.setAttribute('data-timezone-mode', tzMode);
+          html.dataset.reducedMotion = reduceMotion;
           if (theme === 'dark') html.classList.add('dark');
           else html.classList.remove('dark');
         } catch (e) {}
@@ -75,6 +77,7 @@
     <link rel="stylesheet" href="./assets/css/style.css?v=20261128c" />
     <link rel="stylesheet" href="./assets/css/dashboard.css?v=20261125b" />
     <link rel="stylesheet" href="./assets/css/responsive.css?v=20261125a" />
+    <link rel="stylesheet" href="./assets/css/uiverse-components.css?v=20261209a" />
   </head>
   <body>
     <div id="app-root">
@@ -93,20 +96,22 @@
     <script defer src="./assets/js/config.js?v=20261123a"></script>
     <script defer src="./assets/js/core.js?v=20261128c"></script>
     <script defer src="./assets/js/idb.js?v=20261123a"></script>
-    <script defer src="./assets/js/api.js?v=20261128c"></script>
+    <script defer src="./assets/js/api.js?v=20261209a"></script>
     <script defer src="./assets/js/auth.js?v=20261123a"></script>
     <script defer src="./assets/js/mentions.js?v=20261123a"></script>
     <script defer src="./assets/js/studioCore.js?v=20261206a"></script>
+    <script defer src="./assets/js/dragEngine.js?v=20261209a"></script>
     <script defer src="./assets/js/excelDesigner.js?v=20261206a"></script>
     <script defer src="./assets/js/exportMenu.js?v=20261206a"></script>
     <script defer src="./assets/js/dashboard.js?v=20261125b"></script>
     <script defer src="./assets/js/pdfControls.js?v=20261125a"></script>
     <script defer src="./assets/js/reports.js?v=20261125c"></script>
     <script defer src="./assets/js/reservations.js?v=20261126b"></script>
-    <script defer src="./assets/js/followups.js?v=20261125b"></script>
-    <script defer src="./assets/js/problems.js?v=20261126b"></script>
-    <script defer src="./assets/js/employees.js?v=20261125c"></script>
-    <script defer src="./assets/js/settings.js?v=20261126b"></script>
+    <script defer src="./assets/js/followups.js?v=20261209a"></script>
+    <script defer src="./assets/js/problems.js?v=20261209a"></script>
+    <script defer src="./assets/js/employees.js?v=20261209a"></script>
+    <script defer src="./assets/js/devControlCenter.js?v=20261209a"></script>
+    <script defer src="./assets/js/settings.js?v=20261209a"></script>
     <script defer src="./assets/js/datepicker.js?v=20261123a"></script>
     <script defer src="./assets/js/pdfPreview.js?v=20261125a"></script>
     <script defer src="./assets/js/handover.js?v=20261125a"></script>
@@ -114,7 +119,9 @@
     <script defer src="./assets/js/inactive.js?v=20261125b"></script>
     <script defer src="./assets/js/customers.js?v=20261128b"></script>
     <script defer src="./assets/js/knowledgeBase.js?v=20261128c"></script>
-    <script defer src="./assets/js/app.js?v=20261126b"></script>
+    <script defer src="./assets/js/uiverseComponents.js?v=20261209a"></script>
+    <script defer src="./assets/js/syncStateManager.js?v=20261209a"></script>
+    <script defer src="./assets/js/app.js?v=20261209a"></script>
     <script type="module" src="./src/main.tsx"></script>
   </body>
 </html>
