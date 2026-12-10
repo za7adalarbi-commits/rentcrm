@@ -87,7 +87,8 @@ export const EXPECTED_MIGRATION_IDS = [
   '2026_11_28_013_knowledge_base_module',
   '2026_11_28_015_kb_companies_source_cars',
   '2026_11_29_014_sync_observability_and_control',
-  '2026_11_29_015_performance_composite_indexes'
+  '2026_11_29_015_performance_composite_indexes',
+  '2026_12_09_016_kanban_categories_error_center_and_request_monitor'
 ];
 
 export const TABLE_CODE_REFERENCES: Record<string, string[]> = {

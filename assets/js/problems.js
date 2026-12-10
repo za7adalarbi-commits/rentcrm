@@ -719,49 +719,26 @@
         });
       });
 
-      var draggedPrbId = '';
-      region.querySelectorAll('[data-kanban-board="problems"] .rg-kanban-card[draggable="true"]').forEach(function (card) {
-        card.addEventListener('dragstart', function (ev) {
-          draggedPrbId = card.getAttribute('data-kanban-id') || '';
-          card.classList.add('is-dragging');
-          if (ev.dataTransfer) {
-            ev.dataTransfer.effectAllowed = 'move';
-            try { ev.dataTransfer.setData('text/plain', draggedPrbId); } catch (_e) {}
+      if (root._rgPrbKanbanDnd && typeof root._rgPrbKanbanDnd.destroy === 'function') {
+        root._rgPrbKanbanDnd.destroy();
+        root._rgPrbKanbanDnd = null;
+      }
+      var prbKanbanBoard = region.querySelector('[data-kanban-board="problems"]');
+      if (prbKanbanBoard && root.RGDragEngine && typeof root.RGDragEngine.attachKanban === 'function') {
+        root._rgPrbKanbanDnd = root.RGDragEngine.attachKanban({
+          boardEl: prbKanbanBoard,
+          cardSelector: '.rg-kanban-card[data-kanban-id]',
+          colSelector: '.rg-kanban-col[data-target-status]',
+          listSelector: '.rg-kanban-list',
+          idAttr: 'data-kanban-id',
+          colKeyAttr: 'data-target-status',
+          statusAttr: 'data-target-status',
+          onDrop: function (dropInfo) {
+            if (!dropInfo.changedColumn) return;
+            applyProblemKanbanTransition(dropInfo.itemId, dropInfo.targetStatus, dropInfo.cardEl);
           }
         });
-        card.addEventListener('dragend', function () {
-          draggedPrbId = '';
-          card.classList.remove('is-dragging');
-          region.querySelectorAll('.rg-kanban-col.is-drop-target').forEach(function (colEl) {
-            colEl.classList.remove('is-drop-target');
-          });
-        });
-      });
-
-      region.querySelectorAll('[data-kanban-board="problems"] .rg-kanban-col[data-target-status]').forEach(function (colEl) {
-        colEl.addEventListener('dragover', function (ev) {
-          if (!draggedPrbId) return;
-          ev.preventDefault();
-          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-          colEl.classList.add('is-drop-target');
-        });
-        colEl.addEventListener('dragleave', function (ev) {
-          if (ev.relatedTarget && colEl.contains(ev.relatedTarget)) return;
-          colEl.classList.remove('is-drop-target');
-        });
-        colEl.addEventListener('drop', function (ev) {
-          ev.preventDefault();
-          colEl.classList.remove('is-drop-target');
-          var dropId = draggedPrbId;
-          if (!dropId && ev.dataTransfer) {
-            try { dropId = ev.dataTransfer.getData('text/plain') || ''; } catch (_e) {}
-          }
-          draggedPrbId = '';
-          if (dropId) {
-            applyProblemKanbanTransition(dropId, colEl.getAttribute('data-target-status'), colEl);
-          }
-        });
-      });
+      }
     }
 
     async function refreshProblemsRegion(opts) {
@@ -792,6 +769,17 @@
       if (seq !== activePrbSeq || !container.isConnected) return;
       if (resp && resp.aborted) return;
       if (resp && resp.success && resp.data) {
+        var isPrbDragBusy = Boolean(
+          (root.RGDragEngine && typeof root.RGDragEngine.isDragging === 'function' && root.RGDragEngine.isDragging()) ||
+          document.documentElement.classList.contains('rg-dnd-active')
+        );
+        if (isPrbDragBusy) {
+          document.addEventListener('rg:dnd-ended', function () {
+            if (!container || !container.isConnected) return;
+            refreshProblemsRegion({ silentRefresh: true, forceRefresh: true }).catch(function () {});
+          }, { once: true });
+          return;
+        }
         var nextTotal = Number(resp.data.total != null ? resp.data.total : (resp.data.items || []).length);
         paintProblemsRegion(resp.data.items || [], { total: nextTotal });
         if (!state.status && !state.priority && !state.employeeId && !state.search && nextTotal <= prbPageSize) {

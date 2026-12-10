@@ -8,6 +8,7 @@ import * as integrityService from './integrityService.js';
 import * as healthCenter from './healthCenter.js';
 import * as kbService from './kbService.js';
 import * as outboxPreview from './outboxPreviewService.js';
+import * as devControlCenter from './devControlCenter.js';
 import * as queries from './queries.js';
 
 export interface CrmApiResponse<T = any> {
@@ -127,6 +128,9 @@ export async function dispatchCrmRequest(
         break;
       case 'quickUpdateReservationStatus':
         result = await queries.quickUpdateReservationStatus(executor, session, payload);
+        break;
+      case 'moveFollowUpCard':
+        result = await queries.moveFollowUpCard(executor, session, payload);
         break;
       case 'updateReservationDetails':
         result = await queries.updateReservationDetails(executor, session, payload);
@@ -265,6 +269,24 @@ export async function dispatchCrmRequest(
         break;
       case 'getDeveloperSyncDiagnostics':
         result = await queries.getDeveloperSyncDiagnostics(executor, session, payload);
+        break;
+      case 'getDeveloperControlCenter':
+        result = await devControlCenter.getDeveloperControlCenter(executor, session, payload);
+        break;
+      case 'getApiRequestMonitor':
+        result = await devControlCenter.getApiRequestMonitor(executor, session, payload);
+        break;
+      case 'getErrorCenter':
+        result = await devControlCenter.getErrorCenter(executor, session, payload);
+        break;
+      case 'resolveSystemError':
+        result = await devControlCenter.resolveSystemError(executor, session, payload);
+        break;
+      case 'reopenSystemError':
+        result = await devControlCenter.reopenSystemError(executor, session, payload);
+        break;
+      case 'runSystemDiagnosticsSuite':
+        result = await devControlCenter.runSystemDiagnosticsSuite(executor, session, payload);
         break;
       case 'getTriggerStatus':
         result = await queries.getTriggerStatus(executor, session);
@@ -555,6 +577,9 @@ export async function dispatchCrmRequest(
         break;
       case 'exportKbBackup':
         result = await kbService.exportKbBackup(executor, session);
+        break;
+      case 'reportClientError':
+        result = await queries.reportClientError(executor, session, payload);
         break;
       default:
         throw new Error(`UNKNOWN_ACTION: الإجراء المطلوب غير معروف (${action}).`);

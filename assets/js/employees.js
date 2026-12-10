@@ -324,13 +324,15 @@
                   (canEditTarget ? '<button type="button" class="btn btn-sm ' + (isTargetDev ? 'btn-primary emp-edit-dev-btn rg-ui-edit-dev-btn ' : '') + 'emp-edit-btn" data-id="' + esc(e.id) + '" aria-label="تعديل بيانات ' + esc(e.name) + '">' + (isTargetDev ? 'تعديل بيانات المبرمج' : 'تعديل') + '</button>' : '') +
                   (canCustomizeTargetSections ? '<button type="button" class="btn btn-sm emp-sections-btn" data-id="' + esc(e.id) + '" title="إظهار أو إخفاء الأقسام وعناصر الواجهة لهذا الموظف">الأقسام</button>' : '') +
                   (canImpersonateRow ? '<button type="button" class="btn btn-sm emp-impersonate-btn" data-id="' + esc(e.id) + '" title="معاينة النظام بصلاحيات هذا الموظف">محاكاة</button>' : '') +
-                  ((canMutateTarget && canUseDeleteEmpAction) ? (
-                    '<button type="button" class="btn btn-sm emp-toggle-btn ' + (isActive ? 'btn-danger' : 'btn-primary') + '" data-id="' + esc(e.id) + '" data-next="' + (isActive ? 'disabled' : 'active') + '" title="' + (isActive ? 'إيقاف نشاط الموظف فوراً' : 'تشغيل نشاط الموظف') + '">' +
-                      (isActive ? 'إيقاف' : 'تفعيل') +
-                    '</button>' +
-                    '<button type="button" class="btn btn-sm btn-danger emp-del-btn" data-id="' + esc(e.id) + '" data-name="' + esc(e.name) + '" data-confirm="0" aria-label="حذف الموظف ' + esc(e.name) + '">حذف</button>'
-                  ) : '') +
-                  ((!canEditTarget && !canImpersonateRow && !canCustomizeTargetSections && !(canMutateTarget && canUseDeleteEmpAction)) ? '<span class="text-xs" style="color:var(--text-muted);">—</span>' : '') +
+                  (canManage
+                    ? (root.RGUiverse && typeof root.RGUiverse.renderEmployeeStatusSwitchHtml === 'function'
+                        ? root.RGUiverse.renderEmployeeStatusSwitchHtml(e, user, items)
+                        : ((canMutateTarget && canUseDeleteEmpAction)
+                            ? '<button type="button" class="btn btn-sm emp-toggle-btn ' + (isActive ? 'btn-danger' : 'btn-primary') + '" data-id="' + esc(e.id) + '" data-next="' + (isActive ? 'disabled' : 'active') + '">' + (isActive ? 'إيقاف' : 'تفعيل') + '</button>'
+                            : ''))
+                    : '') +
+                  ((canMutateTarget && canUseDeleteEmpAction) ? '<button type="button" class="btn btn-sm btn-danger emp-del-btn" data-id="' + esc(e.id) + '" data-name="' + esc(e.name) + '" data-confirm="0" aria-label="حذف الموظف ' + esc(e.name) + '">حذف</button>' : '') +
+                  ((!canEditTarget && !canImpersonateRow && !canCustomizeTargetSections && !canManage) ? '<span class="text-xs" style="color:var(--text-muted);">—</span>' : '') +
                 '</div>' +
               '</td>'
             ) : '') +
@@ -642,17 +644,58 @@
       });
     });
 
-    container.querySelectorAll('.emp-toggle-btn').forEach(function (btn) {
+    container.querySelectorAll('.rg-uiv-emp-switch, .emp-toggle-btn').forEach(function (btn) {
       btn.addEventListener('click', function () {
+        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true' || btn.dataset.loading === 'true') {
+          var lockTip = btn.getAttribute('title');
+          if (lockTip && ctx && ctx.toast) ctx.toast(lockTip, true);
+          return;
+        }
         var empId = btn.getAttribute('data-id');
-        var nextStatus = btn.getAttribute('data-next');
+        var nextStatus = btn.getAttribute('data-next') || 'disabled';
+        var wasActive = nextStatus === 'disabled';
+        var empRecord = items.find(function (it) { return it && it.id === empId; }) || null;
+        var expectedUpdatedAt = btn.getAttribute('data-updated-at') || (empRecord && empRecord.updatedAt) || '';
+
+        if (root.RGUiverse && typeof root.RGUiverse.updateEmployeeSwitchDom === 'function' && btn.classList.contains('rg-uiv-emp-switch')) {
+          root.RGUiverse.updateEmployeeSwitchDom(btn, { loading: true, active: wasActive });
+        }
+
         runWithLock(btn, 'disableEmployee:' + empId, async function () {
-          ctx.toast(nextStatus === 'disabled' ? 'تم إيقاف نشاط الموظف وإلغاء جلساته.' : 'تم تشغيل نشاط الموظف بنجاح.');
           var resToggle = (self.appStore && typeof self.appStore.toggleEmployeeStatusInState === 'function')
-            ? await self.appStore.toggleEmployeeStatusInState(empId, nextStatus, user)
-            : await root.RGApi.callApi('disableEmployee', { employeeId: empId, status: nextStatus, _spamChecked: true });
-          if (!resToggle || !resToggle.success) {
-            ctx.toast((resToggle && resToggle.message) || 'تعذر تحديث حالة الموظف.', true);
+            ? await self.appStore.toggleEmployeeStatusInState(empId, nextStatus, user, {
+                expectedUpdatedAt: expectedUpdatedAt,
+                _spamChecked: true
+              })
+            : await root.RGApi.callApi('disableEmployee', {
+                employeeId: empId,
+                status: nextStatus,
+                expectedUpdatedAt: expectedUpdatedAt,
+                _spamChecked: true
+              });
+
+          if (resToggle && resToggle.success) {
+            if (root.RGUiverse && typeof root.RGUiverse.updateEmployeeSwitchDom === 'function' && btn.isConnected !== false && btn.classList.contains('rg-uiv-emp-switch')) {
+              var srvEmp = resToggle.data && resToggle.data.id ? resToggle.data : null;
+              var nowActive = srvEmp ? (srvEmp.status === 'active') : (nextStatus === 'active');
+              root.RGUiverse.updateEmployeeSwitchDom(btn, {
+                loading: false,
+                active: nowActive,
+                updatedAt: (srvEmp && srvEmp.updatedAt) || new Date().toISOString()
+              });
+            }
+            ctx.toast(nextStatus === 'disabled' ? 'تم إيقاف نشاط الموظف وإلغاء جلساته وتوثيق العملية.' : 'تم تفعيل نشاط الموظف بنجاح وتوثيق العملية.');
+            if (!self.appStore || typeof self.appStore.toggleEmployeeStatusInState !== 'function') {
+              render(container, ctx);
+            }
+          } else {
+            if (root.RGUiverse && typeof root.RGUiverse.updateEmployeeSwitchDom === 'function' && btn.isConnected !== false && btn.classList.contains('rg-uiv-emp-switch')) {
+              root.RGUiverse.updateEmployeeSwitchDom(btn, { loading: false, active: wasActive });
+            }
+            ctx.toast((resToggle && resToggle.message) || 'تعذر تحديث حالة الموظف — تم استعادة الحالة السابقة.', true);
+            if (resToggle && resToggle.error === 'CONFLICT_STALE_DATA') {
+              render(container, ctx);
+            }
           }
         }, { spamAction: 'disableEmployee', spamSig: 'disableEmployee:' + empId + ':' + nextStatus });
       });

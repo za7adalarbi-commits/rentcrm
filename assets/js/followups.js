@@ -41,8 +41,9 @@
   async function renderMyFollowUps(container, ctx) {
     var t = ctx.t;
     var isEn = ctx.lang === 'en';
-    var fuState = ctx.state.myFollowUps || { tab: 'assigned', displayMode: 'table' };
+    var fuState = ctx.state.myFollowUps || { tab: 'assigned', displayMode: 'table', categoryFilter: 'all' };
     if (!fuState.displayMode) fuState.displayMode = 'table';
+    if (!fuState.categoryFilter) fuState.categoryFilter = 'all';
     ctx.state.myFollowUps = fuState;
     if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
 
@@ -91,6 +92,36 @@
     var assignedById = {};
     var pinnedReservations = [];
     var activeMyFuSeq = 0;
+    var myfuKanbanHandle = null;
+
+    function resolveCardCategory(r) {
+      if (r && r.cardCategory && r.cardCategory.key && r.cardCategory.labelAr) {
+        return r.cardCategory;
+      }
+      if (core && typeof core.classifyFollowUpCard === 'function') {
+        return core.classifyFollowUpCard(r, {});
+      }
+      return {
+        key: 'reservation_followup',
+        labelAr: 'متابعة حجز',
+        labelEn: 'Booking Follow-up',
+        tone: 'cat-reservation',
+        reason: 'source_default'
+      };
+    }
+
+    function renderCategoryBadgeHtml(r) {
+      var cat = resolveCardCategory(r);
+      var lbl = isEn ? (cat.labelEn || cat.labelAr) : cat.labelAr;
+      return '<span class="rg-cat-badge ' + esc(cat.tone || 'cat-reservation') + '" data-card-category="' + esc(cat.key) + '">' + esc(lbl) + '</span>';
+    }
+
+    function renderPriorityBadgeHtml(r) {
+      var p = String((r && r.priority) || '').trim();
+      if (!p || p === 'عادي') return '';
+      var cls = (p === 'عاجل' || p === 'مرتفع') ? 'status-danger' : 'status-warning';
+      return '<span class="status-tag ' + cls + '">' + esc(p) + '</span>';
+    }
 
     var assignedTotal = 0;
     var followUpsTotal = 0;
@@ -102,7 +133,11 @@
 
     function syncMyFuData(data) {
       var d = data || {};
-      assigned = d.assignedReservations || [];
+      assigned = (d.assignedReservations || []).map(function (r) {
+        if (!r || typeof r !== 'object') return r;
+        var cat = resolveCardCategory(r);
+        return Object.assign({}, r, { cardCategory: cat });
+      });
       followUps = d.followUps || [];
       mentionFollowUps = canViewMentionsTab
         ? (Array.isArray(d.mentionFollowUps)
@@ -199,6 +234,31 @@
       '</div>';
     }
 
+    function renderCategoryFilterBarHtml() {
+      var cats = Array.isArray(core.FOLLOWUP_CARD_CATEGORIES) ? core.FOLLOWUP_CARD_CATEGORIES : [];
+      if (!cats.length || assigned.length === 0) return '';
+      var counts = { all: assigned.length };
+      assigned.forEach(function (r) {
+        var k = resolveCardCategory(r).key;
+        counts[k] = (counts[k] || 0) + 1;
+      });
+      return '<div class="rg-fu-cat-filter-bar" id="myfu-cat-filter-bar" role="region" aria-label="' + (isEn ? 'Card Category Filter' : 'تصفية حسب نوع المتابعة') + '">' +
+        '<div class="rg-fu-cat-filter-label">' + (isEn ? 'Category:' : 'تصنيف البطاقة:') + '</div>' +
+        '<div class="rg-fu-cat-filter-items">' +
+          '<button type="button" class="rg-fu-cat-filter-btn' + (fuState.categoryFilter === 'all' ? ' active' : '') + '" data-fu-cat="all">' +
+            (isEn ? 'All' : 'الكل') + ' <span class="tabular-nums">(' + counts.all + ')</span>' +
+          '</button>' +
+          cats.map(function (cat) {
+            var c = counts[cat.key] || 0;
+            var label = isEn ? cat.labelEn : cat.labelAr;
+            return '<button type="button" class="rg-fu-cat-filter-btn ' + esc(cat.tone) + (fuState.categoryFilter === cat.key ? ' active' : '') + (c === 0 ? ' is-empty' : '') + '" data-fu-cat="' + esc(cat.key) + '">' +
+              esc(label) + ' <span class="tabular-nums">(' + c + ')</span>' +
+            '</button>';
+          }).join('') +
+        '</div>' +
+      '</div>';
+    }
+
     function renderAssignedKanbanHtml(list) {
       var cols = [
         { key: 'new', targetStatus: 'جديد', shortLabel: isEn ? 'New' : 'جديد', title: isEn ? 'New / Pending' : 'جديد / قيد الانتظار', tone: 'status-info', match: function (st) { return !st || st === 'جديد' || st === 'قيد الانتظار' || st === 'معلق' || st === 'تم الإنشاء'; } },
@@ -208,11 +268,16 @@
       ];
       var buckets = { new: [], no_answer: [], active: [], other: [] };
       (list || []).forEach(function (r) {
-        var st = String(r.internalStatus || r.originalStatusAr || '').trim();
-        if (cols[0].match(st)) buckets.new.push(r);
-        else if (cols[1].match(st)) buckets.no_answer.push(r);
-        else if (cols[2].match(st)) buckets.active.push(r);
-        else buckets.other.push(r);
+        var key = core.resolveFollowUpKanbanBucketKey
+          ? core.resolveFollowUpKanbanBucketKey(r)
+          : (function () {
+              var st = String(r.internalStatus || r.originalStatusAr || '').trim();
+              if (cols[0].match(st)) return 'new';
+              if (cols[1].match(st)) return 'no_answer';
+              if (cols[2].match(st)) return 'active';
+              return 'other';
+            }());
+        (buckets[key] || buckets.other).push(r);
       });
       return '<div class="rg-kanban-board rg-stagger-in" data-kanban-board="myfu">' +
         cols.map(function (col) {
@@ -220,7 +285,7 @@
           return '<section class="rg-kanban-col" data-col-key="' + esc(col.key) + '" data-target-status="' + esc(col.targetStatus) + '">' +
             '<header class="rg-kanban-col-head">' +
               '<span class="rg-kanban-col-title"><span class="status-tag ' + col.tone + '">' + esc(col.title) + '</span></span>' +
-              '<span class="rg-kanban-col-count">' + cards.length + '</span>' +
+              '<span class="rg-kanban-col-count" data-col-count="' + esc(col.key) + '">' + cards.length + '</span>' +
             '</header>' +
             '<div class="rg-kanban-list">' +
               (cards.length === 0
@@ -230,13 +295,21 @@
                     var initials = String(r.customerName || 'ع').trim().charAt(0) || 'ع';
                     var isInactiveCard = Boolean(core.isInactiveReservation && core.isInactiveReservation(r));
                     var curStatus = String(r.internalStatus || 'جديد');
+                    var catObj = resolveCardCategory(r);
                     var movePills = isInactiveCard ? '' : cols.filter(function (c) { return c.key !== col.key; }).map(function (c) {
                       return '<button type="button" class="rg-kanban-move-btn myfu-kanban-move" data-id="' + esc(r.id) + '" data-target-status="' + esc(c.targetStatus) + '" title="' + esc((isEn ? 'Move to ' : 'نقل إلى ') + c.title) + '">' + esc(c.shortLabel) + '</button>';
                     }).join('');
-                    return '<article class="rg-kanban-card" data-myfu-row="' + esc(r.id) + '" data-kanban-id="' + esc(r.id) + '" data-kanban-status="' + esc(curStatus) + '" draggable="' + (isInactiveCard ? 'false' : 'true') + '">' +
+                    return '<article class="rg-kanban-card" data-myfu-row="' + esc(r.id) + '" data-kanban-id="' + esc(r.id) + '" data-kanban-status="' + esc(curStatus) + '" data-card-type="' + esc(catObj.key) + '" data-dnd-disabled="' + (isInactiveCard ? 'true' : 'false') + '">' +
                       '<div class="rg-kanban-card-top">' +
-                        '<button type="button" class="rg-kanban-card-id btn-link-inline myfu-open" dir="ltr" data-id="' + esc(r.id) + '">' + esc(r.reservationNumber) + '</button>' +
-                        '<span class="status-tag ' + statusClass(r.internalStatus) + '">' + esc(r.internalStatus || 'جديد') + '</span>' +
+                        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                          (!isInactiveCard ? '<span class="rg-drag-handle" title="' + (isEn ? 'Drag card' : 'سحب البطاقة') + '" aria-hidden="true">⋮⋮</span>' : '') +
+                          '<button type="button" class="rg-kanban-card-id btn-link-inline myfu-open" dir="ltr" data-id="' + esc(r.id) + '">' + esc(r.reservationNumber) + '</button>' +
+                          renderCategoryBadgeHtml(r) +
+                        '</div>' +
+                        '<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">' +
+                          renderPriorityBadgeHtml(r) +
+                          '<span class="status-tag ' + statusClass(r.internalStatus) + '">' + esc(r.internalStatus || 'جديد') + '</span>' +
+                        '</div>' +
                       '</div>' +
                       '<div style="display:flex;align-items:center;gap:8px;">' +
                         '<span class="rg-avatar-xs">' + esc(initials) + '</span>' +
@@ -265,21 +338,26 @@
     }
 
     function renderAssignedTabHtml() {
-      var aTotalPages = Math.max(1, Math.ceil(assigned.length / myFuPageSize));
+      var filteredAssigned = (fuState.categoryFilter && fuState.categoryFilter !== 'all')
+        ? assigned.filter(function (r) { return resolveCardCategory(r).key === fuState.categoryFilter; })
+        : assigned;
+      var kanbanPageSize = fuState.displayMode === 'kanban' ? Math.max(myFuPageSize, 60) : myFuPageSize;
+      var aTotalPages = Math.max(1, Math.ceil(filteredAssigned.length / kanbanPageSize));
       fuState.assignedPage = Math.min(aTotalPages, Math.max(1, fuState.assignedPage));
-      var aStart = (fuState.assignedPage - 1) * myFuPageSize;
-      var assignedPageItems = assigned.slice(aStart, aStart + myFuPageSize);
+      var aStart = (fuState.assignedPage - 1) * kanbanPageSize;
+      var assignedPageItems = filteredAssigned.slice(aStart, aStart + kanbanPageSize);
       return renderPinnedStripHtml() +
-        (assigned.length === 0
+        renderCategoryFilterBarHtml() +
+        (filteredAssigned.length === 0
           ? '<div class="rg-empty-state">' +
               '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></div>' +
-              '<h4 class="rg-empty-title">لا توجد حجوزات مستلمة في قائمتك حاليًا</h4>' +
-              '<p class="rg-empty-desc">يمكنك استلام أي حجز مباشرة من جدول الحجوزات لمتابعته والتواصل مع العميل من هنا.</p>' +
+              '<h4 class="rg-empty-title">' + (assigned.length === 0 ? 'لا توجد حجوزات مستلمة في قائمتك حاليًا' : 'لا توجد بطاقات مطابقة للتصنيف المحدد') + '</h4>' +
+              '<p class="rg-empty-desc">' + (assigned.length === 0 ? 'يمكنك استلام أي حجز مباشرة من جدول الحجوزات لمتابعته والتواصل مع العميل من هنا.' : 'جرّب اختيار «الكل» لعرض جميع الحجوزات المستلمة بتصنيفاتها.') + '</p>' +
             '</div>'
           : (fuState.displayMode === 'kanban'
               ? renderAssignedKanbanHtml(assignedPageItems)
               : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-                  '<th>رقم الحجز</th><th>العميل والمشاركة</th><th>الجوال والاتصال</th><th>الشركة والسيارة</th><th>الحالة الداخلية</th><th>آخر تحديث</th><th>إجراءات</th>' +
+                  '<th>رقم الحجز والتصنيف</th><th>العميل والمشاركة</th><th>الجوال والاتصال</th><th>الشركة والسيارة</th><th>الحالة الداخلية</th><th>آخر تحديث</th><th>إجراءات</th>' +
                 '</tr></thead><tbody>' +
                   assignedPageItems.map(function (r) {
                     var isPinned = pinnedIds.indexOf(r.id) !== -1;
@@ -288,7 +366,8 @@
                     return '<tr data-myfu-row="' + esc(r.id) + '">' +
                       '<td class="mono" style="white-space:nowrap;">' +
                         '<div><strong dir="ltr">' + esc(r.reservationNumber) + '</strong></div>' +
-                        (r.pinnedNote ? '<div class="cell-sub" style="color:var(--brand-primary);font-weight:700;display:inline-flex;align-items:center;gap:4px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg> ملاحظة مثبتة</div>' : '') +
+                        '<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">' + renderCategoryBadgeHtml(r) + renderPriorityBadgeHtml(r) + '</div>' +
+                        (r.pinnedNote ? '<div class="cell-sub" style="color:var(--brand-primary);font-weight:700;display:inline-flex;align-items:center;gap:4px;margin-top:3px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg> ملاحظة مثبتة</div>' : '') +
                       '</td>' +
                       '<td>' +
                         '<div class="cell-primary"><button type="button" class="rg-customer-link" data-cust-id="' + esc(r.customerId || '') + '" data-res-id="' + esc(r.id) + '" data-phone="' + esc(r.customerPhone || '') + '">' + esc(r.customerName) + '</button></div>' +
@@ -331,17 +410,17 @@
         (core && typeof core.renderResultsCounterHtml === 'function'
           ? core.renderResultsCounterHtml({
               id: 'myfu-assigned-counter',
-              total: assignedTotal || assigned.length,
+              total: filteredAssigned.length,
               displayedCount: assignedPageItems.length,
               page: fuState.assignedPage,
-              pageSize: myFuPageSize,
-              isFiltered: false,
+              pageSize: kanbanPageSize,
+              isFiltered: fuState.categoryFilter !== 'all',
               lang: ctx && ctx.lang,
               entityLabelAr: 'حجز',
               entityLabelEn: 'bookings'
             })
           : '') +
-        renderSimplePaginationHtml('assigned', fuState.assignedPage, assigned.length, myFuPageSize);
+        renderSimplePaginationHtml('assigned', fuState.assignedPage, filteredAssigned.length, kanbanPageSize);
     }
 
     function renderMentionsTabHtml() {
@@ -690,38 +769,115 @@
         });
       });
 
-      function applyKanbanStatusTransition(rid, nextStatus, triggerEl) {
+      container.querySelectorAll('.rg-fu-cat-filter-btn').forEach(function (catBtn) {
+        catBtn.addEventListener('click', function () {
+          var nextCat = catBtn.getAttribute('data-fu-cat') || 'all';
+          if (fuState.categoryFilter !== nextCat) {
+            fuState.categoryFilter = nextCat;
+            fuState.assignedPage = 1;
+            if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+            paintMyFollowUpsContent();
+          }
+        });
+      });
+
+      function applyKanbanMoveWithOrder(opts) {
+        var rid = opts.itemId;
+        var targetStatus = opts.targetStatus;
+        var targetBucket = opts.targetBucket || '';
+        var orderedIds = Array.isArray(opts.orderedIds) ? opts.orderedIds : [];
         var targetRes = assignedById[rid] || null;
-        if (!targetRes || !nextStatus) return;
-        if (core.isInactiveReservation && core.isInactiveReservation(targetRes)) {
+        if (!targetRes) return;
+        if (targetStatus && targetStatus !== targetRes.internalStatus && core.isInactiveReservation && core.isInactiveReservation(targetRes)) {
           ctx.toast(isEn ? 'Inactive bookings synced from source cannot be moved manually.' : 'الحجوزات المرفوضة أو الملغاة لا يمكن تعديل حالتها يدوياً.', true);
+          if (typeof opts.rollback === 'function') opts.rollback();
           return;
         }
         var allowedStatuses = core.getWorkflowStatusOptions ? core.getWorkflowStatusOptions(targetRes.internalStatus) : (core.MANUAL_WORKFLOW_STATUS_OPTIONS || []);
-        var studioCore = root.RGCrmStudioCore;
-        var dropCheck = studioCore && studioCore.computeKanbanDropUpdate
-          ? studioCore.computeKanbanDropUpdate(targetRes.internalStatus || 'جديد', nextStatus, allowedStatuses)
-          : { valid: true, changed: targetRes.internalStatus !== nextStatus, nextStatus: nextStatus };
-        if (!dropCheck.valid || !dropCheck.changed) return;
+        var nextStatus = targetStatus || targetRes.internalStatus;
+        if (targetStatus && allowedStatuses.length && allowedStatuses.indexOf(nextStatus) === -1 && nextStatus !== targetRes.internalStatus) {
+          ctx.toast(isEn ? 'Invalid target status.' : 'الحالة المستهدفة غير صالحة.', true);
+          if (typeof opts.rollback === 'function') opts.rollback();
+          return;
+        }
 
-        var prevStatus = targetRes.internalStatus || '';
-        var prevLastText = targetRes.lastUpdateText || '-';
+        var prevAssigned = assigned.slice();
+        var prevSnapshot = Object.assign({}, targetRes);
+        var didStatusChange = Boolean(nextStatus && nextStatus !== targetRes.internalStatus);
         var expectedUpdatedAt = targetRes.updatedAt || targetRes.lastUpdatedAt || '';
-        runWithLock(triggerEl || null, 'quickUpdateReservationStatus:' + rid, function () {
-          targetRes.internalStatus = dropCheck.nextStatus;
-          targetRes.lastUpdateText = 'تحديث سريع للحالة إلى: ' + dropCheck.nextStatus;
-          if (root.RGApi.applyOptimisticMutation) {
-            root.RGApi.applyOptimisticMutation('quickUpdateReservationStatus', {
-              reservationId: rid,
-              status: dropCheck.nextStatus
-            }, currentUser);
+        var baseStatus = targetRes.internalStatus || '';
+
+        if (didStatusChange) {
+          targetRes.internalStatus = nextStatus;
+          targetRes.lastUpdateText = 'تغيير الحالة بالسحب والإفلات إلى: ' + nextStatus;
+          targetRes.cardCategory = resolveCardCategory(targetRes);
+        }
+        if (orderedIds.length > 0) {
+          var orderRank = {};
+          orderedIds.forEach(function (id, idx) { orderRank[id] = (idx + 1) * 100; });
+          assigned.forEach(function (item) {
+            if (item && orderRank[item.id] !== undefined) {
+              item.kanbanPosition = orderRank[item.id];
+            }
+          });
+          var inBoardOrder = orderedIds.map(function (id) { return assignedById[id]; }).filter(Boolean);
+          var restAssigned = assigned.filter(function (item) { return item && orderedIds.indexOf(item.id) === -1; });
+          // Rebuild ordering by preserving each column group's relative order
+          var rankById = {};
+          var counter = 0;
+          assigned.forEach(function (item) {
+            if (item && orderRank[item.id] === undefined) {
+              rankById[item.id] = 100000 + (++counter);
+            } else if (item) {
+              rankById[item.id] = orderRank[item.id];
+            }
+          });
+          assigned.sort(function (a, b) {
+            return (Number(a.kanbanPosition || rankById[a.id] || 0)) - (Number(b.kanbanPosition || rankById[b.id] || 0));
+          });
+          void inBoardOrder;
+          void restAssigned;
+        }
+
+        // Update column counters cleanly without full DOM tear-down on live drag
+        var boardElNow = container.querySelector('[data-kanban-board="myfu"]');
+        if (boardElNow) {
+          boardElNow.querySelectorAll('.rg-kanban-col').forEach(function (colEl) {
+            var ck = colEl.getAttribute('data-col-key');
+            var countEl = colEl.querySelector('[data-col-count="' + ck + '"]') || colEl.querySelector('.rg-kanban-col-count');
+            var cardCount = colEl.querySelectorAll('.rg-kanban-card').length;
+            if (countEl) countEl.textContent = String(cardCount);
+          });
+        }
+        if (didStatusChange && opts.cardEl) {
+          var stBadge = opts.cardEl.querySelector('.rg-kanban-card-top .status-tag:last-child');
+          if (stBadge) {
+            stBadge.className = 'status-tag ' + statusClass(nextStatus);
+            stBadge.textContent = nextStatus;
           }
-          paintMyFollowUpsContent();
-          ctx.toast((isEn ? 'Booking moved to: ' : 'تم نقل الحجز إلى: ') + dropCheck.nextStatus);
-          return root.RGApi.callApi('quickUpdateReservationStatus', {
+        }
+
+        if (root.RGApi.applyOptimisticMutation) {
+          root.RGApi.applyOptimisticMutation('moveFollowUpCard', {
             reservationId: rid,
-            status: dropCheck.nextStatus,
-            baseStatus: prevStatus,
+            targetStatus: nextStatus
+          }, currentUser);
+        }
+
+        ctx.toast(didStatusChange
+          ? ((isEn ? 'Card moved to: ' : 'تم نقل البطاقة إلى: ') + nextStatus)
+          : (isEn ? 'Card order updated.' : 'تم حفظ ترتيب البطاقة.'));
+
+        container._rgMyFuMoveInFlight = (container._rgMyFuMoveInFlight || 0) + 1;
+        runWithLock(opts.triggerEl || null, 'moveFollowUpCard:' + rid, function () {
+          return root.RGApi.callApi('moveFollowUpCard', {
+            reservationId: rid,
+            targetStatus: didStatusChange ? nextStatus : '',
+            targetBucket: targetBucket,
+            targetIndex: opts.targetIndex || 0,
+            orderedIds: orderedIds,
+            cardType: resolveCardCategory(targetRes).key,
+            baseStatus: baseStatus,
             expectedUpdatedAt: expectedUpdatedAt,
             _keepOptimisticCache: true,
             _spamChecked: true
@@ -729,72 +885,71 @@
             if (resp && resp.success) {
               if (resp.data && resp.data.reservation) {
                 Object.assign(targetRes, resp.data.reservation);
+                targetRes.cardCategory = resolveCardCategory(targetRes);
               }
-              ctx.refreshNotifications();
+              if (didStatusChange) ctx.refreshNotifications();
+              if (opts.fromButton) paintMyFollowUpsContent();
             } else {
-              targetRes.internalStatus = prevStatus;
-              targetRes.lastUpdateText = prevLastText;
-              ctx.toast((resp && resp.message) || 'تعذر تحديث الحالة.', true);
+              Object.assign(targetRes, prevSnapshot);
+              assigned = prevAssigned;
+              if (typeof opts.rollback === 'function') opts.rollback();
+              ctx.toast((resp && resp.message) || 'تعذر حفظ حركة البطاقة — تم التراجع.', true);
               paintMyFollowUpsContent();
             }
           }).catch(function () {
-            targetRes.internalStatus = prevStatus;
-            targetRes.lastUpdateText = prevLastText;
-            ctx.toast('تعذر الاتصال بالخادم أثناء تحديث الحالة.', true);
+            Object.assign(targetRes, prevSnapshot);
+            assigned = prevAssigned;
+            if (typeof opts.rollback === 'function') opts.rollback();
+            ctx.toast('تعذر الاتصال بالخادم أثناء حفظ الترتيب — تم التراجع.', true);
             paintMyFollowUpsContent();
+          }).finally(function () {
+            container._rgMyFuMoveInFlight = Math.max(0, (container._rgMyFuMoveInFlight || 1) - 1);
           });
-        }, { spamAction: 'quickUpdateReservationStatus', spamSig: rid + ':' + dropCheck.nextStatus });
+        }, { spamAction: 'moveFollowUpCard', spamSig: rid + ':' + nextStatus + ':' + orderedIds.join(',') });
       }
 
       container.querySelectorAll('.myfu-kanban-move').forEach(function (mvBtn) {
         mvBtn.addEventListener('click', function () {
-          applyKanbanStatusTransition(mvBtn.getAttribute('data-id'), mvBtn.getAttribute('data-target-status'), mvBtn);
-        });
-      });
-
-      var draggedKanbanId = '';
-      container.querySelectorAll('[data-kanban-board="myfu"] .rg-kanban-card[draggable="true"]').forEach(function (card) {
-        card.addEventListener('dragstart', function (ev) {
-          draggedKanbanId = card.getAttribute('data-kanban-id') || '';
-          card.classList.add('is-dragging');
-          if (ev.dataTransfer) {
-            ev.dataTransfer.effectAllowed = 'move';
-            try { ev.dataTransfer.setData('text/plain', draggedKanbanId); } catch (_e) {}
-          }
-        });
-        card.addEventListener('dragend', function () {
-          draggedKanbanId = '';
-          card.classList.remove('is-dragging');
-          container.querySelectorAll('.rg-kanban-col.is-drop-target').forEach(function (colEl) {
-            colEl.classList.remove('is-drop-target');
+          var rid = mvBtn.getAttribute('data-id');
+          var tStatus = mvBtn.getAttribute('data-target-status');
+          var tCol = container.querySelector('[data-kanban-board="myfu"] .rg-kanban-col[data-target-status="' + tStatus + '"]');
+          var tBucket = tCol ? tCol.getAttribute('data-col-key') : '';
+          var existingIds = tCol
+            ? Array.prototype.slice.call(tCol.querySelectorAll('.rg-kanban-card[data-kanban-id]')).map(function (c) { return c.getAttribute('data-kanban-id'); }).filter(Boolean)
+            : [];
+          if (existingIds.indexOf(rid) === -1) existingIds.push(rid);
+          applyKanbanMoveWithOrder({
+            itemId: rid,
+            targetStatus: tStatus,
+            targetBucket: tBucket,
+            targetIndex: Math.max(0, existingIds.length - 1),
+            orderedIds: existingIds,
+            triggerEl: mvBtn,
+            fromButton: true
           });
         });
       });
 
-      container.querySelectorAll('[data-kanban-board="myfu"] .rg-kanban-col[data-target-status]').forEach(function (colEl) {
-        colEl.addEventListener('dragover', function (ev) {
-          if (!draggedKanbanId) return;
-          ev.preventDefault();
-          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-          colEl.classList.add('is-drop-target');
-        });
-        colEl.addEventListener('dragleave', function (ev) {
-          if (ev.relatedTarget && colEl.contains(ev.relatedTarget)) return;
-          colEl.classList.remove('is-drop-target');
-        });
-        colEl.addEventListener('drop', function (ev) {
-          ev.preventDefault();
-          colEl.classList.remove('is-drop-target');
-          var dropId = draggedKanbanId;
-          if (!dropId && ev.dataTransfer) {
-            try { dropId = ev.dataTransfer.getData('text/plain') || ''; } catch (_e) {}
-          }
-          draggedKanbanId = '';
-          if (dropId) {
-            applyKanbanStatusTransition(dropId, colEl.getAttribute('data-target-status'), colEl);
+      if (myfuKanbanHandle && typeof myfuKanbanHandle.destroy === 'function') {
+        myfuKanbanHandle.destroy();
+        myfuKanbanHandle = null;
+      }
+      var kanbanBoardEl = container.querySelector('[data-kanban-board="myfu"]');
+      if (kanbanBoardEl && root.RGDragEngine && typeof root.RGDragEngine.attachKanban === 'function') {
+        myfuKanbanHandle = root.RGDragEngine.attachKanban({
+          boardEl: kanbanBoardEl,
+          cardSelector: '.rg-kanban-card[data-kanban-id]',
+          colSelector: '.rg-kanban-col',
+          listSelector: '.rg-kanban-list',
+          idAttr: 'data-kanban-id',
+          colKeyAttr: 'data-col-key',
+          statusAttr: 'data-target-status',
+          handleSelector: '.rg-drag-handle',
+          onDrop: function (dropInfo) {
+            applyKanbanMoveWithOrder(dropInfo);
           }
         });
-      });
+      }
 
       container.querySelectorAll('.myfu-unclaim').forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -902,8 +1057,29 @@
 
     async function refreshMyFollowUpsData(refreshOpts) {
       var rOpts = refreshOpts || {};
+      var isDragBusy = function () {
+        return Boolean(
+          (root.RGDragEngine && typeof root.RGDragEngine.isDragging === 'function' && root.RGDragEngine.isDragging()) ||
+          document.documentElement.classList.contains('rg-dnd-active')
+        );
+      };
+      if (isDragBusy()) {
+        if (!container._rgPendingMyFuDragRefresh) {
+          container._rgPendingMyFuDragRefresh = true;
+          document.addEventListener('rg:dnd-ended', function () {
+            container._rgPendingMyFuDragRefresh = false;
+            setTimeout(function () {
+              if (!container || !container.isConnected) return;
+              if ((container._rgMyFuMoveInFlight || 0) > 0) return;
+              refreshMyFollowUpsData(rOpts).catch(function () {});
+            }, 180);
+          }, { once: true });
+        }
+        return;
+      }
       var seq = ++activeMyFuSeq;
       if (rOpts.prefetchedData && !rOpts.forceRefresh) {
+        if ((container._rgMyFuMoveInFlight || 0) > 0) return;
         syncMyFuData(rOpts.prefetchedData);
         paintMyFollowUpsContent();
         return;
@@ -916,6 +1092,15 @@
       if (seq !== activeMyFuSeq || !container.isConnected) return;
       if (nextRes && nextRes.aborted) return;
       if (nextRes && nextRes.success && nextRes.data) {
+        if ((container._rgMyFuMoveInFlight || 0) > 0) return;
+        if (isDragBusy()) {
+          document.addEventListener('rg:dnd-ended', function () {
+            if (!container || !container.isConnected || (container._rgMyFuMoveInFlight || 0) > 0) return;
+            syncMyFuData(nextRes.data);
+            paintMyFollowUpsContent();
+          }, { once: true });
+          return;
+        }
         syncMyFuData(nextRes.data);
         paintMyFollowUpsContent();
       }

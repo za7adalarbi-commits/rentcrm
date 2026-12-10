@@ -1333,35 +1333,25 @@
         });
       });
 
-      var draggedColKey = '';
-      rootEl.querySelectorAll('.rg-xl-col-row[draggable="true"]').forEach(function (rowEl) {
-        rowEl.addEventListener('dragstart', function (ev) {
-          draggedColKey = rowEl.getAttribute('data-xl-col-key') || '';
-          if (ev.dataTransfer) {
-            ev.dataTransfer.effectAllowed = 'move';
-            try { ev.dataTransfer.setData('text/plain', draggedColKey); } catch (_e) {}
-          }
-        });
-        rowEl.addEventListener('dragover', function (ev) {
-          if (!draggedColKey) return;
-          ev.preventDefault();
-          rowEl.classList.add('is-drop-target');
-        });
-        rowEl.addEventListener('dragleave', function () {
-          rowEl.classList.remove('is-drop-target');
-        });
-        rowEl.addEventListener('drop', function (ev) {
-          ev.preventDefault();
-          rowEl.classList.remove('is-drop-target');
-          var targetKey = rowEl.getAttribute('data-xl-col-key') || '';
-          if (draggedColKey && targetKey && draggedColKey !== targetKey && studioCore) {
-            var reordered = studioCore.reorderColumns(cfg.columns, draggedColKey, targetKey);
-            draggedColKey = '';
+      var xlColList = rootEl.querySelector('.rg-xl-cols-list') || (rootEl.querySelector('.rg-xl-col-row') ? rootEl.querySelector('.rg-xl-col-row').parentElement : null);
+      if (xlColList && root.RGDragEngine && typeof root.RGDragEngine.attachSortableList === 'function') {
+        root.RGDragEngine.attachSortableList({
+          listEl: xlColList,
+          rowSelector: '.rg-xl-col-row',
+          idAttr: 'data-xl-col-key',
+          handleSelector: '.rg-drag-handle',
+          onReorder: function (info) {
+            if (!Array.isArray(info.orderedIds) || !info.orderedIds.length) return;
+            var byKey = {};
+            (cfg.columns || []).forEach(function (c) { byKey[c.key] = c; });
+            var reordered = info.orderedIds.map(function (k) { return byKey[k]; }).filter(Boolean);
+            (cfg.columns || []).forEach(function (c) {
+              if (info.orderedIds.indexOf(c.key) === -1) reordered.push(c);
+            });
             commitConfig(Object.assign({}, cfg, { columns: reordered }));
           }
-          draggedColKey = '';
         });
-      });
+      }
 
       rootEl.querySelectorAll('[data-xl-color]').forEach(function (cp) {
         cp.addEventListener('change', function () {

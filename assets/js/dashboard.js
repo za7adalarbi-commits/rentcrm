@@ -47,6 +47,9 @@
 
   function prefersReducedMotion() {
     try {
+      if (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset && document.documentElement.dataset.reducedMotion === 'true') {
+        return true;
+      }
       return Boolean(root.matchMedia && root.matchMedia('(prefers-reduced-motion: reduce)').matches);
     } catch (e) {
       return false;

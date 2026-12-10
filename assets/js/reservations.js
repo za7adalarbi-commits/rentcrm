@@ -2170,7 +2170,13 @@
 
     var pullBtn = document.getElementById('res-pull-btn');
     if (pullBtn) {
+      if (root.RGSyncState && typeof root.RGSyncState.updateAllPullButtons === 'function') {
+        root.RGSyncState.updateAllPullButtons();
+      }
       pullBtn.addEventListener('click', function () {
+        if (root.RGSyncState && typeof root.RGSyncState.shouldInterceptPullClick === 'function' && root.RGSyncState.shouldInterceptPullClick()) {
+          return;
+        }
         runWithLock(pullBtn, 'pullReservations', async function () {
           var prevLabel = pullBtn.textContent;
           pullBtn.textContent = ctx.lang === 'en' ? 'Pulling reservations...' : 'جاري سحب الحجوزات...';

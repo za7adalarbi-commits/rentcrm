@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import { verifySharedSecret } from '../backend/auth.js';
 import { runAutoSyncCycle } from '../backend/autoSyncWorker.js';
 import { createPgExecutor, ensureSchemaInitialized, isDatabaseConfigured } from '../backend/db.js';
 import { logBackendError } from '../backend/logger.js';
 import { ensureSeededDatabase } from '../backend/queries.js';
+import { recordApiRequestMetric } from '../backend/requestMonitor.js';
 import { ensureSyncApiSecret, sanitizeSecretToken } from '../backend/serverConfig.js';
 import { flushSheetsMirrorOutbox, ingestIncrementalSyncBatch, readWorkerStateRow } from '../backend/syncService.js';
 import { attachAppVersionHeaders } from '../backend/versionManifest.js';
@@ -34,9 +36,14 @@ function extractProvidedSecret(req: any, body: Record<string, any>): string {
 }
 
 export default async function handler(req: any, res: any) {
+  const reqStartedMs = Date.now();
+  const requestId = String(req.headers?.['x-request-id'] || '').trim() || `sync_${crypto.randomBytes(5).toString('hex')}`;
+  const correlationId = String(req.headers?.['x-correlation-id'] || '').trim() || requestId;
   attachAppVersionHeaders(res);
   if (typeof res.setHeader === 'function') {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('X-Request-Id', requestId);
+    res.setHeader('X-Correlation-Id', correlationId);
   }
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -134,6 +141,17 @@ export default async function handler(req: any, res: any) {
     const syncResult = await ingestIncrementalSyncBatch(executor, body);
     const mirrorResult = await flushSheetsMirrorOutbox(executor).catch(() => ({ sent: 0, failed: 0, skipped: true }));
 
+    void recordApiRequestMetric(executor, {
+      requestId,
+      correlationId,
+      direction: 'inbound',
+      endpoint: '/api/sync',
+      method: 'POST',
+      statusCode: 200,
+      durationMs: Math.max(1, Date.now() - reqStartedMs),
+      errorMessage: ''
+    });
+
     res.status(200).json({
       success: true,
       message: 'تمت المزامنة التزايدية مع Neon PostgreSQL بنجاح.',
@@ -145,6 +163,16 @@ export default async function handler(req: any, res: any) {
     });
   } catch (err: any) {
     await logBackendError(executor, 'api/sync', String(req.method || 'POST'), err);
+    void recordApiRequestMetric(executor, {
+      requestId,
+      correlationId,
+      direction: 'inbound',
+      endpoint: '/api/sync',
+      method: String(req.method || 'POST'),
+      statusCode: 500,
+      durationMs: Math.max(1, Date.now() - reqStartedMs),
+      errorMessage: String(err?.message || 'SYNC_ERROR')
+    });
     if (!res.headersSent) {
       res.status(500).json({
         success: false,

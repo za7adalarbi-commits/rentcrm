@@ -2983,8 +2983,9 @@
         hasExtensions: true,
         internalStatus: 'تم التمديد',
         priority: 'متوسط',
-        assignedEmployeeIds: ['EMP_AG1', 'EMP_AG2'],
-        assignedEmployeeNames: ['خالد الحربي', 'نورة القحطاني'],
+        cardType: 'extension_followup',
+        assignedEmployeeIds: ['EMP_AG1', 'EMP_AG2', 'EMP_DEV'],
+        assignedEmployeeNames: ['خالد الحربي', 'نورة القحطاني', 'المبرمج - مسؤول الموقع'],
         lastUpdateText: 'تأكيد تمديد الحجز مرتين (3 أيام إضافية) وسداد 800 ر.س',
         lastUpdatedById: 'EMP_AG1',
         lastUpdatedByName: 'خالد الحربي',
@@ -3035,8 +3036,9 @@
         hasExtensions: false,
         internalStatus: 'تم التسليم',
         priority: 'عادي',
-        assignedEmployeeIds: ['EMP_AG1'],
-        assignedEmployeeNames: ['خالد الحربي'],
+        cardType: 'delivery_followup',
+        assignedEmployeeIds: ['EMP_AG1', 'EMP_DEV'],
+        assignedEmployeeNames: ['خالد الحربي', 'المبرمج - مسؤول الموقع'],
         lastUpdateText: 'تم تسليم المركبة للعميل وفحص العداد',
         lastUpdatedById: 'EMP_AG1',
         lastUpdatedByName: 'خالد الحربي',
@@ -3087,8 +3089,9 @@
         hasExtensions: false,
         internalStatus: 'تم الإنشاء',
         priority: 'مرتفع',
-        assignedEmployeeIds: ['EMP_AG2'],
-        assignedEmployeeNames: ['نورة القحطاني'],
+        cardType: 'problem_followup',
+        assignedEmployeeIds: ['EMP_AG2', 'EMP_AG1', 'EMP_DEV'],
+        assignedEmployeeNames: ['نورة القحطاني', 'خالد الحربي', 'المبرمج - مسؤول الموقع'],
         lastUpdateText: 'تأخر تأكيد الفرع على جاهزية السيارة',
         lastUpdatedById: 'EMP_SUP1',
         lastUpdatedByName: 'سارة العتيبي',
@@ -3139,8 +3142,9 @@
         hasExtensions: false,
         internalStatus: 'تم الاستلام',
         priority: 'عادي',
-        assignedEmployeeIds: ['EMP_AG2'],
-        assignedEmployeeNames: ['نورة القحطاني'],
+        cardType: 'pickup_followup',
+        assignedEmployeeIds: ['EMP_AG2', 'EMP_AG1', 'EMP_DEV'],
+        assignedEmployeeNames: ['نورة القحطاني', 'خالد الحربي', 'المبرمج - مسؤول الموقع'],
         lastUpdateText: 'تم استلام السيارة وإغلاق العقد بنجاح',
         lastUpdatedById: 'EMP_AG2',
         lastUpdatedByName: 'نورة القحطاني',
@@ -3296,8 +3300,9 @@
         hasExtensions: false,
         internalStatus: 'تم التسليم',
         priority: 'مرتفع',
-        assignedEmployeeIds: ['EMP_AG1'],
-        assignedEmployeeNames: ['خالد الحربي'],
+        cardType: 'daily_followup',
+        assignedEmployeeIds: ['EMP_AG1', 'EMP_DEV'],
+        assignedEmployeeNames: ['خالد الحربي', 'المبرمج - مسؤول الموقع'],
         lastUpdateText: 'ينتهي العقد خلال ساعات — يلزم التواصل لعرض التمديد',
         lastUpdatedById: 'EMP_AG1',
         lastUpdatedByName: 'خالد الحربي',
@@ -3346,11 +3351,12 @@
         extensionsAmount: 253,
         totalAmount: 759,
         hasExtensions: true,
-        internalStatus: 'تم التمديد',
+        internalStatus: 'بانتظار رد العميل',
         priority: 'متوسط',
-        assignedEmployeeIds: ['EMP_AG2'],
-        assignedEmployeeNames: ['نورة القحطاني'],
-        lastUpdateText: 'تم تمديد العقد يوماً إضافياً وتنتهي الفترة الممددة قريباً',
+        cardType: 'customer_followup',
+        assignedEmployeeIds: ['EMP_AG2', 'EMP_AG1', 'EMP_DEV'],
+        assignedEmployeeNames: ['نورة القحطاني', 'خالد الحربي', 'المبرمج - مسؤول الموقع'],
+        lastUpdateText: 'بانتظار رد العميل حول موعد السداد وإثبات الهوية',
         lastUpdatedById: 'EMP_AG2',
         lastUpdatedByName: 'نورة القحطاني',
         lastUpdatedAt: closedRecent.iso,
@@ -3398,11 +3404,12 @@
         extensionsAmount: 0,
         totalAmount: 598,
         hasExtensions: false,
-        internalStatus: 'نشط الآن',
+        internalStatus: 'جديد',
         priority: 'مرتفع',
-        assignedEmployeeIds: ['EMP_AG1'],
-        assignedEmployeeNames: ['خالد الحربي'],
-        lastUpdateText: 'تجاوز وقت الانتهاء دون إغلاق أو تمديد — بانتظار التواصل العاجل',
+        cardType: 'reservation_followup',
+        assignedEmployeeIds: ['EMP_AG1', 'EMP_DEV'],
+        assignedEmployeeNames: ['خالد الحربي', 'المبرمج - مسؤول الموقع'],
+        lastUpdateText: 'تأكيد تفاصيل الحجز ومراجعة الشروط مع العميل',
         lastUpdatedById: 'EMP_SUP1',
         lastUpdatedByName: 'سارة العتيبي',
         lastUpdatedAt: closedRecent.iso,
@@ -3576,11 +3583,12 @@
         extensionsAmount: 0,
         totalAmount: 1334,
         hasExtensions: false,
-        internalStatus: 'مرفوض',
-        priority: 'عادي',
-        assignedEmployeeIds: ['EMP_AG2'],
-        assignedEmployeeNames: ['نورة القحطاني'],
-        lastUpdateText: 'انتهاء مهلة التأكيد من الفرع',
+        internalStatus: 'تم التواصل',
+        priority: 'متوسط',
+        cardType: 'company_followup',
+        assignedEmployeeIds: ['EMP_AG2', 'EMP_AG1', 'EMP_DEV'],
+        assignedEmployeeNames: ['نورة القحطاني', 'خالد الحربي', 'المبرمج - مسؤول الموقع'],
+        lastUpdateText: 'متابعة تغيير الشركة البديلة وتأكيد التوافر مع ذيب',
         lastUpdatedById: 'EMP_SUP1',
         lastUpdatedByName: 'سارة العتيبي',
         lastUpdatedAt: t1 + 'T14:10:00.000Z',
@@ -4015,20 +4023,92 @@
       });
     }
 
+    var seedApiRequests = [
+      {
+        id: 'REQ_SEED_1',
+        direction: 'inbound',
+        method: 'POST',
+        endpoint: '/api/crm?action=getDashboard',
+        action: 'getDashboard',
+        statusCode: 200,
+        latencyMs: 38,
+        requestId: 'req_sb_1001',
+        correlationId: 'cor_sb_dash',
+        errorMessage: '',
+        createdAt: t0 + 'T09:10:00.000Z'
+      },
+      {
+        id: 'REQ_SEED_2',
+        direction: 'outbound',
+        method: 'GET',
+        endpoint: 'https://api.rentalgate.net/v2/reservations?page=1&size=100',
+        action: 'rg_pull_reservations',
+        statusCode: 200,
+        latencyMs: 214,
+        requestId: 'req_sb_1002',
+        correlationId: 'cor_sb_sync',
+        errorMessage: '',
+        createdAt: t0 + 'T09:05:00.000Z'
+      }
+    ];
+
+    var seedErrorLogs = [
+      {
+        id: 'ERR_SEED_429',
+        errorCode: 'RG_RATE_LIMIT',
+        category: 'rate_limit',
+        severity: 'medium',
+        module: 'rgApiClient',
+        action: 'fetchPage(4)',
+        message: 'Rental Gate API returned HTTP 429; backed off automatically via Retry-After.',
+        rootCause: 'تجاوز حد الطلبات المتزامنة (Rate Limit 429) أثناء السحب الدفعي.',
+        suggestedFix: 'زيادة مهلة الفاصل بين الدفعات أو الإبقاء على Exponential Backoff.',
+        occurrences: 2,
+        firstSeenAt: t1 + 'T18:20:00.000Z',
+        lastSeenAt: t0 + 'T08:15:00.000Z',
+        resolutionStatus: 'resolved',
+        resolvedByName: 'المبرمج - مسؤول الموقع',
+        resolutionNote: 'تم تفعيل Retry-After التلقائي بنجاح.',
+        createdAt: t1 + 'T18:20:00.000Z'
+      },
+      {
+        id: 'ERR_SEED_OUTBOX',
+        errorCode: 'SHEETS_MIRROR_RETRY',
+        category: 'sync',
+        severity: 'low',
+        module: 'sheetsMirror',
+        action: 'flushOutboxItem',
+        message: 'Temporary Google Sheets Mirror webhook timeout; queued safely for retry.',
+        rootCause: 'بطء استجابة Google Apps Script Webhook لنسخة المرآة الثانوية.',
+        suggestedFix: 'البيانات الأساسية محفوظة في Neon PostgreSQL؛ يتم إعادة إرسال المرآة تلقائياً.',
+        occurrences: 1,
+        firstSeenAt: t0 + 'T09:30:00.000Z',
+        lastSeenAt: t0 + 'T09:30:00.000Z',
+        resolutionStatus: 'open',
+        resolvedByName: '',
+        resolutionNote: '',
+        createdAt: t0 + 'T09:30:00.000Z'
+      }
+    ];
+
     return {
       _schemaV3ExactRg: true,
       _schemaV4Ops: true,
+      _schemaV5Categories: true,
       employees: employees,
       reservations: reservations,
       extensions: extensions,
       assignments: assignments,
       followUps: followUps,
       followUpHistory: [],
+      followupCardOrders: {},
       problems: problems,
       problemUpdates: problemUpdates,
       activityLog: activityLog,
       notifications: notifications,
       syncLog: syncLog,
+      apiRequestLogs: seedApiRequests,
+      errorLogs: seedErrorLogs,
       announcements: announcements,
       customers: [],
       customerNotes: seedNotes,
@@ -4250,6 +4330,51 @@
         }
       }
 
+      if (!parsed.followupCardOrders || typeof parsed.followupCardOrders !== 'object') {
+        parsed.followupCardOrders = {};
+        dirty = true;
+      }
+      if (!Array.isArray(parsed.apiRequestLogs)) {
+        parsed.apiRequestLogs = defaults.apiRequestLogs || [];
+        dirty = true;
+      }
+      if (!Array.isArray(parsed.errorLogs)) {
+        parsed.errorLogs = defaults.errorLogs || [];
+        dirty = true;
+      }
+
+      if (!parsed._schemaV5Categories && Array.isArray(parsed.reservations)) {
+        var catPatchById = {
+          RES_1001: { cardType: 'extension_followup', addAssign: ['EMP_DEV'] },
+          RES_1002: { cardType: 'delivery_followup', addAssign: ['EMP_DEV'] },
+          RES_1003: { cardType: 'problem_followup', addAssign: ['EMP_AG1', 'EMP_DEV'] },
+          RES_1004: { cardType: 'pickup_followup', addAssign: ['EMP_AG1', 'EMP_DEV'] },
+          RES_1007: { cardType: 'daily_followup', addAssign: ['EMP_DEV'] },
+          RES_1008: { cardType: 'customer_followup', addAssign: ['EMP_AG1', 'EMP_DEV'], internalStatus: 'بانتظار رد العميل' },
+          RES_1009: { cardType: 'reservation_followup', addAssign: ['EMP_DEV'], internalStatus: 'جديد' },
+          RES_1012: { cardType: 'company_followup', addAssign: ['EMP_AG1', 'EMP_DEV'], internalStatus: 'تم التواصل' }
+        };
+        parsed.reservations.forEach(function (resRec) {
+          if (!resRec || typeof resRec !== 'object') return;
+          var pSpec = catPatchById[resRec.id];
+          if (pSpec) {
+            if (!resRec.cardType) resRec.cardType = pSpec.cardType;
+            if (pSpec.internalStatus && resRec.id !== 'RES_1008' && resRec.id !== 'RES_1009' && resRec.id !== 'RES_1012') {
+              resRec.internalStatus = pSpec.internalStatus;
+            } else if (pSpec.internalStatus) {
+              resRec.internalStatus = pSpec.internalStatus;
+            }
+            var curIds = Array.isArray(resRec.assignedEmployeeIds) ? resRec.assignedEmployeeIds.slice() : [];
+            (pSpec.addAssign || []).forEach(function (aid) {
+              if (curIds.indexOf(aid) === -1) curIds.push(aid);
+            });
+            resRec.assignedEmployeeIds = curIds;
+          }
+        });
+        parsed._schemaV5Categories = true;
+        dirty = true;
+      }
+
       if (Array.isArray(parsed.reservations)) {
         parsed.reservations.forEach(function (resRec) {
           if (!resRec || typeof resRec !== 'object') return;
@@ -4258,6 +4383,8 @@
           if (resRec.pinnedNoteByName === undefined) { resRec.pinnedNoteByName = ''; dirty = true; }
           if (resRec.pinnedNoteUpdatedAt === undefined) { resRec.pinnedNoteUpdatedAt = ''; dirty = true; }
           if (resRec.noAnswerCount === undefined) { resRec.noAnswerCount = 0; dirty = true; }
+          if (resRec.cardType === undefined) { resRec.cardType = ''; dirty = true; }
+          if (resRec.kanbanPosition === undefined) { resRec.kanbanPosition = 0; dirty = true; }
         });
       }
 
@@ -4306,18 +4433,23 @@
     };
   }
 
-  function appendSandboxActivity(db, user, actionType, entityType, entityId, details, changes) {
+  function appendSandboxActivity(db, user, actionType, entityType, entityId, details, changes, operationSource) {
     var rpAct = toRiyadhParts();
     db.activityLog.unshift({
       id: genId('ACT'),
       userId: user ? user.id : 'system',
       userName: user ? user.name : 'النظام',
+      actorName: user ? user.name : 'النظام',
       userRole: user ? user.role : 'system',
+      actorRole: user ? user.role : 'system',
       actionType: actionType,
+      action: actionType,
       entityType: entityType || '',
       entityId: entityId || '',
+      entityLabel: entityId || entityType || '',
       details: details || '',
       changes: Array.isArray(changes) ? changes : [],
+      operationSource: operationSource || 'ui',
       logDate: rpAct.date,
       logTime: rpAct.time,
       createdAt: rpAct.iso
@@ -5581,7 +5713,30 @@
           ? rawUserPins.slice(0, (core && core.MAX_PINNED_CRITICAL_RESERVATIONS) || 3)
           : [];
         var myFusList = db.followUps.filter(function (f) { return f && !f.deletedAt && f.employeeId === session.employeeId; });
-        var myAssignedList = db.reservations.filter(function (r) { return r && !r.deletedAt && (r.assignedEmployeeIds || []).indexOf(session.employeeId) !== -1; });
+        var openProbMap = {};
+        (db.problems || []).forEach(function (pr) {
+          if (pr && !pr.deletedAt && pr.status !== 'تم الحل' && pr.status !== 'مغلقة' && pr.reservationId) {
+            openProbMap[pr.reservationId] = true;
+          }
+        });
+        var savedOrderMap = (db.followupCardOrders && db.followupCardOrders[session.employeeId]) || {};
+        var todayRef = todayIso(0);
+        var myAssignedList = db.reservations
+          .filter(function (r) { return r && !r.deletedAt && (r.assignedEmployeeIds || []).indexOf(session.employeeId) !== -1; })
+          .map(function (r) {
+            var ordEntry = savedOrderMap[r.id];
+            var hasOpenProb = Boolean(r.hasProblem || openProbMap[r.id]);
+            var catObj = (core && core.classifyFollowUpCard)
+              ? core.classifyFollowUpCard(r, { hasOpenProblem: hasOpenProb, referenceDate: todayRef })
+              : null;
+            return Object.assign({}, r, {
+              kanbanPosition: ordEntry ? Number(ordEntry.sortOrder || 0) : Number(r.kanbanPosition || 0),
+              cardCategory: catObj
+            });
+          });
+        if (core && core.sortKanbanCardsBySavedOrder) {
+          myAssignedList = core.sortKanbanCardsBySavedOrder(myAssignedList, savedOrderMap);
+        }
         return {
           success: true,
           message: '',
@@ -5593,6 +5748,81 @@
             pinnedCriticalIds: myPinnedIds,
             assignedReservations: myAssignedList,
             assignedTotal: myAssignedList.length
+          },
+          error: null
+        };
+      }
+
+      case 'moveFollowUpCard': {
+        var mvResId = String(payload.reservationId || '').trim();
+        var mvIdx = db.reservations.findIndex(function (r) { return r && !r.deletedAt && (r.id === mvResId || r.reservationNumber === mvResId); });
+        if (mvIdx === -1) {
+          return { success: false, message: 'NOT_FOUND: الحجز غير موجود.', data: null, error: 'NOT_FOUND' };
+        }
+        var mvTarget = db.reservations[mvIdx];
+        var mvExpectedAt = String(payload.expectedUpdatedAt || '').trim();
+        if (mvExpectedAt && mvTarget.updatedAt && mvExpectedAt !== mvTarget.updatedAt) {
+          return { success: false, message: 'CONFLICT: تم تعديل البطاقة من مستخدم آخر.', data: null, error: 'CONFLICT' };
+        }
+        var mvNow = new Date().toISOString();
+        var mvNextStatus = String(payload.targetStatus || '').trim();
+        var mvPrevStatus = mvTarget.internalStatus || 'جديد';
+        if (mvNextStatus && mvNextStatus !== mvPrevStatus) {
+          mvTarget.internalStatus = mvNextStatus;
+          mvTarget.statusHistory = (core && core.appendStatusStageEntry)
+            ? core.appendStatusStageEntry(mvTarget.statusHistory || [], {
+                source: 'ui_kanban',
+                previousStatus: mvPrevStatus,
+                newStatus: mvNextStatus,
+                changedAt: mvNow,
+                changedById: session.employeeId,
+                changedByName: session.user.name,
+                note: 'نقل البطاقة عبر لوحة كانبان'
+              })
+            : (mvTarget.statusHistory || []);
+        }
+        var mvBucket = String(payload.targetBucket || '').trim() ||
+          ((core && core.resolveFollowUpKanbanBucketKey) ? core.resolveFollowUpKanbanBucketKey(mvTarget.internalStatus) : 'new');
+        var mvPos = Math.max(0, Math.round(Number(payload.targetIndex || 0)));
+        mvTarget.kanbanPosition = mvPos;
+        mvTarget.updatedAt = mvNow;
+        mvTarget.lastUpdatedAt = mvNow;
+        mvTarget.lastUpdatedById = session.employeeId;
+        mvTarget.lastUpdatedByName = session.user.name;
+
+        if (!db.followupCardOrders || typeof db.followupCardOrders !== 'object') db.followupCardOrders = {};
+        if (!db.followupCardOrders[session.employeeId]) db.followupCardOrders[session.employeeId] = {};
+        var orderedIdsList = Array.isArray(payload.orderedIds) ? payload.orderedIds.map(String).filter(Boolean) : [mvTarget.id];
+        orderedIdsList.forEach(function (cid, iOrd) {
+          db.followupCardOrders[session.employeeId][cid] = {
+            bucketKey: mvBucket,
+            sortOrder: iOrd,
+            cardType: (cid === mvTarget.id && mvTarget.cardType) ? mvTarget.cardType : ''
+          };
+          var oRec = db.reservations.find(function (x) { return x && x.id === cid; });
+          if (oRec) oRec.kanbanPosition = iOrd;
+        });
+
+        appendSandboxActivity(
+          db,
+          session.user,
+          'تحريك بطاقة متابعة',
+          'Reservation',
+          mvTarget.reservationNumber || mvTarget.id,
+          'العمود: ' + mvBucket + ' · الترتيب: #' + (mvPos + 1),
+          mvNextStatus && mvNextStatus !== mvPrevStatus
+            ? [{ field: 'internalStatus', label: 'الحالة', before: mvPrevStatus, after: mvNextStatus }]
+            : [{ field: 'kanbanPosition', label: 'الترتيب', before: '-', after: '#' + (mvPos + 1) }],
+          'ui_kanban'
+        );
+        saveSandboxDb(db);
+        return {
+          success: true,
+          message: 'تم حفظ ترتيب وحالة البطاقة.',
+          data: {
+            reservation: mvTarget,
+            bucketKey: mvBucket,
+            orderedIds: orderedIdsList
           },
           error: null
         };
@@ -6235,8 +6465,24 @@
         if (empDis.role === 'developer' && session.role !== 'developer') {
           return { success: false, message: 'FORBIDDEN: إيقاف أو تشغيل حساب المبرمج متاح للمبرمج فقط.', data: null, error: 'FORBIDDEN' };
         }
+        var expEmpDisAt = payload && payload.expectedUpdatedAt ? String(payload.expectedUpdatedAt).trim() : '';
+        var curEmpDisAt = String(empDis.updatedAt || '').trim();
+        if (expEmpDisAt && curEmpDisAt && expEmpDisAt !== curEmpDisAt) {
+          return {
+            success: false,
+            message: 'CONFLICT_STALE_DATA: تم تعديل حالة الموظف من جلسة أو مستخدم آخر — تمت مزامنة أحدث حالة من الخادم.',
+            data: {
+              entityType: 'Employee',
+              entityId: empDis.id,
+              serverRecord: sanitizeEmp(empDis),
+              conflictingFields: ['status']
+            },
+            error: 'CONFLICT_STALE_DATA'
+          };
+        }
+        var prevDisStatus = empDis.status || 'active';
         var targetDisStatus = payload.status === 'active' ? 'active' : 'disabled';
-        if (targetDisStatus !== 'active' && empDis.status === 'active') {
+        if (targetDisStatus !== 'active' && prevDisStatus === 'active') {
           if (empDis.role === 'developer' && db.employees.filter(function (e) { return e.id !== empDis.id && e.role === 'developer' && e.status === 'active'; }).length < 1) {
             return { success: false, message: 'FORBIDDEN: لا يمكن إيقاف آخر حساب مبرمج نشط في النظام.', data: null, error: 'FORBIDDEN' };
           }
@@ -6249,7 +6495,15 @@
         if (empDis.status === 'disabled') {
           db.sessions.forEach(function (s) { if (s.employeeId === empDis.id) s.isRevoked = true; });
         }
-        appendSandboxActivity(db, session.user, empDis.status === 'disabled' ? 'إيقاف نشاط موظف' : 'تشغيل نشاط موظف', 'Employee', empDis.id, empDis.name);
+        appendSandboxActivity(
+          db,
+          session.user,
+          empDis.status === 'disabled' ? 'إيقاف نشاط موظف' : 'تشغيل نشاط موظف',
+          'Employee',
+          empDis.id,
+          empDis.name,
+          [{ field: 'status', label: 'حالة الحساب', before: prevDisStatus, after: empDis.status }]
+        );
         saveSandboxDb(db);
         return { success: true, message: empDis.status === 'disabled' ? 'تم إيقاف نشاط الموظف بنجاح.' : 'تم تشغيل نشاط الموظف بنجاح.', data: sanitizeEmp(empDis), error: null };
       }
@@ -6422,11 +6676,18 @@
       }
 
       case 'getActivityLogs': {
+        var actSearch = String(payload.search || '').trim().toLowerCase();
+        var actSource = String(payload.operationSource || '').trim().toLowerCase();
         var logs = db.activityLog.filter(function (l) {
           if (!core.canUserPerform(session.user, 'view_all_logs') && l.userId !== session.employeeId) return false;
           if (payload.userId && l.userId !== payload.userId) return false;
           if (payload.actionType && l.actionType !== payload.actionType) return false;
           if (payload.date && l.logDate !== payload.date) return false;
+          if (actSource && String(l.operationSource || 'ui').toLowerCase() !== actSource) return false;
+          if (actSearch) {
+            var hay = [l.userName, l.actorName, l.actionType, l.action, l.entityId, l.entityLabel, l.details].join(' ').toLowerCase();
+            if (hay.indexOf(actSearch) === -1) return false;
+          }
           return true;
         });
         var logTotal = logs.length;
@@ -10334,6 +10595,258 @@
         };
       }
 
+      case 'getDeveloperControlCenter': {
+        if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
+          return { success: false, message: 'FORBIDDEN: مركز تحكم المطور متاح للمبرمج فقط.', data: null, error: 'FORBIDDEN' };
+        }
+        var reqListAll = Array.isArray(db.apiRequestLogs) ? db.apiRequestLogs : [];
+        var errListAll = Array.isArray(db.errorLogs) ? db.errorLogs : [];
+        var openErrs = errListAll.filter(function (e) { return e && e.resolutionStatus !== 'resolved'; });
+        var critOpen = openErrs.filter(function (e) { return e && e.severity === 'critical'; });
+        var avgLat = reqListAll.length
+          ? Math.round(reqListAll.reduce(function (a, b) { return a + Number(b.latencyMs || 0); }, 0) / reqListAll.length)
+          : 18;
+        var reqMonFiltered = reqListAll.filter(function (r) {
+          if (payload.direction && r.direction !== payload.direction) return false;
+          if (payload.statusGroup === '2xx' && (r.statusCode < 200 || r.statusCode >= 300)) return false;
+          if (payload.statusGroup === '4xx' && (r.statusCode < 400 || r.statusCode >= 500)) return false;
+          if (payload.statusGroup === '5xx' && r.statusCode < 500) return false;
+          if (payload.requestSearch) {
+            var q = String(payload.requestSearch).toLowerCase();
+            if ((String(r.endpoint || '') + ' ' + String(r.requestId || '') + ' ' + String(r.action || '')).toLowerCase().indexOf(q) === -1) return false;
+          }
+          return true;
+        });
+        var errFiltered = errListAll.filter(function (e) {
+          if (payload.errorStatus && payload.errorStatus !== 'all' && e.resolutionStatus !== payload.errorStatus) return false;
+          if (payload.errorSeverity && e.severity !== payload.errorSeverity) return false;
+          if (payload.errorSearch) {
+            var q = String(payload.errorSearch).toLowerCase();
+            if ((String(e.errorCode || '') + ' ' + String(e.module || '') + ' ' + String(e.message || '')).toLowerCase().indexOf(q) === -1) return false;
+          }
+          return true;
+        });
+        var sw = db.syncWorkerState || {};
+        var auditAll = (db.activityLog || []).filter(function (l) {
+          if (payload.operationSource && String(l.operationSource || 'ui') !== payload.operationSource) return false;
+          if (payload.auditSearch) {
+            var q = String(payload.auditSearch).toLowerCase();
+            if ((String(l.userName || '') + ' ' + String(l.actionType || '') + ' ' + String(l.entityId || '')).toLowerCase().indexOf(q) === -1) return false;
+          }
+          return true;
+        });
+        return {
+          success: true,
+          message: '',
+          data: {
+            generatedAt: new Date().toISOString(),
+            overview: {
+              overallHealth: critOpen.length > 0 ? 'degraded' : 'healthy',
+              dbStatus: 'healthy',
+              dbLatencyMs: 6,
+              dbProviderLabel: 'Sandbox Local Store (Preview)',
+              dbName: 'rg_sandbox_v5',
+              apiStatus: 'healthy',
+              hasDirectToken: false,
+              hasGasMirror: false,
+              gasConfigured: false,
+              syncHealthStatus: sw.autoSyncEnabled !== false ? 'healthy' : 'degraded',
+              workerStatus: sw.status || (sw.autoSyncEnabled !== false ? 'running' : 'stopped'),
+              autoSyncEnabled: sw.autoSyncEnabled !== false,
+              lastSuccessAt: sw.lastSuccessAt || (db.syncLog && db.syncLog[0] && db.syncLog[0].finishedAt) || '',
+              lastRunAt: sw.lastRunAt || '',
+              openErrorsCount: openErrs.length,
+              criticalOpenErrorsCount: critOpen.length,
+              slowQueriesCount: 0,
+              outboxBacklogCount: 0,
+              version: { version: '2026.12.09' }
+            },
+            database: {
+              connected: true,
+              latencyMs: 6,
+              error: '',
+              pool: {
+                totalConnections: 1,
+                activeConnections: 1,
+                idleConnections: 0,
+                waitingRequests: 0,
+                poolUtilizationPct: 10,
+                avgQueryMs: 4,
+                maxQueryMs: 14,
+                totalQueries: Math.max(12, reqListAll.length),
+                sqlErrorsCount: 0,
+                transactionFailures: 0,
+                slowQueriesCount: 0,
+                recoveryCount: 0
+              },
+              recentSlowQueries: [],
+              pgStatSlowQueries: []
+            },
+            sync: {
+              workerStatus: sw.status || (sw.autoSyncEnabled !== false ? 'running' : 'stopped'),
+              autoSyncEnabled: sw.autoSyncEnabled !== false,
+              isSyncing: Boolean(sw.isSyncing),
+              lastCheckpointStatus: 'completed',
+              lastSuccessAt: sw.lastSuccessAt || (db.syncLog && db.syncLog[0] && db.syncLog[0].finishedAt) || '',
+              consecutiveErrors: Number(sw.consecutiveErrors || 0),
+              lastError: sw.lastError || '',
+              lastSync: (db.syncLog && db.syncLog[0]) || null,
+              checkpoint: { cursor_value: String((db.reservations || []).length), last_status: 'completed', last_success_at: sw.lastSuccessAt || '' },
+              outbox: { pending: 0, retry: 0, processing: 0, deadLetter: 0, failed: 0, completed: 4, cancelled: 0, staleLocked: 0 },
+              lockState: { locked: false, holder: '' },
+              failedLogs: (db.syncLog || []).filter(function (l) { return l.status !== 'success'; })
+            },
+            requestMonitor: {
+              items: reqMonFiltered.slice(0, 60),
+              summary: { avgLatencyMs: avgLat, errorCount: reqListAll.filter(function (r) { return r.statusCode >= 400 || r.statusCode === 0; }).length }
+            },
+            errorCenter: {
+              items: errFiltered,
+              counts: {
+                total: errListAll.length,
+                open: openErrs.length,
+                resolved: errListAll.length - openErrs.length,
+                criticalOpen: critOpen.length
+              }
+            },
+            auditLog: {
+              items: auditAll.slice(0, 40),
+              total: auditAll.length
+            }
+          },
+          error: null
+        };
+      }
+
+      case 'getApiRequestMonitor': {
+        if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
+          return { success: false, message: 'FORBIDDEN', data: null, error: 'FORBIDDEN' };
+        }
+        var reqAll = Array.isArray(db.apiRequestLogs) ? db.apiRequestLogs : [];
+        var filteredReqs = reqAll.filter(function (r) {
+          if (payload.direction && r.direction !== payload.direction) return false;
+          if (payload.statusGroup === '2xx' && (r.statusCode < 200 || r.statusCode >= 300)) return false;
+          if (payload.statusGroup === '4xx' && (r.statusCode < 400 || r.statusCode >= 500)) return false;
+          if (payload.statusGroup === '5xx' && r.statusCode < 500) return false;
+          if (payload.search) {
+            var q = String(payload.search).toLowerCase();
+            if ((String(r.endpoint || '') + ' ' + String(r.requestId || '') + ' ' + String(r.action || '')).toLowerCase().indexOf(q) === -1) return false;
+          }
+          return true;
+        });
+        return {
+          success: true,
+          message: '',
+          data: {
+            items: filteredReqs.slice(0, Number(payload.limit || 80)),
+            summary: {
+              avgLatencyMs: filteredReqs.length ? Math.round(filteredReqs.reduce(function (a, b) { return a + Number(b.latencyMs || 0); }, 0) / filteredReqs.length) : 0,
+              errorCount: filteredReqs.filter(function (r) { return r.statusCode >= 400 || r.statusCode === 0; }).length
+            }
+          },
+          error: null
+        };
+      }
+
+      case 'getErrorCenter': {
+        if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
+          return { success: false, message: 'FORBIDDEN', data: null, error: 'FORBIDDEN' };
+        }
+        var errsAll = Array.isArray(db.errorLogs) ? db.errorLogs : [];
+        var errsFilt = errsAll.filter(function (e) {
+          if (payload.status && payload.status !== 'all' && e.resolutionStatus !== payload.status) return false;
+          if (payload.severity && e.severity !== payload.severity) return false;
+          if (payload.search) {
+            var q = String(payload.search).toLowerCase();
+            if ((String(e.errorCode || '') + ' ' + String(e.module || '') + ' ' + String(e.message || '')).toLowerCase().indexOf(q) === -1) return false;
+          }
+          return true;
+        });
+        var openCnt = errsAll.filter(function (e) { return e && e.resolutionStatus !== 'resolved'; }).length;
+        var critCnt = errsAll.filter(function (e) { return e && e.resolutionStatus !== 'resolved' && e.severity === 'critical'; }).length;
+        return {
+          success: true,
+          message: '',
+          data: {
+            items: errsFilt,
+            counts: { total: errsAll.length, open: openCnt, resolved: errsAll.length - openCnt, criticalOpen: critCnt }
+          },
+          error: null
+        };
+      }
+
+      case 'resolveSystemError':
+      case 'reopenSystemError': {
+        if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
+          return { success: false, message: 'FORBIDDEN', data: null, error: 'FORBIDDEN' };
+        }
+        var targetErrId = String(payload.errorId || payload.id || '').trim();
+        var targetErr = (db.errorLogs || []).find(function (e) { return e && e.id === targetErrId; });
+        if (!targetErr) {
+          return { success: false, message: 'NOT_FOUND', data: null, error: 'NOT_FOUND' };
+        }
+        var isResolveAction = action === 'resolveSystemError';
+        targetErr.resolutionStatus = isResolveAction ? 'resolved' : 'open';
+        targetErr.resolvedByName = isResolveAction ? session.user.name : '';
+        targetErr.resolutionNote = String(payload.note || '').trim();
+        appendSandboxActivity(
+          db,
+          session.user,
+          isResolveAction ? 'تحديد خطأ كمحلول' : 'إعادة فتح سجل خطأ',
+          'SystemError',
+          targetErr.id,
+          targetErr.errorCode + ' — ' + (targetErr.resolutionNote || targetErr.resolutionStatus),
+          [{ field: 'resolutionStatus', label: 'حالة الخطأ', before: isResolveAction ? 'open' : 'resolved', after: targetErr.resolutionStatus }],
+          'dev_control'
+        );
+        saveSandboxDb(db);
+        return { success: true, message: '', data: { entry: targetErr }, error: null };
+      }
+
+      case 'runSystemDiagnosticsSuite': {
+        if (session.role !== 'developer' || !core.canUserPerform(session.user, 'manage_developer_tools')) {
+          return { success: false, message: 'FORBIDDEN', data: null, error: 'FORBIDDEN' };
+        }
+        var diagScope = String(payload.scope || 'all').toLowerCase();
+        var wantsCheck = function (k) { return diagScope === 'all' || diagScope === k; };
+        var diagChecks = [];
+        if (wantsCheck('database') || wantsCheck('health')) {
+          diagChecks.push({ key: 'database', title: 'اختبار قاعدة البيانات والبنية', status: 'pass', latencyMs: 6, summary: 'تخزين المعاينة المحلية سليم (' + (db.reservations || []).length + ' حجز · ' + (db.employees || []).length + ' موظف).', details: {} });
+        }
+        if (wantsCheck('api') || wantsCheck('health')) {
+          diagChecks.push({ key: 'api', title: 'اختبار اتصال ومصادقة Rental Gate API', status: 'pass', latencyMs: 14, summary: 'واجهة الوكيل جاهزة ومتوافقة مع قواعد إخفاء الأسرار.', details: {} });
+        }
+        if (wantsCheck('sync') || wantsCheck('health')) {
+          diagChecks.push({ key: 'sync', title: 'اختبار محرك المزامنة وقائمة Outbox', status: 'pass', latencyMs: 8, summary: 'عناصر عالقة: 0 · dead-letter: 0 · تحكم الإيقاف والاستئناف فعال.', details: {} });
+        }
+        if (wantsCheck('integrity') || wantsCheck('health')) {
+          diagChecks.push({ key: 'integrity', title: 'فحص سلامة وتكامل السجلات والتصنيفات', status: 'pass', latencyMs: 9, summary: 'تكامل البيانات سليم 100% (0 تكرار · 0 تصنيفات عامة).', details: {} });
+        }
+        if (wantsCheck('permissions') || wantsCheck('health')) {
+          diagChecks.push({ key: 'permissions', title: 'اختبار مصفوفة الصلاحيات وعزل مركز المطور', status: 'pass', latencyMs: 3, summary: 'صلاحيات RBAC سليمة: المبرمج فقط يملك manage_developer_tools.', details: {} });
+        }
+        if (wantsCheck('ui') || wantsCheck('health')) {
+          diagChecks.push({ key: 'ui_assets', title: 'فحص ملفات الواجهة ومحرك السحب والإفلات', status: 'pass', latencyMs: 4, summary: 'ملفات core.js و dragEngine.js و followups.js و devControlCenter.js متاحة.', details: {} });
+        }
+        var diagId = 'DIAG_SB_' + Date.now();
+        appendSandboxActivity(db, session.user, 'تشغيل فحص تشخيصي للنظام', 'SystemDiagnostics', diagId, 'نطاق: ' + diagScope + ' (' + diagChecks.length + ' فحوصات)', [], 'dev_control');
+        saveSandboxDb(db);
+        return {
+          success: true,
+          message: '',
+          data: {
+            runId: diagId,
+            scope: diagScope,
+            executedAt: new Date().toISOString(),
+            durationMs: 44,
+            overallStatus: 'pass',
+            summary: { total: diagChecks.length, passed: diagChecks.length, warnings: 0, failed: 0 },
+            checks: diagChecks
+          },
+          error: null
+        };
+      }
+
       default:
         return { success: false, message: 'الإجراء غير مدعوم.', data: null, error: 'UNKNOWN_ACTION' };
     }
@@ -11657,6 +12170,8 @@
 
   var clientSpamStateByToken = {};
   var syncProgressSeq = 0;
+  var mutationOutcomeSeq = 0;
+  var lastMutationOutcome = null;
   var FOREGROUND_SYNC_ACTIONS = {
     syncRentalGate: true,
     pullReservations: true,
@@ -11918,6 +12433,8 @@
         return runExecuteCall();
       }
       var syncOk = false;
+      var syncOutData = null;
+      var syncErrMsg = '';
       emitSyncProgress('start', {
         requestId: syncReqId,
         action: action,
@@ -11926,13 +12443,22 @@
       try {
         var outRes = await runExecuteCall();
         syncOk = Boolean(outRes && outRes.success);
+        syncOutData = outRes && outRes.data ? outRes.data : null;
+        if (!syncOk && outRes) {
+          syncErrMsg = String(outRes.message || outRes.error || '');
+        }
         return outRes;
+      } catch (execErr) {
+        syncErrMsg = String(execErr && execErr.message ? execErr.message : execErr || '');
+        throw execErr;
       } finally {
         emitSyncProgress('end', {
           requestId: syncReqId,
           action: action,
           timestamp: Date.now(),
-          success: syncOk
+          success: syncOk,
+          result: syncOutData,
+          errorMessage: syncErrMsg
         });
       }
     }
@@ -11962,7 +12488,34 @@
         networkFailed = false;
 
         if (!transportUrl) {
+          var sbT0 = Date.now();
           parsed = sandboxExecute(action, token, payload);
+          if (
+            action !== 'getDeveloperControlCenter' &&
+            action !== 'getApiRequestMonitor' &&
+            action !== 'getNotifications' &&
+            action !== 'heartbeat'
+          ) {
+            try {
+              var sbDbLog = loadSandboxDb();
+              if (!Array.isArray(sbDbLog.apiRequestLogs)) sbDbLog.apiRequestLogs = [];
+              sbDbLog.apiRequestLogs.unshift({
+                id: 'REQ_SB_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+                direction: 'inbound',
+                method: 'POST',
+                endpoint: '/api/crm?action=' + action,
+                action: action,
+                statusCode: (parsed && parsed.success) ? 200 : 400,
+                latencyMs: Math.max(2, Date.now() - sbT0),
+                requestId: 'req_sb_' + Math.random().toString(36).slice(2, 9),
+                correlationId: '',
+                errorMessage: (parsed && !parsed.success) ? String(parsed.message || '') : '',
+                createdAt: new Date().toISOString()
+              });
+              if (sbDbLog.apiRequestLogs.length > 90) sbDbLog.apiRequestLogs.length = 90;
+              saveSandboxDb(sbDbLog);
+            } catch (_eLogReq) {}
+          }
         } else if (backendUrl) {
           var bTimeoutId = null;
           var bTimedOut = false;
@@ -12569,6 +13122,16 @@
           }
         }
       }
+      if (!policy.cacheable && action !== 'reportClientError' && action !== 'heartbeat' && action !== 'getDeltaSync' && action !== 'ping') {
+        mutationOutcomeSeq += 1;
+        lastMutationOutcome = {
+          seq: mutationOutcomeSeq,
+          action: action,
+          success: Boolean(parsed && parsed.success),
+          error: (parsed && !parsed.success) ? String(parsed.error || parsed.message || 'ERROR') : '',
+          at: Date.now()
+        };
+      }
       return parsed;
       } finally {
         if (isNotifMutAction && callNotifSt.inFlightCount > 0) {
@@ -13013,7 +13576,9 @@
             requestId: queueSyncId,
             action: 'syncOfflineQueue',
             timestamp: Date.now(),
-            success: failed === 0
+            success: failed === 0,
+            result: { synced: synced, failed: failed },
+            errorMessage: failed > 0 ? 'تعذر رفع بعض العمليات من قائمة الانتظار.' : ''
           });
         }
       }
@@ -13097,6 +13662,11 @@
     syncOfflineQueue: syncOfflineQueue,
     applyDeltaSyncToCache: applyDeltaSyncToCache,
     abortRequest: abortRequest,
+    getMutationSeq: function () { return mutationOutcomeSeq; },
+    getLastMutationOutcome: function (afterSeq) {
+      if (!lastMutationOutcome || (afterSeq !== undefined && lastMutationOutcome.seq <= afterSeq)) return null;
+      return Object.assign({}, lastMutationOutcome);
+    },
     callApi: callApi,
     pingGasUrl: pingGasUrl
   };

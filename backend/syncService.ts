@@ -257,6 +257,8 @@ export function mapReservationRowToClient(row: any, includeRaw = false): Record<
     paidAmount: num(row.paid_amount ?? row.paidAmount, 0),
     hasExtensions: boolVal(row.has_extensions ?? row.hasExtensions),
     internalStatus: str(row.internal_status ?? row.internalStatus),
+    cardType: crmCore.normalizeFollowUpCategoryKey ? crmCore.normalizeFollowUpCategoryKey(row.card_type ?? row.cardType) : str(row.card_type ?? row.cardType),
+    kanbanPosition: Math.max(0, Math.floor(num(row.kanban_position ?? row.kanbanPosition, 0))),
     priority: str(row.priority || 'عادي'),
     assignedEmployeeIds: parseJsonArray<string>(row.assigned_employee_ids ?? row.assignedEmployeeIds),
     assignedEmployeeNames: parseJsonArray<string>(row.assigned_employee_names ?? row.assignedEmployeeNames),
@@ -5628,13 +5630,38 @@ interface ActiveSyncRunState {
   lockOwner: string;
   startedAt: string;
   startedMs: number;
-  phase: 'starting' | 'fetching_api' | 'backfilling' | 'processing_db' | 'mirroring' | 'retrying_failed' | 'completed' | 'cancelled' | 'error';
+  phase:
+    | 'starting'
+    | 'connecting'
+    | 'verifying_connection'
+    | 'fetching_api'
+    | 'fetching_bookings'
+    | 'processing_pages'
+    | 'backfilling'
+    | 'processing_db'
+    | 'updating_db'
+    | 'verifying_integrity'
+    | 'mirroring'
+    | 'retrying_failed'
+    | 'finishing'
+    | 'completed'
+    | 'cancelled'
+    | 'error';
   cancelRequested: boolean;
   stopRequestedAt: string;
   processedCount: number;
   remainingCount: number;
   failedCount: number;
   retryCount: number;
+  fetchedCount: number;
+  savedCount: number;
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  duplicateCount: number;
+  totalExpected: number;
+  currentPage: number;
+  totalPages: number;
   apiResponseMs: number;
   dbProcessingMs: number;
   authError?: Error | null;
@@ -6014,13 +6041,22 @@ export async function pullFromRentalGateDirect(
     lockOwner,
     startedAt: pullStartedIso,
     startedMs: pullStartedMs,
-    phase: 'starting',
+    phase: 'connecting',
     cancelRequested: false,
     stopRequestedAt: '',
     processedCount: 0,
     remainingCount: 0,
     failedCount: 0,
     retryCount: 0,
+    fetchedCount: 0,
+    savedCount: 0,
+    importedCount: 0,
+    updatedCount: 0,
+    skippedCount: 0,
+    duplicateCount: 0,
+    totalExpected: 0,
+    currentPage: 0,
+    totalPages: 0,
     apiResponseMs: 0,
     dbProcessingMs: 0,
     authError: null,
@@ -6036,6 +6072,9 @@ export async function pullFromRentalGateDirect(
   };
   void emitSyncWorkerStatusRealtime(executor, 'syncWorkerStarted', actor?.id || 'SYSTEM_AUTO_SYNC').catch(() => undefined);
   try {
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState.phase = 'verifying_connection';
+    }
     const serverCfg = await resolveServerConfig(executor);
     const tokenCheck = validateRgToken(serverCfg.rgToken);
     if (!tokenCheck.valid) {
@@ -6249,6 +6288,17 @@ export async function pullFromRentalGateDirect(
           added++;
         }
 
+        if (activeSyncRunState?.runId === runId && endpoint === 'reservations/filter') {
+          activeSyncRunState.currentPage = pages;
+          if (latestReportedTotalPages !== null) activeSyncRunState.totalPages = latestReportedTotalPages;
+          if (latestReportedTotalElements !== null) activeSyncRunState.totalExpected = latestReportedTotalElements;
+          activeSyncRunState.fetchedCount = items.length;
+          activeSyncRunState.duplicateCount = duplicateRowsSkipped;
+          if (pages > 1) {
+            activeSyncRunState.phase = 'processing_pages';
+          }
+        }
+
         // Detect 1-based clamping (?page=0 returned page 1, so ?page=1 returned page 1 again with added=0)
         const isFirstProbeDuplicate = step === 1 && !usedExplicitNext && !usedCursor && !usedOffset && parsedPage.rows.length > 0 && added === 0;
         if (isFirstProbeDuplicate) {
@@ -6350,7 +6400,7 @@ export async function pullFromRentalGateDirect(
     };
 
     if (activeSyncRunState?.runId === runId) {
-      activeSyncRunState.phase = 'fetching_api';
+      activeSyncRunState.phase = 'fetching_bookings';
     }
     const apiFetchStartedMs = Date.now();
     const [resPaged, extPaged, canPaged, rccPaged] = await Promise.all([
@@ -6720,9 +6770,15 @@ export async function pullFromRentalGateDirect(
 
     throwIfSyncCancelled();
     const apiResponseMs = Math.max(1, Date.now() - apiFetchStartedMs);
+    const totalDuplicateSkipped =
+      resPaged.duplicateRowsSkipped + extPaged.duplicateRowsSkipped + canPaged.duplicateRowsSkipped + rccPaged.duplicateRowsSkipped;
     if (activeSyncRunState?.runId === runId) {
       activeSyncRunState.apiResponseMs = apiResponseMs;
-      activeSyncRunState.phase = 'processing_db';
+      activeSyncRunState.fetchedCount = resPaged.items.length;
+      activeSyncRunState.duplicateCount = totalDuplicateSkipped;
+      activeSyncRunState.skippedCount = excludedFilteredCount + rangeFilteredCount + dedupeCollapsedCount;
+      activeSyncRunState.totalExpected = Math.max(activeSyncRunState.totalExpected, totalInSource, filteredRes.length);
+      activeSyncRunState.phase = 'updating_db';
     }
     const dbProcessStartedMs = Date.now();
     let syncResult = await ingestIncrementalSyncBatch(executor, {
@@ -6747,8 +6803,7 @@ export async function pullFromRentalGateDirect(
       rangeFilteredCount,
       dedupeCollapsedCount,
       resNonProbeDuplicatesSkipped: resPaged.nonProbeDuplicatesSkipped,
-      duplicateSourceRowsSkipped:
-        resPaged.duplicateRowsSkipped + extPaged.duplicateRowsSkipped + canPaged.duplicateRowsSkipped + rccPaged.duplicateRowsSkipped,
+      duplicateSourceRowsSkipped: totalDuplicateSkipped,
       reservations: filteredRes,
       extensions: dedupedExt,
       runId,
@@ -6756,6 +6811,16 @@ export async function pullFromRentalGateDirect(
       retryCount: activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
       remainingCount: 0
     } as any);
+
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState.importedCount = num(syncResult.importedCount, 0);
+      activeSyncRunState.updatedCount = num(syncResult.updatedCount, 0);
+      activeSyncRunState.savedCount = num(syncResult.savedOrUpdatedCount, 0);
+      activeSyncRunState.processedCount = num(syncResult.savedOrUpdatedCount, 0);
+      activeSyncRunState.failedCount = num(syncResult.failedCount, 0);
+      activeSyncRunState.remainingCount = num(syncResult.missingLocalCount, 0);
+      activeSyncRunState.phase = 'verifying_integrity';
+    }
 
     // Automatic targeted recovery pass if any source or eligible booking IDs are missing/mismatched
     const recoveryTargetIds = (!appliedRange?.hasCustomRange)
@@ -6911,6 +6976,17 @@ export async function pullFromRentalGateDirect(
       }
     }
 
+    if (syncResult.status === 'success') {
+      await executor.query(
+        `UPDATE sync_checkpoints
+         SET last_status = 'success',
+             last_error = '',
+             meta = COALESCE(meta, '{}'::jsonb) - 'authBlocked' - 'authBlockedTokenHash' - 'authBlockedStatus' - 'authBlockedAt' - 'authBlockedMessage' - 'lastBlockedAttemptAt',
+             updated_at = NOW()
+         WHERE source = 'rental_gate_direct'`
+      ).catch(() => undefined);
+    }
+
     // Alert supervisors/admins and log whenever any discrepancy remains after auto-recovery
     const hasCountOrMissingGap =
       syncResult.missingLocalCount > 0 ||
@@ -7002,6 +7078,16 @@ export async function pullFromRentalGateDirect(
     const dbProcessingMs = Math.max(1, Date.now() - dbProcessStartedMs);
     const totalDurationMs = Math.max(1, Date.now() - pullStartedMs);
     const retryCountOut = activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0;
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState.dbProcessingMs = dbProcessingMs;
+      activeSyncRunState.importedCount = num(syncResult.importedCount, 0);
+      activeSyncRunState.updatedCount = num(syncResult.updatedCount, 0);
+      activeSyncRunState.savedCount = num(syncResult.savedOrUpdatedCount, 0);
+      activeSyncRunState.processedCount = num(syncResult.savedOrUpdatedCount, 0);
+      activeSyncRunState.failedCount = num(syncResult.failedCount, 0);
+      activeSyncRunState.remainingCount = num(syncResult.missingLocalCount, 0);
+      activeSyncRunState.phase = 'finishing';
+    }
     const finishedIso = new Date().toISOString();
     await recordWorkerSyncOutcome(executor, {
       triggerType,
@@ -7267,6 +7353,15 @@ export async function retryFailedSyncRecords(
     remainingCount: targetIds.length,
     failedCount: 0,
     retryCount: 0,
+    fetchedCount: 0,
+    savedCount: 0,
+    importedCount: 0,
+    updatedCount: 0,
+    skippedCount: 0,
+    duplicateCount: 0,
+    totalExpected: targetIds.length,
+    currentPage: 0,
+    totalPages: 0,
     apiResponseMs: 0,
     dbProcessingMs: 0,
     abortController: runAbortController

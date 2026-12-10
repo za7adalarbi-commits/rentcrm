@@ -19,6 +19,7 @@ import { dispatchCrmRequest } from '../backend/router.js';
 import { applyUnifiedConnectionSetup, getSetupCapabilities } from '../backend/setupService.js';
 import { fetchGasServerSide } from '../backend/gasProxy.js';
 import { FIXED_SERVER_CONFIG } from '../backend/fixedConfig.js';
+import { recordApiRequestMetric } from '../backend/requestMonitor.js';
 import { resolveServerConfig } from '../backend/serverConfig.js';
 import { attachAppVersionHeaders } from '../backend/versionManifest.js';
 
@@ -114,9 +115,14 @@ async function verifyGeneralManagerCredentials(
 }
 
 export default async function handler(req: any, res: any) {
+  const reqStartedMs = Date.now();
+  const requestId = String(req.headers?.['x-request-id'] || '').trim() || `rid_${crypto.randomBytes(6).toString('hex')}`;
+  const correlationId = String(req.headers?.['x-correlation-id'] || '').trim() || requestId;
   attachAppVersionHeaders(res);
   if (typeof res.setHeader === 'function') {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('X-Request-Id', requestId);
+    res.setHeader('X-Correlation-Id', correlationId);
   }
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -399,9 +405,32 @@ export default async function handler(req: any, res: any) {
       }
     }
 
+    const elapsedMs = Math.max(1, Date.now() - reqStartedMs);
+    if (action && action !== 'getApiRequestMonitor' && action !== 'getDeveloperControlCenter' && action !== 'getDeltaSync') {
+      void recordApiRequestMetric(executor, {
+        requestId,
+        correlationId,
+        direction: 'inbound',
+        endpoint: `/api/crm?action=${action}`,
+        method: String(req.method || 'POST'),
+        statusCode: result.success ? 200 : (/^UNAUTHORIZED/i.test(String(result.error || '')) ? 401 : (/^FORBIDDEN/i.test(String(result.error || '')) ? 403 : 400)),
+        durationMs: elapsedMs,
+        errorMessage: result.success ? '' : String(result.message || result.error || '')
+      });
+    }
     res.status(200).json(result);
   } catch (err: any) {
     console.error('Unhandled /api/crm error:', err);
+    void recordApiRequestMetric(null, {
+      requestId,
+      correlationId,
+      direction: 'inbound',
+      endpoint: '/api/crm',
+      method: String(req.method || 'POST'),
+      statusCode: 500,
+      durationMs: Math.max(1, Date.now() - reqStartedMs),
+      errorMessage: String(err?.message || 'INTERNAL_SERVER_ERROR')
+    });
     if (!res.headersSent) {
       res.status(500).json({
         success: false,

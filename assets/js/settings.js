@@ -66,6 +66,7 @@
     var tf = (ctx && ctx.getTimeFormat) ? ctx.getTimeFormat() : ((root.RGApp && root.RGApp.getTimeFormat) ? root.RGApp.getTimeFormat() : '24h');
     var np = (ctx && ctx.getSidebarPosition) ? ctx.getSidebarPosition() : ((root.RGApp && root.RGApp.getSidebarPosition) ? root.RGApp.getSidebarPosition() : 'side');
     var tz = (ctx && ctx.getTimezoneMode) ? ctx.getTimezoneMode() : ((root.RGApp && root.RGApp.getTimezoneMode) ? root.RGApp.getTimezoneMode() : 'both');
+    var redMotion = (ctx && ctx.getReduceAnimations) ? ctx.getReduceAnimations() : ((root.RGApp && root.RGApp.getReduceAnimations) ? root.RGApp.getReduceAnimations() : (document.documentElement.dataset.reducedMotion === 'true'));
     var labels = formatPersonalSummaryLabels(tf, np, ctx && ctx.lang, tz);
     var userName = (user && user.name) ? user.name : '';
     return '<div class="surface-card rg-personal-entry-card" id="personal-settings-card">' +
@@ -97,6 +98,13 @@
           '<strong class="rg-personal-chip-v" id="personal-summary-pos">' + escapeHtml(labels.posTxt) + '</strong>' +
         '</div>' +
       '</div>' +
+      '<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-hairline);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">' +
+        '<label class="checkbox-item" style="margin:0;">' +
+          '<input type="checkbox" id="set-reduce-animations"' + (redMotion ? ' checked' : '') + '> ' +
+          '<span>' + (isEn ? 'Reduce animations & transitions' : 'تقليل الحركات والأنيميشن (وضع الهدوء البصري)') + '</span>' +
+        '</label>' +
+        '<span class="meta-inline">' + (isEn ? 'Applies immediately across cards, transitions, and KPI animations' : 'يُطبق فوراً على البطاقات والانتقالات ومؤشرات الأداء') + '</span>' +
+      '</div>' +
     '</div>';
   }
 
@@ -108,6 +116,20 @@
           ctx.openPersonalAccountSettingsModal();
         } else if (root.RGApp && typeof root.RGApp.openPersonalAccountSettingsModal === 'function') {
           root.RGApp.openPersonalAccountSettingsModal();
+        }
+      });
+    }
+    var reduceChk = document.getElementById('set-reduce-animations');
+    if (reduceChk) {
+      reduceChk.addEventListener('change', function () {
+        var nextRed = Boolean(reduceChk.checked);
+        if (ctx && typeof ctx.setPersonalPreferences === 'function') {
+          ctx.setPersonalPreferences({ reduceAnimations: nextRed });
+        } else if (root.RGApp && typeof root.RGApp.setPersonalPreferences === 'function') {
+          root.RGApp.setPersonalPreferences({ reduceAnimations: nextRed });
+        }
+        if (ctx && typeof ctx.toast === 'function') {
+          ctx.toast(nextRed ? 'تم تفعيل وضع تقليل الحركات.' : 'تم تفعيل الحركات والتأثيرات التفاعلية.');
         }
       });
     }
@@ -457,6 +479,16 @@
               '<span class="status-tag status-danger">DEVELOPER</span>' +
             '</div>' +
           '</div>' +
+        '</div>' +
+        '<div class="surface-card" id="dev-control-center-card" style="margin-bottom:16px;">' +
+          '<div class="section-header">' +
+            '<div>' +
+              '<h2 class="section-title">مركز تحكم المطور المتقدم (Developer Control Center)</h2>' +
+              '<p class="section-subtitle">لوحة تشخيص شاملة لصحة النظام، مراقب طلبات API، تجمع قاعدة البيانات، المزامنة وOutbox، مركز الأخطاء، سجل التدقيق، ومشغل الفحوصات.</p>' +
+            '</div>' +
+            '<span class="status-tag status-danger">DEVELOPER COCKPIT</span>' +
+          '</div>' +
+          '<div id="dev-control-center-host"><div class="rg-skeleton-table-rows"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div></div>' +
         '</div>' +
         '<div class="surface-card" id="dev-stats-control-card" style="margin-bottom:16px;">' +
           '<div class="section-header">' +
@@ -938,7 +970,6 @@
           (canManageSettings ? (
             '<div class="form-grid-2">' +
               '<div class="form-group"><label class="form-label" for="set-company">اسم الشركة</label><input class="input" id="set-company" value="' + escapeHtml(settings.company_name || 'RENTAL GATE') + '"></div>' +
-              '<div class="form-group"><label class="form-label" for="set-ttl">مدة صلاحية الجلسة (ساعات)</label><input class="input tabular-nums" type="number" min="1" max="168" id="set-ttl" value="' + (settings.session_ttl_hours || 24) + '"></div>' +
               '<div class="form-group"><label class="form-label" for="set-excluded">الحالات المستبعدة أثناء السحب (مفصولة بفاصلة — لا يشمل الملغي أو المرفوض)</label><input class="input mono" id="set-excluded" value="' + escapeHtml(Array.isArray(settings.excluded_statuses) ? settings.excluded_statuses.filter(function (s) { return !(root.RGCrmCore && ((root.RGCrmCore.isRejectedStatus && root.RGCrmCore.isRejectedStatus(s)) || (root.RGCrmCore.isCancelledStatus && root.RGCrmCore.isCancelledStatus(s)))); }).join(', ') : 'draft, test, abandoned') + '"></div>' +
               '<div class="form-group" style="justify-content:center;"><label class="checkbox-item"><input type="checkbox" id="set-agent-all"' + (settings.allow_agent_view_all ? ' checked' : '') + '> السماح لموظف خدمة العملاء باستعراض جميع الحجوزات</label></div>' +
             '</div>'
@@ -1168,6 +1199,11 @@
     var devHealthHost = document.getElementById('dev-health-center-host');
     if (canViewDevIntegrity && devHealthHost) {
       mountDatabaseHealthCenterPanel(devHealthHost, ctx);
+    }
+
+    var devCcHost = document.getElementById('dev-control-center-host');
+    if (isDeveloperUser && devCcHost && root.RGDevControlCenter && typeof root.RGDevControlCenter.mount === 'function') {
+      root.RGDevControlCenter.mount(devCcHost, ctx, { user: user });
     }
 
     var devIntegrityHost = document.getElementById('dev-integrity-host');
@@ -1841,7 +1877,13 @@
 
     var syncNowBtn = document.getElementById('btn-sync-now');
     if (syncNowBtn) {
+      if (root.RGSyncState && typeof root.RGSyncState.updateAllPullButtons === 'function') {
+        root.RGSyncState.updateAllPullButtons();
+      }
       syncNowBtn.addEventListener('click', function () {
+        if (root.RGSyncState && typeof root.RGSyncState.shouldInterceptPullClick === 'function' && root.RGSyncState.shouldInterceptPullClick()) {
+          return;
+        }
         runWithLock(syncNowBtn, 'syncRentalGate', async function () {
           var prevText = syncNowBtn.textContent;
           syncNowBtn.textContent = 'جاري السحب...';
@@ -2615,7 +2657,6 @@
         _keepOptimisticCache: true,
         _spamChecked: true,
         company_name: document.getElementById('set-company').value,
-        session_ttl_hours: Number(document.getElementById('set-ttl').value || 24),
         excluded_statuses: excluded,
         allow_agent_view_all: document.getElementById('set-agent-all').checked,
         ui_simplification: normUiSimp,
@@ -2813,7 +2854,6 @@
       });
       return JSON.stringify({
         company: (document.getElementById('set-company') || {}).value || '',
-        ttl: (document.getElementById('set-ttl') || {}).value || '',
         excluded: (document.getElementById('set-excluded') || {}).value || '',
         agentAll: Boolean((document.getElementById('set-agent-all') || {}).checked),
         uiPreset: uiPresetSelect ? uiPresetSelect.value : 'full',

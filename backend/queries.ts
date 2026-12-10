@@ -429,20 +429,22 @@ export async function logActivity(
   entityType: string,
   entityId: string,
   details: string,
-  changes: Array<{ field: string; label: string; before: string; after: string }> = []
+  changes: Array<{ field: string; label: string; before: string; after: string }> = [],
+  operationSource = 'ui'
 ): Promise<void> {
   const nowDate = new Date();
   const nowIso = nowDate.toISOString();
   const riyadhNow = getRiyadhDateTimeParts(nowDate);
   const safeChanges = Array.isArray(changes) ? changes : [];
+  const safeSource = str(operationSource || 'ui').slice(0, 48) || 'ui';
 
   const primaryOk = await runWithSavepoint(
     client,
     'activity_log_primary',
     async () => {
       await client.query(
-        `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, changes, log_date, log_time, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12::timestamptz)`,
+        `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, changes, operation_source, log_date, log_time, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::timestamptz)`,
         [
           generateId('ACT'),
           actor.id || 'SYSTEM',
@@ -453,6 +455,7 @@ export async function logActivity(
           entityId,
           details,
           JSON.stringify(safeChanges),
+          safeSource,
           riyadhNow.date,
           riyadhNow.time,
           nowIso
@@ -2532,6 +2535,253 @@ export async function quickUpdateReservationStatus(
   return out;
 }
 
+export async function moveFollowUpCard(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  requirePermission(session, 'quick_update_status');
+  const resId = str(payload.reservationId);
+  if (!resId) {
+    throw new Error('VALIDATION_ERROR: معرف الحجز مطلوب لنقل أو ترتيب البطاقة.');
+  }
+  const requestedStatus = str(payload.targetStatus || payload.status);
+  const orderedIds = Array.isArray(payload.orderedIds)
+    ? Array.from(new Set(payload.orderedIds.map((x: any) => str(x)).filter(Boolean)))
+    : [];
+  const requestedCardType = crmCore.normalizeFollowUpCategoryKey
+    ? crmCore.normalizeFollowUpCategoryKey(payload.cardType)
+    : '';
+  const bucketKey = str(payload.targetBucket || (requestedStatus && crmCore.resolveFollowUpKanbanBucketKey ? crmCore.resolveFollowUpKanbanBucketKey({ internalStatus: requestedStatus }) : ''));
+  const note = str(payload.note);
+
+  if (requestedStatus) {
+    if (!crmCore.isValidWorkflowStatus(requestedStatus)) {
+      throw new Error('VALIDATION_ERROR: الحالة المستهدفة غير معتمدة.');
+    }
+    if (crmCore.isManualBlockedWorkflowStatus(requestedStatus)) {
+      throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن رفض أو إلغاء الحجوزات يدوياً عبر السحب والإفلات.');
+    }
+  }
+
+  let didStatusChange = false;
+  const out = await executor.withTransaction(async (tx) => {
+    const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
+    if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
+
+    const resObj = mapReservationRowToClient(resQuery.rows[0], false);
+    if (requestedStatus && crmCore.isInactiveReservation(resObj)) {
+      throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن نقل حجز مرفوض أو ملغى يدوياً.');
+    }
+
+    const prevStatus = str(resObj.internalStatus);
+    const nextStatus = requestedStatus || prevStatus;
+    didStatusChange = Boolean(requestedStatus && nextStatus !== prevStatus);
+
+    if (didStatusChange) {
+      const staleCheckQ = isTimestampStale(resObj.updatedAt, payload.expectedUpdatedAt);
+      if (staleCheckQ.stale) {
+        const baseSt = payload.baseStatus !== undefined ? str(payload.baseStatus) : '';
+        const serverChangedStatus =
+          (baseSt !== '' && baseSt !== str(resObj.internalStatus)) ||
+          (baseSt === '' && hasStatusChangedAfterMs(resObj, staleCheckQ.expMs));
+        if (serverChangedStatus) {
+          const redactedServer = redactReservationForUser(resObj, session.user);
+          await recordOccConflictActivity(
+            executor,
+            session.user,
+            'Reservation',
+            resObj.id,
+            resObj.reservationNumber,
+            ['internalStatus'],
+            staleCheckQ.exp,
+            str(resObj.updatedAt)
+          );
+          throw new OptimisticConflictError(
+            'CONFLICT_STALE_DATA: تم تحديث حالة هذا الحجز بواسطة مستخدم آخر. تم التراجع وتحديث أحدث حالة من الخادم.',
+            {
+              entityType: 'Reservation',
+              entityId: resObj.id,
+              reservationNumber: resObj.reservationNumber,
+              expectedUpdatedAt: staleCheckQ.exp,
+              serverUpdatedAt: str(resObj.updatedAt),
+              conflictingFields: ['internalStatus'],
+              serverRecord: redactedServer
+            }
+          );
+        }
+      }
+    }
+
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
+    const riyadh = getRiyadhDateTimeParts(nowDate);
+    const effectiveCardType = requestedCardType || str(resObj.cardType);
+
+    const effectiveOrdered = orderedIds.length > 0 ? orderedIds : [resObj.id];
+    const reorderPositions = crmCore.computeReorderPositions
+      ? crmCore.computeReorderPositions(effectiveOrdered, 100)
+      : effectiveOrdered.map((id: string, i: number) => ({ reservationId: id, sortOrder: (i + 1) * 100 }));
+    const movedPosEntry = reorderPositions.find((p: any) => str(p.reservationId) === resObj.id);
+    const nextKanbanPos = movedPosEntry ? Number(movedPosEntry.sortOrder) : Math.max(0, Number(payload.targetIndex || 0) * 100 + 100);
+
+    let nextHistory = resObj.statusHistory || [];
+    let lastText = resObj.lastUpdateText;
+    let fuObj: any = null;
+
+    if (didStatusChange) {
+      const actionLabel = `تغيير الحالة بالسحب والإفلات إلى: ${nextStatus}`;
+      lastText = note ? `${actionLabel} — ${note}` : actionLabel;
+      fuObj = {
+        id: generateId('FU'),
+        reservationId: resObj.id,
+        reservationNumber: resObj.reservationNumber,
+        customerName: resObj.customerName,
+        employeeId: session.user.id,
+        employeeName: session.user.name,
+        status: nextStatus,
+        action: actionLabel,
+        notes: note,
+        followUpDate: riyadh.date,
+        followUpTime: riyadh.time,
+        createdAt: nowIso
+      };
+      await tx.query(
+        `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, card_type, sort_order, follow_up_date, follow_up_time, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::timestamptz)`,
+        [
+          fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName,
+          fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes,
+          effectiveCardType, nextKanbanPos, fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt
+        ]
+      ).catch(async () => {
+        await tx.query(
+          `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz)`,
+          [
+            fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName,
+            fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes,
+            fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt
+          ]
+        );
+      });
+      nextHistory = crmCore.appendStatusStageEntry(nextHistory, {
+        source: 'kanban_drag',
+        previousStatus: prevStatus,
+        newStatus: nextStatus,
+        changedAt: nowIso,
+        changedById: session.user.id,
+        changedByName: session.user.name,
+        note: lastText
+      });
+      await tx.query(
+        `UPDATE reservations
+         SET internal_status = $2,
+             last_update_text = $3,
+             last_updated_by_id = $4,
+             last_updated_by_name = $5,
+             last_updated_at = $6,
+             updated_at = $7::timestamptz,
+             status_history = $8::jsonb,
+             card_type = CASE WHEN $9 <> '' THEN $9 ELSE card_type END,
+             kanban_position = $10
+         WHERE id = $1`,
+        [
+          resObj.id, nextStatus, lastText, session.user.id, session.user.name,
+          nowIso, nowIso, JSON.stringify(nextHistory), effectiveCardType, nextKanbanPos
+        ]
+      );
+    } else {
+      await tx.query(
+        `UPDATE reservations
+         SET card_type = CASE WHEN $2 <> '' THEN $2 ELSE card_type END,
+             kanban_position = $3
+         WHERE id = $1`,
+        [resObj.id, effectiveCardType, nextKanbanPos]
+      );
+    }
+
+    const effectiveBucket = bucketKey || (crmCore.resolveFollowUpKanbanBucketKey ? crmCore.resolveFollowUpKanbanBucketKey({ internalStatus: nextStatus }) : 'other');
+    for (const pos of reorderPositions) {
+      await tx.query(
+        `INSERT INTO followup_card_orders (employee_id, reservation_id, bucket_key, sort_order, card_type, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NOW())
+         ON CONFLICT (employee_id, reservation_id) DO UPDATE SET
+           bucket_key = EXCLUDED.bucket_key,
+           sort_order = EXCLUDED.sort_order,
+           card_type = CASE WHEN EXCLUDED.card_type <> '' THEN EXCLUDED.card_type ELSE followup_card_orders.card_type END,
+           updated_at = NOW()`,
+        [session.user.id, str(pos.reservationId), effectiveBucket, num(pos.sortOrder, 100), str(pos.reservationId) === resObj.id ? effectiveCardType : '']
+      ).catch(() => undefined);
+    }
+
+    if (didStatusChange) {
+      await logActivity(
+        tx,
+        session.user,
+        'تحريك بطاقة متابعة',
+        'Reservation',
+        resObj.reservationNumber,
+        `${prevStatus} → ${nextStatus}${note ? ` (${note})` : ''}`,
+        [{ field: 'internalStatus', label: 'حالة المتابعة', before: prevStatus || '-', after: nextStatus }],
+        'ui_kanban'
+      );
+    } else {
+      await logActivity(
+        tx,
+        session.user,
+        'إعادة ترتيب بطاقة متابعة',
+        'Reservation',
+        resObj.reservationNumber,
+        `ترتيب بطاقة #${resObj.reservationNumber} داخل عمود "${effectiveBucket}" (#${nextKanbanPos})`,
+        [],
+        'ui_kanban'
+      );
+    }
+
+    const openProbRes = await tx.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM problems WHERE reservation_id = $1 AND deleted_at IS NULL AND status NOT IN ('تم الحل', 'مغلقة')`,
+      [resObj.id]
+    ).catch(() => ({ rows: [] as Array<{ cnt: number }> }));
+    const hasOpenProblem = Boolean(openProbRes.rows?.[0]?.cnt && openProbRes.rows[0].cnt > 0);
+
+    const updatedRes: Record<string, any> = {
+      ...resObj,
+      internalStatus: nextStatus,
+      cardType: effectiveCardType,
+      kanbanPosition: nextKanbanPos,
+      lastUpdateText: lastText,
+      lastUpdatedById: didStatusChange ? session.user.id : resObj.lastUpdatedById,
+      lastUpdatedByName: didStatusChange ? session.user.name : resObj.lastUpdatedByName,
+      lastUpdatedAt: didStatusChange ? nowIso : resObj.lastUpdatedAt,
+      updatedAt: didStatusChange ? nowIso : resObj.updatedAt,
+      statusHistory: nextHistory,
+      isFollowed: didStatusChange ? true : resObj.isFollowed
+    };
+    updatedRes.cardCategory = crmCore.classifyFollowUpCard
+      ? crmCore.classifyFollowUpCard(updatedRes, { hasOpenProblem })
+      : null;
+
+    if (didStatusChange && fuObj) {
+      await enqueueSheetsMirror(tx, 'FollowUp', fuObj.id, 'appendFollowUp', fuObj);
+      await enqueueSheetsMirror(tx, 'Reservation', updatedRes.id, 'upsertReservation', updatedRes);
+    }
+
+    return {
+      reservation: redactReservationForUser(updatedRes, session.user),
+      followUp: fuObj,
+      orderedIds: effectiveOrdered,
+      bucketKey: effectiveBucket,
+      cardCategory: updatedRes.cardCategory
+    };
+  });
+
+  if (didStatusChange) {
+    void flushSheetsMirrorOutbox(executor).catch(() => undefined);
+  }
+  return out;
+}
+
 export async function updateReservationDetails(
   executor: DbExecutor,
   session: AuthSession,
@@ -3494,15 +3744,22 @@ export async function removeAssignment(executor: DbExecutor, session: AuthSessio
 }
 
 export async function getMyFollowUps(executor: DbExecutor, session: AuthSession, _payload: Record<string, any> = {}) {
-  const [resRows, resCntQ, fuRows, fuCntQ, allFuRows, empRows, settingsMap] = await runBoundedPromises([
+  const [resRows, resCntQ, fuRows, fuCntQ, allFuRows, empRows, settingsMap, orderRows, openProbRows] = await runBoundedPromises([
     () => executor.query(
+      `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
+       FROM reservations r
+       WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb
+       ORDER BY r.kanban_position ASC NULLS LAST, r.source_order ASC NULLS LAST, r.updated_at DESC
+       LIMIT 500`,
+      [JSON.stringify([session.user.id])]
+    ).catch(() => executor.query(
       `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
        WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb
        ORDER BY r.source_order ASC NULLS LAST, r.updated_at DESC
        LIMIT 500`,
       [JSON.stringify([session.user.id])]
-    ),
+    )),
     () => executor.query<{ cnt: number }>(
       `SELECT COUNT(DISTINCT id)::int AS cnt FROM reservations WHERE deleted_at IS NULL AND assigned_employee_ids @> $1::jsonb`,
       [JSON.stringify([session.user.id])]
@@ -3519,7 +3776,14 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
       `SELECT * FROM follow_ups WHERE action LIKE '%@%' OR notes LIKE '%@%' ORDER BY created_at DESC LIMIT 600`
     ),
     () => executor.query(`SELECT id, name, username, role, status FROM employees`),
-    () => getSettingsMap(executor)
+    () => getSettingsMap(executor),
+    () => executor.query<{ reservation_id: string; bucket_key: string; sort_order: number; card_type: string }>(
+      `SELECT reservation_id, bucket_key, sort_order, card_type FROM followup_card_orders WHERE employee_id = $1`,
+      [session.user.id]
+    ).catch(() => ({ rows: [] as Array<{ reservation_id: string; bucket_key: string; sort_order: number; card_type: string }> })),
+    () => executor.query<{ reservation_id: string }>(
+      `SELECT DISTINCT reservation_id FROM problems WHERE deleted_at IS NULL AND status NOT IN ('تم الحل', 'مغلقة') AND reservation_id <> ''`
+    ).catch(() => ({ rows: [] as Array<{ reservation_id: string }> }))
   ], 3);
 
   const employeesList = empRows.rows.map((e) => ({
@@ -3537,7 +3801,37 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
     ? Array.from(new Set(rawPinned.map((x) => str(x)).filter(Boolean))).slice(0, crmCore.MAX_PINNED_CRITICAL_RESERVATIONS || 3)
     : [];
 
-  const assignedReservations = redactReservationsList(resRows.rows.map((r) => mapReservationRowToClient(r, false)), session.user);
+  const orderMap: Record<string, { sortOrder: number; bucketKey: string; cardType: string }> = {};
+  for (const ord of orderRows.rows || []) {
+    const rid = str(ord.reservation_id);
+    if (!rid) continue;
+    orderMap[rid] = {
+      sortOrder: num(ord.sort_order, 0),
+      bucketKey: str(ord.bucket_key),
+      cardType: str(ord.card_type)
+    };
+  }
+  const openProblemResIds = new Set((openProbRows.rows || []).map((p) => str(p.reservation_id)).filter(Boolean));
+  const todayStr = getRiyadhDateTimeParts(new Date()).date;
+
+  let assignedReservations = redactReservationsList(resRows.rows.map((r) => mapReservationRowToClient(r, false)), session.user)
+    .map((r: any) => {
+      const savedOrd = orderMap[str(r.id)];
+      const enriched = {
+        ...r,
+        cardType: (savedOrd?.cardType || r.cardType || ''),
+        kanbanPosition: savedOrd ? savedOrd.sortOrder : num(r.kanbanPosition, 0)
+      };
+      const hasOpenProblem = Boolean(r.hasProblem) || openProblemResIds.has(str(r.id));
+      enriched.cardCategory = crmCore.classifyFollowUpCard
+        ? crmCore.classifyFollowUpCard(enriched, { hasOpenProblem, referenceDate: todayStr })
+        : null;
+      return enriched;
+    });
+  if (crmCore.sortKanbanCardsBySavedOrder) {
+    assignedReservations = crmCore.sortKanbanCardsBySavedOrder(assignedReservations, orderMap);
+  }
+
   const followUps = fuRows.rows.map(formatFollowUpRow);
   const assignedTotal = resCntQ.rows[0]?.cnt !== undefined ? num(resCntQ.rows[0].cnt, assignedReservations.length) : assignedReservations.length;
   const followUpsTotal = fuCntQ.rows[0]?.cnt !== undefined ? num(fuCntQ.rows[0].cnt, followUps.length) : followUps.length;
@@ -4569,17 +4863,105 @@ export async function disableEmployee(executor: DbExecutor, session: AuthSession
   requirePermission(session, 'manage_employees');
   const empId = str(payload.employeeId);
   if (!empId) throw new Error('VALIDATION_ERROR: معرف الموظف مطلوب.');
-  if (empId === session.user.id) throw new Error('FORBIDDEN: لا يمكن إيقاف حسابك الشخصي.');
+  if (empId === session.user.id) throw new Error('FORBIDDEN: لا يمكنك إيقاف حسابك الشخصي.');
 
-  const targetRes = await executor.query(`SELECT * FROM employees WHERE id = $1`, [empId]);
-  const target = targetRes.rows[0];
-  if (!target) throw new Error('NOT_FOUND: الموظف غير موجود.');
-  if (str(target.role) === 'developer' && session.user.role !== 'developer') {
-    throw new Error('FORBIDDEN: إيقاف أو تشغيل حساب المبرمج متاح للمبرمج فقط.');
-  }
+  const targetStatus = payload.status === 'active' ? 'active' : 'disabled';
+  const expectedUpdatedAt = str(payload.expectedUpdatedAt);
 
-  const status = payload.status === 'active' ? 'active' : 'disabled';
-  return updateEmployee(executor, session, { employeeId: empId, status });
+  const out = await executor.withTransaction(async (tx) => {
+    const res = await tx.query(`SELECT * FROM employees WHERE id = $1 FOR UPDATE`, [empId]);
+    const target = res.rows[0];
+    if (!target) throw new Error('NOT_FOUND: الموظف غير موجود.');
+    if (str(target.role) === 'developer' && session.user.role !== 'developer') {
+      throw new Error('FORBIDDEN: إيقاف أو تشغيل حساب المبرمج متاح للمبرمج فقط.');
+    }
+
+    const curUpdatedIso = target.updated_at instanceof Date ? target.updated_at.toISOString() : str(target.updated_at);
+    if (expectedUpdatedAt && curUpdatedIso) {
+      const staleCheck = isTimestampStale(curUpdatedIso, expectedUpdatedAt);
+      if (staleCheck.stale) {
+        const mappedCurrent = mapEmployeeRow(target);
+        await recordOccConflictActivity(
+          tx as any,
+          session.user,
+          'Employee',
+          empId,
+          mappedCurrent.name || mappedCurrent.username || empId,
+          ['status'],
+          expectedUpdatedAt,
+          curUpdatedIso
+        );
+        throw new OptimisticConflictError(
+          'CONFLICT_STALE_DATA: تم تعديل حالة الموظف بواسطة مستخدم آخر — تمت مزامنة أحدث بيانات من الخادم.',
+          {
+            entityType: 'Employee',
+            entityId: empId,
+            serverRecord: mappedCurrent,
+            conflictingFields: ['status'],
+            expectedUpdatedAt,
+            serverUpdatedAt: curUpdatedIso
+          }
+        );
+      }
+    }
+
+    const prevStatus = str(target.status || 'active') || 'active';
+    if (targetStatus !== 'active' && prevStatus === 'active') {
+      const otherEmpsRes = await tx.query(`SELECT id, role, status FROM employees WHERE id <> $1`, [empId]);
+      const otherEmps = otherEmpsRes.rows || [];
+      if (str(target.role) === 'developer') {
+        const activeDevs = otherEmps.filter((r: any) => str(r.role) === 'developer' && str(r.status || 'active') === 'active').length;
+        if (activeDevs < 1) {
+          throw new Error('FORBIDDEN: لا يمكن إيقاف آخر حساب مبرمج نشط في النظام.');
+        }
+      } else if (str(target.role) === 'general_manager') {
+        const activeGms = otherEmps.filter((r: any) => str(r.role) === 'general_manager' && str(r.status || 'active') === 'active').length;
+        if (activeGms < 1) {
+          throw new Error('FORBIDDEN: لا يمكن إيقاف آخر مدير عام نشط في النظام.');
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    if (prevStatus !== targetStatus) {
+      await tx.query(
+        `UPDATE employees SET status = $2, updated_at = $3::timestamptz WHERE id = $1`,
+        [empId, targetStatus, nowIso]
+      );
+      await tx.query(
+        `UPDATE users SET status = $2, updated_at = $3::timestamptz WHERE id = $1`,
+        [empId, targetStatus, nowIso]
+      ).catch(() => undefined);
+
+      if (targetStatus !== 'active') {
+        await revokeEmployeeSessions(tx, empId);
+      }
+      await logActivity(
+        tx,
+        session.user,
+        targetStatus === 'disabled' ? 'إيقاف نشاط موظف' : 'تشغيل نشاط موظف',
+        'Employee',
+        empId,
+        `${targetStatus === 'disabled' ? 'تعطيل حساب' : 'تفعيل حساب'} ${str(target.name || target.username || empId)}`,
+        [{ field: 'status', label: 'حالة الحساب', before: prevStatus, after: targetStatus }]
+      );
+    }
+
+    const updatedEmp = mapEmployeeRow({
+      ...target,
+      status: targetStatus,
+      updated_at: prevStatus !== targetStatus ? nowIso : curUpdatedIso || nowIso
+    });
+    if (prevStatus !== targetStatus) {
+      await enqueueSheetsMirror(tx, 'Employee', empId, 'upsertEmployee', updatedEmp);
+    }
+    return updatedEmp;
+  });
+
+  invalidateAuthSessionCache(executor, { employeeId: empId });
+  invalidateScopes(executor, ['employees', 'dashboard', 'reports']);
+  void flushSheetsMirrorOutbox(executor).catch(() => undefined);
+  return out;
 }
 
 export async function deleteEmployee(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
@@ -4788,6 +5170,10 @@ export async function getActivityLogs(executor: DbExecutor, session: AuthSession
     params.push(str(payload.entityType));
     clauses.push(`entity_type = $${params.length}`);
   }
+  if (payload.operationSource) {
+    params.push(str(payload.operationSource));
+    clauses.push(`COALESCE(operation_source, 'ui') = $${params.length}`);
+  }
   if (payload.dateFrom) {
     params.push(str(payload.dateFrom));
     clauses.push(`log_date >= $${params.length}`);
@@ -4833,6 +5219,7 @@ export async function getActivityLogs(executor: DbExecutor, session: AuthSession
     entityId: str(l.entity_id),
     details: str(l.details),
     changes: parseJsonArray(l.changes),
+    operationSource: str(l.operation_source || 'ui'),
     logDate: str(l.log_date),
     logTime: str(l.log_time),
     createdAt: l.created_at instanceof Date ? l.created_at.toISOString() : str(l.created_at)
@@ -10316,6 +10703,30 @@ export async function getShiftHandoverDataset(
     }
   };
 }
+
+export async function reportClientError(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  const errMsg = str(payload.message || payload.error || 'Client runtime error').slice(0, 400);
+  const stack = str(payload.stack).slice(0, 1200);
+  const source = str(payload.source || payload.url || 'browser').slice(0, 200);
+  const view = str(payload.view || '').slice(0, 60);
+  const errObj = new Error(errMsg);
+  if (stack) errObj.stack = stack;
+  await logBackendError(executor, 'frontend', `client:${view || 'app'}`, errObj, {
+    actorId: session?.user?.id || '',
+    actorRole: session?.user?.role || '',
+    source,
+    view,
+    line: num(payload.lineno, 0),
+    col: num(payload.colno, 0),
+    userAgent: str(payload.userAgent).slice(0, 160)
+  }).catch(() => undefined);
+  return { recorded: true };
+}
+
 
 
 

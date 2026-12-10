@@ -220,8 +220,7 @@
     document.getElementById('cf-form').addEventListener('submit', async function (ev) {
       ev.preventDefault();
       var submitBtn = document.getElementById('cf-submit');
-      if (submitBtn) submitBtn.disabled = true;
-      try {
+      var executeSave = async function () {
         var payload = {
           fullName: document.getElementById('cf-name').value.trim(),
           phone: document.getElementById('cf-phone').value.trim(),
@@ -245,15 +244,22 @@
         }
         if (!res || !res.success) {
           if (ctx && ctx.toast) ctx.toast((res && res.message) || 'تعذر حفظ بيانات العميل.', true);
-          if (submitBtn) submitBtn.disabled = false;
-          return;
+          return { success: false, message: (res && res.message) || 'تعذر حفظ بيانات العميل.' };
         }
-        closeModal();
         if (ctx && ctx.toast) ctx.toast(isEdit ? 'تم تحديث بيانات العميل بنجاح.' : 'تم إنشاء ملف العميل بنجاح.');
         if (typeof onSaved === 'function') onSaved(res.data);
+        setTimeout(function () { if (modalRoot.isConnected) closeModal(); }, 280);
+        return res;
+      };
+      try {
+        if (root.RGUiverse && typeof root.RGUiverse.runSendAction === 'function' && submitBtn) {
+          await root.RGUiverse.runSendAction(submitBtn, executeSave);
+        } else {
+          if (submitBtn) submitBtn.disabled = true;
+          try { await executeSave(); } finally { if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false; }
+        }
       } catch (err) {
         if (ctx && ctx.toast) ctx.toast((err && err.message) || 'حدث خطأ غير متوقع.', true);
-        if (submitBtn) submitBtn.disabled = false;
       }
     });
   }
@@ -312,8 +318,7 @@
     document.getElementById('cp-form').addEventListener('submit', async function (ev) {
       ev.preventDefault();
       var submitBtn = document.getElementById('cp-submit');
-      if (submitBtn) submitBtn.disabled = true;
-      try {
+      var executeComplaint = async function () {
         var resSel = document.getElementById('cp-res');
         var resOpt = resSel && resSel.selectedOptions ? resSel.selectedOptions[0] : null;
         var resId = resSel ? resSel.value : '';
@@ -329,15 +334,22 @@
         });
         if (!resp || !resp.success) {
           if (ctx && ctx.toast) ctx.toast((resp && resp.message) || 'تعذر تسجيل الشكوى/المشكلة.', true);
-          if (submitBtn) submitBtn.disabled = false;
-          return;
+          return { success: false, message: (resp && resp.message) || 'تعذر تسجيل الشكوى/المشكلة.' };
         }
-        closeModal();
         if (ctx && ctx.toast) ctx.toast('تم التسجيل وربط التذكرة بملف العميل بنجاح.');
         if (typeof onSaved === 'function') onSaved(resp.data);
+        setTimeout(function () { if (modalRoot.isConnected) closeModal(); }, 280);
+        return resp;
+      };
+      try {
+        if (root.RGUiverse && typeof root.RGUiverse.runSendAction === 'function' && submitBtn) {
+          await root.RGUiverse.runSendAction(submitBtn, executeComplaint);
+        } else {
+          if (submitBtn) submitBtn.disabled = true;
+          try { await executeComplaint(); } finally { if (submitBtn && submitBtn.isConnected) submitBtn.disabled = false; }
+        }
       } catch (err) {
         if (ctx && ctx.toast) ctx.toast((err && err.message) || 'حدث خطأ غير متوقع.', true);
-        if (submitBtn) submitBtn.disabled = false;
       }
     });
   }

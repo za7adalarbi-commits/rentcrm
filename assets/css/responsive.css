@@ -63,7 +63,6 @@
     padding-inline-end: 12px;
   }
 
-  #topbar-id-lookup-btn,
   #topbar-preview-role-btn,
   .topbar .theme-toggle-btn {
     min-width: 38px;
@@ -74,7 +73,6 @@
     justify-content: center;
   }
 
-  #topbar-id-lookup-btn > span,
   #topbar-preview-role-btn > span,
   .topbar .theme-toggle-label {
     display: none;

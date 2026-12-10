@@ -4,6 +4,7 @@ import {
   DEFAULT_RG_API_BASE_URL,
   normalizeRgApiBaseUrl
 } from './coreBinding.js';
+import { recordApiRequestMetric, sanitizeEndpointForMonitor } from './requestMonitor.js';
 import {
   getRgTokenDiagnostics,
   normalizeBearerToken,
@@ -153,6 +154,26 @@ export interface RgFetchRetryOptions {
 const isRetryableRgStatus = (status: number) =>
   status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
 
+export function parseRetryAfterMs(headerVal: string | null | undefined, maxCapMs = 10000): number | null {
+  const raw = String(headerVal || '').trim();
+  if (!raw) return null;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(maxCapMs, Math.round(secs * 1000));
+    }
+  }
+  const parsedDate = Date.parse(raw);
+  if (!Number.isNaN(parsedDate)) {
+    const delta = parsedDate - Date.now();
+    if (delta > 0) {
+      return Math.min(maxCapMs, delta);
+    }
+    return 0;
+  }
+  return null;
+}
+
 export async function rgFetchWithRetry(
   targetUrl: string,
   opts: RgFetchRetryOptions
@@ -162,6 +183,7 @@ export async function rgFetchWithRetry(
   const retryBaseDelayMs = Math.max(0, Math.min(2000, Number(opts.retryBaseDelayMs ?? 150)));
   const timeoutMs = Math.max(3000, Math.min(60000, Number(opts.timeoutMs ?? 25000) || 25000));
   const externalSignal = opts.signal;
+  const safeEndpoint = sanitizeEndpointForMonitor(opts.endpointLabel || targetUrl);
 
   const throwIfExternallyAborted = () => {
     if (externalSignal && externalSignal.aborted) {
@@ -174,12 +196,15 @@ export async function rgFetchWithRetry(
     }
   };
 
-  const waitBackoff = async (attemptIdx: number): Promise<void> => {
-    if (retryBaseDelayMs <= 0) return;
+  const waitBackoff = async (attemptIdx: number, retryAfterMs?: number | null): Promise<void> => {
+    if (retryBaseDelayMs <= 0 && !retryAfterMs) return;
     throwIfExternallyAborted();
     const expMs = Math.min(10000, retryBaseDelayMs * Math.pow(2, Math.max(0, attemptIdx - 1)));
-    const jitterMs = Math.floor(Math.random() * Math.min(250, Math.max(10, retryBaseDelayMs)));
-    const totalWaitMs = expMs + jitterMs;
+    const jitterMs = retryBaseDelayMs > 0 ? Math.floor(Math.random() * Math.min(250, Math.max(10, retryBaseDelayMs))) : 0;
+    const totalWaitMs = retryAfterMs !== null && retryAfterMs !== undefined
+      ? Math.max(expMs, retryAfterMs)
+      : (expMs + jitterMs);
+    if (totalWaitMs <= 0) return;
     await new Promise<void>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | null = null;
       const onAbort = () => {
@@ -219,6 +244,7 @@ export async function rgFetchWithRetry(
       else externalSignal.addEventListener('abort', onExtAbort, { once: true });
     }
     const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch {} }, timeoutMs) : null;
+    const startedMs = Date.now();
     try {
       const resp = await fetchFn(targetUrl, {
         method: 'GET',
@@ -229,17 +255,36 @@ export async function rgFetchWithRetry(
       if (ctrl && externalSignal && onExtAbort) {
         externalSignal.removeEventListener('abort', onExtAbort);
       }
+      const elapsedMs = Math.max(1, Date.now() - startedMs);
+      void recordApiRequestMetric(null, {
+        direction: 'outbound',
+        endpoint: safeEndpoint,
+        method: 'GET',
+        statusCode: resp.status,
+        durationMs: elapsedMs,
+        errorMessage: resp.ok ? '' : `HTTP_${resp.status}`
+      });
       throwIfExternallyAborted();
       if (resp.ok || !isRetryableRgStatus(resp.status) || attempt === maxRetries) {
         return resp;
       }
+      const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'), 10000);
       if (typeof opts.onRetry === 'function') opts.onRetry();
-      await waitBackoff(attempt);
+      await waitBackoff(attempt, retryAfterMs);
     } catch (err: any) {
       if (timer) clearTimeout(timer);
       if (ctrl && externalSignal && onExtAbort) {
         externalSignal.removeEventListener('abort', onExtAbort);
       }
+      const elapsedMs = Math.max(1, Date.now() - startedMs);
+      void recordApiRequestMetric(null, {
+        direction: 'outbound',
+        endpoint: safeEndpoint,
+        method: 'GET',
+        statusCode: Number(err?.httpStatus || 0),
+        durationMs: elapsedMs,
+        errorMessage: String(err?.message || 'RG_NETWORK_ERROR')
+      });
       throwIfExternallyAborted();
       lastErr = err;
       if (err?.noRetry || err?.permanent || attempt >= maxRetries) {

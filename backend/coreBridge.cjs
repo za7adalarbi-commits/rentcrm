@@ -4682,6 +4682,7 @@
     claimReservation: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports'],
     unclaimReservation: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports'],
     quickUpdateReservationStatus: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
+    moveFollowUpCard: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
     rejectReservation: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
     cancelReservation: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
     restoreReservation: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
@@ -4729,6 +4730,8 @@
     resumeSheetsMirror: ['settings', 'sync', 'activity'],
     stopCurrentSync: ['settings', 'sync', 'activity'],
     cancelOutboxPreview: [],
+    resolveSystemError: ['settings', 'activity'],
+    reopenSystemError: ['settings', 'activity'],
     saveApiToken: ['settings', 'sync', 'activity'],
     saveGlobalConnectionSettings: ['settings', 'sync', 'activity'],
     applyUnifiedConnectionSetup: ['*'],
@@ -12502,6 +12505,243 @@
     };
   }
 
+  // ---------------------------------------------------------------------------
+  // Real Follow-Up Card Classification System & Kanban Column Ordering Helpers
+  // Strictly separates Card Category (cardType) vs Workflow Status vs Priority.
+  // ---------------------------------------------------------------------------
+  var FOLLOWUP_CARD_CATEGORIES = [
+    { key: 'daily_followup', labelAr: 'متابعة يومية', labelEn: 'Daily Follow-up', tone: 'cat-daily' },
+    { key: 'reservation_followup', labelAr: 'متابعة حجز', labelEn: 'Booking Follow-up', tone: 'cat-reservation' },
+    { key: 'delivery_followup', labelAr: 'متابعة تسليم', labelEn: 'Delivery Follow-up', tone: 'cat-delivery' },
+    { key: 'pickup_followup', labelAr: 'متابعة استلام', labelEn: 'Return / Pickup Follow-up', tone: 'cat-pickup' },
+    { key: 'extension_followup', labelAr: 'متابعة تمديد', labelEn: 'Extension Follow-up', tone: 'cat-extension' },
+    { key: 'customer_followup', labelAr: 'متابعة عميل', labelEn: 'Customer Follow-up', tone: 'cat-customer' },
+    { key: 'company_followup', labelAr: 'متابعة شركة', labelEn: 'Company Follow-up', tone: 'cat-company' },
+    { key: 'problem_followup', labelAr: 'متابعة مشكلة', labelEn: 'Problem Follow-up', tone: 'cat-problem' }
+  ];
+
+  var FOLLOWUP_CARD_CATEGORY_MAP = {};
+  FOLLOWUP_CARD_CATEGORIES.forEach(function (c) {
+    FOLLOWUP_CARD_CATEGORY_MAP[c.key] = c;
+  });
+
+  var FOLLOWUP_CARD_UNCLASSIFIED = {
+    key: 'unclassified',
+    labelAr: 'غير مصنف',
+    labelEn: 'Unclassified',
+    tone: 'cat-unclassified'
+  };
+
+  function normalizeFollowUpCategoryKey(raw) {
+    var val = normalizeStr(raw);
+    if (!val) return '';
+    var lower = val.toLowerCase();
+    // Explicitly reject generic placeholder labels like "أساسي" / "basic" / "default"
+    if (lower === 'أساسي' || lower === 'اساسي' || lower === 'basic' || lower === 'default' || lower === 'general' || lower === 'عام') {
+      return '';
+    }
+    if (FOLLOWUP_CARD_CATEGORY_MAP[lower]) return lower;
+    if (/problem|complaint|issue|dispute|مشكلة|مشاكل|شكوى|بلاغ/.test(lower)) return 'problem_followup';
+    if (/company|rcc|partner|transfer|vendor|شركة|شركات|نقل شركة|تغيير الشركة/.test(lower)) return 'company_followup';
+    if (/exten|extend|renew|تمديد|مدد/.test(lower)) return 'extension_followup';
+    if (/deliver|handover|dispatch|drop_?off|تسليم|توصيل|ارسال/.test(lower)) return 'delivery_followup';
+    if (/pickup|pick_up|return|collect|retrieve|استلام|رجوع|ارجاع|سحب/.test(lower)) return 'pickup_followup';
+    if (/customer|client|caller|no_?answer|callback|عميل|العملاء|اتصال|تواصل/.test(lower)) return 'customer_followup';
+    if (/reservation|booking|reserve|حجز|حجوزات|تأكيد/.test(lower)) return 'reservation_followup';
+    if (/daily|routine|shift|يومي|يومية/.test(lower)) return 'daily_followup';
+    return '';
+  }
+
+  function resolveDateOnlyStr(val) {
+    var s = normalizeStr(val);
+    if (!s) return '';
+    var m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+    return m ? m[1] : '';
+  }
+
+  function classifyFollowUpCard(record, context) {
+    var rec = (record && typeof record === 'object') ? record : {};
+    var ctx = (context && typeof context === 'object') ? context : {};
+    var lang = ctx.lang === 'en' ? 'en' : 'ar';
+    var todayStr = normalizeStr(ctx.todayDate) || getRiyadhTodayDateStr();
+
+    var explicitCandidates = [
+      rec.cardType,
+      rec.card_type,
+      rec.followUpType,
+      rec.follow_up_type,
+      rec.categoryKey,
+      rec.category
+    ];
+    for (var i = 0; i < explicitCandidates.length; i++) {
+      var normKey = normalizeFollowUpCategoryKey(explicitCandidates[i]);
+      if (normKey && FOLLOWUP_CARD_CATEGORY_MAP[normKey]) {
+        var matchedCat = FOLLOWUP_CARD_CATEGORY_MAP[normKey];
+        return {
+          key: matchedCat.key,
+          labelAr: matchedCat.labelAr,
+          labelEn: matchedCat.labelEn,
+          label: lang === 'en' ? matchedCat.labelEn : matchedCat.labelAr,
+          tone: matchedCat.tone,
+          reason: 'explicit',
+          isExplicit: true
+        };
+      }
+    }
+
+    var internalSt = normalizeStr(rec.internalStatus || rec.status);
+    var origSt = normalizeStr(rec.originalStatusAr);
+    var actionTxt = normalizeStr(rec.lastUpdateText || rec.action || rec.notes || rec.pinnedNote);
+    var pickupType = normalizeStr(rec.pickupTypeAr);
+    var returnType = normalizeStr(rec.returnTypeAr);
+    var startDate = resolveDateOnlyStr(rec.startDate);
+    var endDate = resolveDateOnlyStr(rec.extendedUntilDate || rec.endDate);
+    var extCount = Number(rec.extensionsCount || 0);
+    var noAnsCount = Number(rec.noAnswerCount || 0);
+    var hasOpenProb = Boolean(
+      rec.hasProblem === true ||
+      rec.hasOpenProblem === true ||
+      ctx.hasOpenProblem === true ||
+      Number(rec.openProblemsCount || 0) > 0 ||
+      /شكوى|مشكلة|بلاغ مفتوح/i.test(actionTxt)
+    );
+    var hasCompanySignal = Boolean(
+      normalizeStr(rec.newCompanyName) ||
+      normalizeStr(rec.rccStatus) ||
+      normalizeStr(rec.rccReason) ||
+      normalizeStr(rec.deliveryFailureReason) ||
+      /تغيير الشركة|الشركة البديلة|رفض الشركة/i.test(actionTxt)
+    );
+    var hasExtSignal = Boolean(
+      rec.hasExtensions === true ||
+      extCount > 0 ||
+      resolveDateOnlyStr(rec.extendedUntilDate) ||
+      internalSt === 'تم التمديد' ||
+      origSt === 'تم التمديد' ||
+      origSt === 'تم التمديد تلقائيًا' ||
+      /تمديد/i.test(actionTxt)
+    );
+
+    var resolvedKey = '';
+    var reason = 'heuristic';
+
+    if (hasOpenProb) {
+      resolvedKey = 'problem_followup';
+      reason = 'open_problem';
+    } else if (hasCompanySignal) {
+      resolvedKey = 'company_followup';
+      reason = 'company_change_or_rcc';
+    } else if (hasExtSignal) {
+      resolvedKey = 'extension_followup';
+      reason = 'extension_record';
+    } else if (
+      internalSt === 'في الطريق' ||
+      internalSt === 'جاهز للتسليم' ||
+      internalSt === 'لم يتم التسليم' ||
+      /تسليم/.test(actionTxt) ||
+      (startDate && todayStr && startDate >= todayStr && internalSt !== 'تم التسليم' && internalSt !== 'تم الاستلام' && internalSt !== 'تم الإرجاع' && /توصيل|تسليم/.test(pickupType))
+    ) {
+      resolvedKey = 'delivery_followup';
+      reason = 'delivery_schedule';
+    } else if (
+      internalSt === 'جاهز للاستلام' ||
+      internalSt === 'قيد الاستلام' ||
+      internalSt === 'تم الإرجاع' ||
+      internalSt === 'تم الاستلام' ||
+      (endDate && todayStr && endDate === todayStr) ||
+      /استلام|إرجاع|تسليم المفتاح/.test(returnType + ' ' + actionTxt)
+    ) {
+      resolvedKey = 'pickup_followup';
+      reason = 'pickup_or_return_schedule';
+    } else if (
+      noAnsCount > 0 ||
+      internalSt === 'لم يرد' ||
+      internalSt === 'تم التواصل' ||
+      internalSt === 'بانتظار رد العميل' ||
+      internalSt === 'بانتظار الدفع' ||
+      Boolean(normalizeStr(rec.pinnedNote)) ||
+      /عميل|اتصال|لم يرد|واتساب/i.test(actionTxt)
+    ) {
+      resolvedKey = 'customer_followup';
+      reason = 'customer_outreach';
+    } else if (
+      internalSt === 'نشط الآن' ||
+      internalSt === 'نشط' ||
+      internalSt === 'ناشط' ||
+      internalSt === 'بدأ التنفيذ' ||
+      internalSt === 'قيد التنفيذ' ||
+      internalSt === 'تم التسليم' ||
+      rec.isFollowed === true ||
+      Boolean(normalizeStr(rec.followUpDate))
+    ) {
+      resolvedKey = 'daily_followup';
+      reason = 'active_daily_monitoring';
+    } else if (
+      internalSt ||
+      origSt ||
+      normalizeStr(rec.reservationNumber) ||
+      normalizeStr(rec.id)
+    ) {
+      resolvedKey = 'reservation_followup';
+      reason = 'booking_lifecycle';
+    }
+
+    var cat = FOLLOWUP_CARD_CATEGORY_MAP[resolvedKey] || FOLLOWUP_CARD_UNCLASSIFIED;
+    return {
+      key: cat.key,
+      labelAr: cat.labelAr,
+      labelEn: cat.labelEn,
+      label: lang === 'en' ? cat.labelEn : cat.labelAr,
+      tone: cat.tone,
+      reason: resolvedKey ? reason : 'unclassified',
+      isExplicit: false
+    };
+  }
+
+  var FOLLOWUP_KANBAN_COLUMNS = [
+    { key: 'new', targetStatus: 'جديد', matchStatuses: ['', 'جديد', 'قيد الانتظار', 'معلق', 'تم الإنشاء'] },
+    { key: 'no_answer', targetStatus: 'لم يتم الحجز', matchStatuses: ['تم التواصل', 'لم يرد', 'بانتظار رد العميل', 'لم يتم الحجز', 'بانتظار الدفع'] },
+    { key: 'active', targetStatus: 'تم الحجز', matchStatuses: ['مؤكد', 'مقبول', 'تم الحجز', 'تم التسليم', 'نشط الآن', 'تم التمديد', 'في الطريق', 'جاهز للتسليم', 'نشط', 'ناشط', 'بدأ التنفيذ', 'قيد التنفيذ', 'تم التسليم من قبل السائق'] },
+    { key: 'other', targetStatus: 'تم الاستلام', matchStatuses: null }
+  ];
+
+  function resolveFollowUpKanbanBucketKey(status) {
+    var raw = (status && typeof status === 'object')
+      ? (status.internalStatus || status.status || status.originalStatusAr || '')
+      : status;
+    var st = normalizeStr(raw);
+    if (!st || st === 'جديد' || st === 'قيد الانتظار' || st === 'معلق' || st === 'تم الإنشاء') return 'new';
+    if (st === 'تم التواصل' || st === 'لم يرد' || st === 'بانتظار رد العميل' || st === 'لم يتم الحجز' || st === 'بانتظار الدفع') return 'no_answer';
+    if (st === 'مؤكد' || st === 'مقبول' || st === 'تم الحجز' || st === 'تم التسليم' || st === 'نشط الآن' || st === 'تم التمديد' || st === 'في الطريق' || st === 'جاهز للتسليم' || st === 'نشط' || st === 'ناشط' || st === 'بدأ التنفيذ' || st === 'قيد التنفيذ' || st === 'تم التسليم من قبل السائق') return 'active';
+    return 'other';
+  }
+
+  function sortKanbanCardsBySavedOrder(cards, orderMap) {
+    var list = Array.isArray(cards) ? cards.slice() : [];
+    var map = (orderMap && typeof orderMap === 'object') ? orderMap : {};
+    return list.map(function (c, idx) {
+      var id = c && c.id ? String(c.id) : '';
+      var entry = id && map[id] ? map[id] : null;
+      var pos = entry && entry.sortOrder != null ? Number(entry.sortOrder)
+        : (c && c.kanbanPosition != null && Number(c.kanbanPosition) > 0 ? Number(c.kanbanPosition) : (1000000 + idx));
+      return { card: c, idx: idx, pos: isFinite(pos) ? pos : (1000000 + idx) };
+    }).sort(function (a, b) {
+      if (a.pos !== b.pos) return a.pos - b.pos;
+      return a.idx - b.idx;
+    }).map(function (wrap) { return wrap.card; });
+  }
+
+  function computeReorderPositions(columnIds, draggedId, targetIndex) {
+    var cleanIds = (Array.isArray(columnIds) ? columnIds : []).map(function (x) { return normalizeStr(x); }).filter(Boolean);
+    var dId = normalizeStr(draggedId);
+    if (!dId) return cleanIds;
+    var filtered = cleanIds.filter(function (id) { return id !== dId; });
+    var idx = Number(targetIndex);
+    if (!isFinite(idx) || idx < 0 || idx > filtered.length) idx = filtered.length;
+    filtered.splice(idx, 0, dId);
+    return filtered;
+  }
+
   return {
     ROLES: ROLES,
     ROLE_LABELS: ROLE_LABELS,
@@ -12830,6 +13070,14 @@
     formatAutoSyncIntervalSecondsAr: formatAutoSyncIntervalSecondsAr,
     diagnoseShiftHandoverExclusions: diagnoseShiftHandoverExclusions,
     parseTimestampRangeLoose: parseTimestampRangeLoose,
-    renderResultsCounterHtml: renderResultsCounterHtml
+    renderResultsCounterHtml: renderResultsCounterHtml,
+    FOLLOWUP_CARD_CATEGORIES: FOLLOWUP_CARD_CATEGORIES,
+    FOLLOWUP_CARD_UNCLASSIFIED: FOLLOWUP_CARD_UNCLASSIFIED,
+    normalizeFollowUpCategoryKey: normalizeFollowUpCategoryKey,
+    classifyFollowUpCard: classifyFollowUpCard,
+    FOLLOWUP_KANBAN_COLUMNS: FOLLOWUP_KANBAN_COLUMNS,
+    resolveFollowUpKanbanBucketKey: resolveFollowUpKanbanBucketKey,
+    sortKanbanCardsBySavedOrder: sortKanbanCardsBySavedOrder,
+    computeReorderPositions: computeReorderPositions
   };
 }));

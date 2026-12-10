@@ -1751,7 +1751,53 @@ const INCREMENTAL_EXISTING_DB_MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_reservations_deleted_at ON reservations (deleted_at) WHERE deleted_at IS NULL;`,
   `CREATE INDEX IF NOT EXISTS idx_reservations_src_id_active ON reservations (source_reservation_id) WHERE deleted_at IS NULL AND COALESCE(source_reservation_id, '') <> '';`,
   `CREATE INDEX IF NOT EXISTS idx_error_logs_created ON error_logs (created_at DESC);`,
-  `CREATE INDEX IF NOT EXISTS idx_sync_log_started ON sync_log (started_at DESC);`
+  `CREATE INDEX IF NOT EXISTS idx_sync_log_started ON sync_log (started_at DESC);`,
+  `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS kanban_position INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS operation_source TEXT NOT NULL DEFAULT 'ui';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'application';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'error';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS affected_service TEXT NOT NULL DEFAULT 'backend';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW();`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW();`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS occurrences INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS root_cause TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS suggested_fix TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_status TEXT NOT NULL DEFAULT 'open';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_by_id TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_by_name TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_note TEXT NOT NULL DEFAULT '';`,
+  `CREATE TABLE IF NOT EXISTS followup_card_orders (
+    employee_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    status_bucket TEXT NOT NULL DEFAULT 'new',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    card_type TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (employee_id, card_id)
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_followup_card_orders_emp_bucket ON followup_card_orders (employee_id, status_bucket, sort_order ASC);`,
+  `CREATE TABLE IF NOT EXISTS api_request_logs (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL DEFAULT '',
+    correlation_id TEXT NOT NULL DEFAULT '',
+    direction TEXT NOT NULL DEFAULT 'inbound',
+    endpoint TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL DEFAULT 'POST',
+    status_code INTEGER NOT NULL DEFAULT 200,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    actor_id TEXT NOT NULL DEFAULT '',
+    actor_role TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_api_request_logs_created ON api_request_logs (created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_api_request_logs_status_created ON api_request_logs (status_code, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC);`
 ];
 
 export async function ensureNotificationsSchemaAndIndexes(executor: DbClient): Promise<{
@@ -2864,6 +2910,70 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
             `CREATE INDEX IF NOT EXISTS idx_problems_updated_desc ON problems (updated_at DESC, id)`,
             `CREATE INDEX IF NOT EXISTS idx_activity_log_entity_date_created ON activity_log (entity_type, log_date, created_at DESC)`,
             `CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_action_created ON sheets_mirror_outbox (status, action, created_at DESC)`
+          ];
+          for (const ddl of ddls) {
+            await tx.query(ddl);
+          }
+        },
+        undefined
+      );
+    }
+  },
+  {
+    id: '2026_12_09_016_kanban_categories_error_center_and_request_monitor',
+    description: 'Add followup_card_orders, api_request_logs, card_type/kanban_position, activity operation_source, and Error Center metadata columns',
+    async run(tx) {
+      await runWithSavepoint(
+        tx,
+        'mig016_kanban_dev_center',
+        async () => {
+          const ddls = [
+            `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS kanban_position INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS operation_source TEXT NOT NULL DEFAULT 'ui'`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'application'`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'error'`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS affected_service TEXT NOT NULL DEFAULT 'backend'`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS occurrences INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS root_cause TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS suggested_fix TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_status TEXT NOT NULL DEFAULT 'open'`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_by_id TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_by_name TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ DEFAULT NULL`,
+            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_note TEXT NOT NULL DEFAULT ''`,
+            `CREATE TABLE IF NOT EXISTS followup_card_orders (
+              employee_id TEXT NOT NULL,
+              card_id TEXT NOT NULL,
+              status_bucket TEXT NOT NULL DEFAULT 'new',
+              sort_order INTEGER NOT NULL DEFAULT 0,
+              card_type TEXT NOT NULL DEFAULT '',
+              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              PRIMARY KEY (employee_id, card_id)
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_followup_card_orders_emp_bucket ON followup_card_orders (employee_id, status_bucket, sort_order ASC)`,
+            `CREATE TABLE IF NOT EXISTS api_request_logs (
+              id TEXT PRIMARY KEY,
+              request_id TEXT NOT NULL DEFAULT '',
+              correlation_id TEXT NOT NULL DEFAULT '',
+              direction TEXT NOT NULL DEFAULT 'inbound',
+              endpoint TEXT NOT NULL DEFAULT '',
+              method TEXT NOT NULL DEFAULT 'POST',
+              status_code INTEGER NOT NULL DEFAULT 200,
+              duration_ms INTEGER NOT NULL DEFAULT 0,
+              actor_id TEXT NOT NULL DEFAULT '',
+              actor_role TEXT NOT NULL DEFAULT '',
+              error_message TEXT NOT NULL DEFAULT '',
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_api_request_logs_created ON api_request_logs (created_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_api_request_logs_status_created ON api_request_logs (status_code, created_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC)`
           ];
           for (const ddl of ddls) {
             await tx.query(ddl);

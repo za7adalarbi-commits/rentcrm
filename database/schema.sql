@@ -130,7 +130,9 @@ CREATE TABLE IF NOT EXISTS reservations (
   status_history JSONB NOT NULL DEFAULT '[]'::jsonb,
   raw_json TEXT NOT NULL DEFAULT '',
   source_order INTEGER,
-  customer_id TEXT NOT NULL DEFAULT ''
+  customer_id TEXT NOT NULL DEFAULT '',
+  card_type TEXT NOT NULL DEFAULT '',
+  kanban_position INTEGER NOT NULL DEFAULT 0
 );
 
 -- 4. Extensions (mirrors RG_SHEETS.EXTENSIONS — 23 columns)
@@ -188,6 +190,8 @@ CREATE TABLE IF NOT EXISTS follow_ups (
   notes TEXT NOT NULL DEFAULT '',
   follow_up_date TEXT NOT NULL DEFAULT '',
   follow_up_time TEXT NOT NULL DEFAULT '',
+  card_type TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
   last_sync_at TIMESTAMPTZ DEFAULT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -281,6 +285,7 @@ CREATE TABLE IF NOT EXISTS activity_log (
   changes JSONB NOT NULL DEFAULT '[]'::jsonb,
   log_date TEXT NOT NULL DEFAULT '',
   log_time TEXT NOT NULL DEFAULT '',
+  operation_source TEXT NOT NULL DEFAULT 'ui',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -431,6 +436,20 @@ CREATE TABLE IF NOT EXISTS error_logs (
   message TEXT NOT NULL DEFAULT '',
   stack TEXT NOT NULL DEFAULT '',
   meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+  error_code TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'application',
+  severity TEXT NOT NULL DEFAULT 'error',
+  affected_service TEXT NOT NULL DEFAULT 'backend',
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  occurrences INTEGER NOT NULL DEFAULT 1,
+  root_cause TEXT NOT NULL DEFAULT '',
+  suggested_fix TEXT NOT NULL DEFAULT '',
+  resolution_status TEXT NOT NULL DEFAULT 'open',
+  resolved_by_id TEXT NOT NULL DEFAULT '',
+  resolved_by_name TEXT NOT NULL DEFAULT '',
+  resolved_at TIMESTAMPTZ DEFAULT NULL,
+  resolution_note TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -1029,4 +1048,35 @@ CREATE INDEX IF NOT EXISTS idx_follow_ups_status_date_created ON follow_ups (sta
 CREATE INDEX IF NOT EXISTS idx_problems_updated_desc ON problems (updated_at DESC, id);
 CREATE INDEX IF NOT EXISTS idx_activity_log_entity_date_created ON activity_log (entity_type, log_date, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_action_created ON sheets_mirror_outbox (status, action, created_at DESC);
+
+-- 38. Follow-Up Kanban Card Ordering & Real Classification Overrides
+CREATE TABLE IF NOT EXISTS followup_card_orders (
+  employee_id TEXT NOT NULL,
+  card_id TEXT NOT NULL,
+  status_bucket TEXT NOT NULL DEFAULT 'new',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  card_type TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (employee_id, card_id)
+);
+CREATE INDEX IF NOT EXISTS idx_followup_card_orders_emp_bucket ON followup_card_orders (employee_id, status_bucket, sort_order ASC);
+
+-- 39. API Request Telemetry & Correlation Monitor (strictly sanitized)
+CREATE TABLE IF NOT EXISTS api_request_logs (
+  id TEXT PRIMARY KEY,
+  request_id TEXT NOT NULL DEFAULT '',
+  correlation_id TEXT NOT NULL DEFAULT '',
+  direction TEXT NOT NULL DEFAULT 'inbound',
+  endpoint TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT 'POST',
+  status_code INTEGER NOT NULL DEFAULT 200,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  actor_id TEXT NOT NULL DEFAULT '',
+  actor_role TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_api_request_logs_created ON api_request_logs (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_api_request_logs_status_created ON api_request_logs (status_code, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC);
 

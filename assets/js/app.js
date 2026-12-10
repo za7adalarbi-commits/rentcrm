@@ -82,7 +82,9 @@
       }
       if (state.myFollowUps && typeof state.myFollowUps === 'object') {
         payload.filters.myFollowUps = {
-          tab: state.myFollowUps.tab === 'mentions' ? 'mentions' : 'assigned'
+          tab: state.myFollowUps.tab === 'mentions' ? 'mentions' : 'assigned',
+          displayMode: state.myFollowUps.displayMode === 'kanban' ? 'kanban' : 'table',
+          categoryFilter: state.myFollowUps.categoryFilter || 'all'
         };
       }
       if (state.reports && typeof state.reports === 'object') {
@@ -144,7 +146,7 @@
         state.teamFollowUps = Object.assign({ employeeId: '', status: '', date: '' }, f.teamFollowUps);
       }
       if (f.myFollowUps && typeof f.myFollowUps === 'object' && !state.myFollowUps) {
-        state.myFollowUps = Object.assign({ tab: 'assigned' }, f.myFollowUps);
+        state.myFollowUps = Object.assign({ tab: 'assigned', displayMode: 'table', categoryFilter: 'all' }, f.myFollowUps);
       }
       if (f.reports && typeof f.reports === 'object' && !state.reports) {
         state.reports = Object.assign({ reportType: 'all_reservations', rows: [] }, f.reports);
@@ -303,6 +305,10 @@
     var normCalGran = (root.RGCrmCore && root.RGCrmCore.normalizeCalendarGranularity)
       ? root.RGCrmCore.normalizeCalendarGranularity(saved.calendarGranularity)
       : ((saved.calendarGranularity === 'day' || saved.calendarGranularity === 'month') ? saved.calendarGranularity : 'week');
+    var normRedMotion = Boolean(
+      saved.reduceAnimations === true ||
+      (typeof localStorage !== 'undefined' && localStorage.getItem('rg_crm_reduce_motion') === 'true')
+    );
     return {
       lang: saved.lang === 'en' ? 'en' : 'ar',
       theme: resolvedTheme,
@@ -311,7 +317,8 @@
       sidebarPosition: normNavPos,
       timezoneMode: normTzMode,
       reservationsDisplayMode: normResView,
-      calendarGranularity: normCalGran
+      calendarGranularity: normCalGran,
+      reduceAnimations: normRedMotion
     };
   }
 
@@ -633,37 +640,42 @@
     }
   }
 
-  async function toggleEmployeeStatusInState(empId, nextStatus, currentUser) {
+  async function toggleEmployeeStatusInState(empId, nextStatus, currentUser, opts) {
     var targetId = String(empId || '').trim();
     if (!targetId) return { success: false, message: 'معرّف الموظف غير صالح.' };
 
     var prevItems = (state.employees && Array.isArray(state.employees.items)) ? state.employees.items.slice() : [];
-    var nowIso = new Date().toISOString();
-    var nextItems = prevItems.map(function (emp) {
-      return (emp && emp.id === targetId) ? Object.assign({}, emp, { status: nextStatus, updatedAt: nowIso }) : emp;
-    });
-
-    setEmployeesState({
-      items: nextItems,
-      lastUpdatedAt: nowIso
-    });
-
-    if (root.RGApi && root.RGApi.applyOptimisticMutation) {
-      root.RGApi.applyOptimisticMutation('disableEmployee', {
-        employeeId: targetId,
-        status: nextStatus
-      }, currentUser);
-    }
+    var existingEmp = prevItems.find(function (emp) { return emp && emp.id === targetId; }) || null;
+    var expectedUpdatedAt = (opts && opts.expectedUpdatedAt) || (existingEmp && existingEmp.updatedAt) || '';
 
     try {
       var res = await root.RGApi.callApi('disableEmployee', {
         employeeId: targetId,
         status: nextStatus,
-        _keepOptimisticCache: true
+        expectedUpdatedAt: expectedUpdatedAt,
+        _spamChecked: Boolean(opts && opts._spamChecked)
       });
       if (!res || !res.success) {
-        setEmployeesState({ items: prevItems });
+        if (res && res.error === 'CONFLICT_STALE_DATA' && res.data && res.data.serverRecord) {
+          upsertEmployeeInState(res.data.serverRecord);
+        } else {
+          setEmployeesState({ items: prevItems });
+        }
         return res || { success: false, message: 'تعذر تحديث حالة الموظف.' };
+      }
+      if (res.data && res.data.id) {
+        upsertEmployeeInState(res.data);
+      } else {
+        var nowIso = new Date().toISOString();
+        setEmployeesState({
+          items: prevItems.map(function (emp) {
+            return (emp && emp.id === targetId) ? Object.assign({}, emp, { status: nextStatus, updatedAt: nowIso }) : emp;
+          }),
+          lastUpdatedAt: nowIso
+        });
+      }
+      if (root.RGApi && root.RGApi.invalidateScopes) {
+        root.RGApi.invalidateScopes(['employees', 'dashboard', 'reports']);
       }
       return res;
     } catch (err) {
@@ -751,16 +763,58 @@
         });
       }
     }
+    var uiv = root.RGUiverse;
+    var canAnimateSend = Boolean(
+      uiv &&
+      btnEl &&
+      btnEl.nodeType === 1 &&
+      !btnEl.classList.contains('rg-pull-mini-car-btn') &&
+      btnEl.id !== 'res-pull-btn' &&
+      btnEl.id !== 'btn-sync-now' &&
+      btnEl.id !== 'dev-cc-sync-pull' &&
+      typeof uiv.isEligibleSendButton === 'function' &&
+      uiv.isEligibleSendButton(btnEl)
+    );
+    var preMutSeq = (root.RGApi && typeof root.RGApi.getMutationSeq === 'function')
+      ? root.RGApi.getMutationSeq()
+      : 0;
     var prevDisabled = btnEl ? Boolean(btnEl.disabled) : false;
-    if (btnEl) {
+    if (canAnimateSend) {
+      uiv.setSendState(btnEl, 'loading');
+    } else if (btnEl) {
       btnEl.disabled = true;
       btnEl.setAttribute('aria-busy', 'true');
     }
-    var p = Promise.resolve().then(fn).finally(function () {
+    var actionFailed = false;
+    var p = Promise.resolve().then(fn).then(function (res) {
+      if (canAnimateSend && btnEl && btnEl.isConnected !== false) {
+        var mutOutcome = (root.RGApi && typeof root.RGApi.getLastMutationOutcome === 'function')
+          ? root.RGApi.getLastMutationOutcome(preMutSeq)
+          : null;
+        if (res && typeof res === 'object' && res.success === false) {
+          uiv.setSendState(btnEl, 'error');
+        } else if (res && typeof res === 'object' && res.success === true) {
+          uiv.setSendState(btnEl, 'sent');
+        } else if (mutOutcome) {
+          uiv.setSendState(btnEl, mutOutcome.success ? 'sent' : 'error');
+        } else {
+          uiv.setSendState(btnEl, 'idle');
+        }
+      }
+      return res;
+    }, function (err) {
+      actionFailed = true;
+      if (canAnimateSend && btnEl && btnEl.isConnected !== false) {
+        uiv.setSendState(btnEl, 'error');
+      }
+      throw err;
+    }).finally(function () {
       if (key) delete activeActionLocks[key];
-      if (btnEl && btnEl.isConnected !== false) {
+      if (!canAnimateSend && btnEl && btnEl.isConnected !== false) {
         btnEl.disabled = prevDisabled;
         btnEl.removeAttribute('aria-busy');
+      } else if (canAnimateSend && !actionFailed && btnEl && btnEl.isConnected !== false && btnEl.dataset.uivState === 'loading') {
+        uiv.setSendState(btnEl, 'idle');
       }
     });
     if (key) activeActionLocks[key] = p;
@@ -1047,6 +1101,11 @@
       state.prefs.theme = nextTheme;
       state.prefs.lang = nextLang;
       state.prefs.sidebarCollapsed = nextCollapsed;
+      if (raw && raw.reduceAnimations !== undefined) {
+        state.prefs.reduceAnimations = Boolean(raw.reduceAnimations);
+      } else if (localUserPrefs.reduceAnimations !== undefined) {
+        state.prefs.reduceAnimations = Boolean(localUserPrefs.reduceAnimations);
+      }
       savePrefs(u);
       applyThemeAndLang();
       syncThemeButtonsUI();
@@ -1059,6 +1118,7 @@
       if (raw.theme === 'dark' || raw.theme === 'light') state.prefs.theme = raw.theme;
       if (raw.lang === 'ar' || raw.lang === 'en') state.prefs.lang = raw.lang;
       if (raw.sidebarCollapsed !== undefined) state.prefs.sidebarCollapsed = Boolean(raw.sidebarCollapsed);
+      if (raw.reduceAnimations !== undefined) state.prefs.reduceAnimations = Boolean(raw.reduceAnimations);
       savePrefs(null);
       applyThemeAndLang();
       syncThemeButtonsUI();
@@ -1164,6 +1224,9 @@
     }
     if (p.sidebarCollapsed !== undefined) {
       state.prefs.sidebarCollapsed = Boolean(p.sidebarCollapsed);
+    }
+    if (p.reduceAnimations !== undefined) {
+      state.prefs.reduceAnimations = Boolean(p.reduceAnimations);
     }
 
     var nextTime = getTimeFormat();
@@ -2154,6 +2217,7 @@
       getTimezoneMode: getTimezoneMode,
       getReservationsDisplayMode: getReservationsDisplayMode,
       getCalendarGranularity: getCalendarGranularity,
+      getReduceAnimations: function () { return Boolean(state.prefs.reduceAnimations); },
       setPersonalPreferences: setPersonalPreferences,
       formatTime: formatTimePref,
       formatDateTime: formatDateTimePref,
@@ -2379,6 +2443,7 @@
     try {
       var serialized = JSON.stringify(state.prefs);
       localStorage.setItem(PREFS_KEY, serialized);
+      localStorage.setItem('rg_crm_reduce_motion', state.prefs.reduceAnimations ? 'true' : 'false');
       var u = userOverride || (root.RGAuth && root.RGAuth.getUser ? root.RGAuth.getUser() : null);
       if (u && u.id) {
         localStorage.setItem(getUserPrefsStorageKey(u), serialized);
@@ -2388,6 +2453,7 @@
 
   function applyThemeAndLang() {
     var html = document.documentElement;
+    var redMotion = Boolean(state.prefs.reduceAnimations);
     html.setAttribute('lang', state.prefs.lang === 'en' ? 'en' : 'ar');
     html.setAttribute('dir', state.prefs.lang === 'en' ? 'ltr' : 'rtl');
     html.setAttribute('data-theme', state.prefs.theme === 'dark' ? 'dark' : 'light');
@@ -2395,6 +2461,9 @@
     html.setAttribute('data-time-format', getTimeFormat());
     html.setAttribute('data-timezone-mode', getTimezoneMode());
     html.setAttribute('data-reservations-view', getReservationsDisplayMode());
+    html.dataset.reducedMotion = redMotion ? 'true' : 'false';
+    if (redMotion) html.setAttribute('data-reduced-motion', 'true');
+    else html.removeAttribute('data-reduced-motion');
     if (state.prefs.theme === 'dark') html.classList.add('dark');
     else html.classList.remove('dark');
     applyUiSimplification(state.uiSimplification, true);
@@ -3444,14 +3513,22 @@
         return;
       }
 
-      submitBtn.disabled = true;
-      submitBtn.textContent = isEn ? 'Signing in...' : 'جاري الدخول...';
+      if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
+        root.RGUiverse.setSendState(submitBtn, 'loading', isEn ? 'Signing in...' : 'جاري الدخول...');
+      } else {
+        submitBtn.disabled = true;
+        submitBtn.textContent = isEn ? 'Signing in...' : 'جاري الدخول...';
+      }
       var dashRange = (state.dashboard && state.dashboard.range) || '30d';
       var res = await root.RGAuth.login(u, p, { range: dashRange });
 
       if (!res || !res.success) {
-        submitBtn.disabled = false;
-        submitBtn.textContent = isEn ? 'Sign In to System' : 'دخول إلى النظام';
+        if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
+          root.RGUiverse.setSendState(submitBtn, 'error', isEn ? 'Retry Sign In' : 'إعادة المحاولة');
+        } else {
+          submitBtn.disabled = false;
+          submitBtn.textContent = isEn ? 'Sign In to System' : 'دخول إلى النظام';
+        }
         var rawMsg = (res && res.message) || (isEn ? 'Unable to sign in. Please verify your credentials.' : 'تعذر تسجيل الدخول، يرجى التحقق من البيانات.');
         if (isLive && rawMsg.indexOf('اسم المستخدم أو كلمة المرور غير صحيحة') !== -1) {
           errEl.textContent = rawMsg + ' لا يوجد حساب مسجّل بهذه البيانات، يرجى التأكد من صحة بيانات الدخول أو التواصل مع المبرمج للتحقق من المشكلة.';
@@ -3460,6 +3537,9 @@
         }
         errEl.classList.remove('hidden');
         return;
+      }
+      if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
+        root.RGUiverse.setSendState(submitBtn, 'sent', isEn ? 'Signed In' : 'تم الدخول');
       }
       await bootAuthenticatedApp();
     }
@@ -4477,9 +4557,17 @@
     NAV_ITEMS.forEach(function (it) { if (allowedIds[it.id] && draftOrder.indexOf(it.id) === -1) draftOrder.push(it.id); });
     var draftHidden = {};
     (lp.hiddenRoutes || []).forEach(function (id) { if (protectedList.indexOf(id) === -1) draftHidden[id] = true; });
-    var draggedId = '';
+    var orgDragCtrl = null;
+
+    function destroyOrganizerDrag() {
+      if (orgDragCtrl && typeof orgDragCtrl.destroy === 'function') {
+        try { orgDragCtrl.destroy(); } catch (_e) {}
+      }
+      orgDragCtrl = null;
+    }
 
     function renderOrganizer() {
+      destroyOrganizerDrag();
       modalRoot.innerHTML =
         '<div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="nav-org-title">' +
           '<div class="modal-panel" style="max-width:560px;">' +
@@ -4496,7 +4584,7 @@
                 if (!item) return '';
                 var isProt = protectedList.indexOf(id) !== -1;
                 var isHidden = !isProt && Boolean(draftHidden[id]);
-                return '<div class="rg-org-row' + (isHidden ? ' is-hidden-item' : '') + '" draggable="true" data-org-id="' + id + '">' +
+                return '<div class="rg-org-row' + (isHidden ? ' is-hidden-item' : '') + '" data-org-id="' + id + '">' +
                   '<div class="rg-org-row-start">' +
                     '<span class="rg-drag-handle" title="' + (isEn ? 'Drag to reorder' : 'اسحب للترتيب') + '" aria-hidden="true">⋮⋮</span>' +
                     '<span class="nav-icon">' + renderIcon(item.icon) + '</span>' +
@@ -4525,8 +4613,8 @@
           '</div>' +
         '</div>';
 
-      document.getElementById('nav-org-close').addEventListener('click', function () { modalRoot.innerHTML = ''; });
-      document.getElementById('nav-org-cancel').addEventListener('click', function () { modalRoot.innerHTML = ''; });
+      document.getElementById('nav-org-close').addEventListener('click', function () { destroyOrganizerDrag(); modalRoot.innerHTML = ''; });
+      document.getElementById('nav-org-cancel').addEventListener('click', function () { destroyOrganizerDrag(); modalRoot.innerHTML = ''; });
 
       modalRoot.querySelectorAll('.rg-org-up').forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -4555,75 +4643,21 @@
         });
       });
 
-      modalRoot.querySelectorAll('.rg-org-row[draggable="true"]').forEach(function (row) {
-        row.addEventListener('dragstart', function (ev) {
-          draggedId = row.getAttribute('data-org-id') || '';
-          row.classList.add('is-dragging');
-          if (ev.dataTransfer) {
-            ev.dataTransfer.effectAllowed = 'move';
-            ev.dataTransfer.setData('text/plain', draggedId);
+      var orgListEl = document.getElementById('nav-org-list');
+      if (orgListEl && root.RGDragEngine && typeof root.RGDragEngine.attachSortableList === 'function') {
+        orgDragCtrl = root.RGDragEngine.attachSortableList({
+          listEl: orgListEl,
+          rowSelector: '.rg-org-row[data-org-id]',
+          idAttr: 'data-org-id',
+          handleSelector: '.rg-drag-handle',
+          onReorder: function (ev) {
+            if (ev && Array.isArray(ev.orderedIds) && ev.orderedIds.length) {
+              draftOrder = ev.orderedIds.slice();
+              renderOrganizer();
+            }
           }
         });
-        row.addEventListener('dragover', function (ev) {
-          ev.preventDefault();
-          if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-          row.classList.add('is-drop-target');
-        });
-        row.addEventListener('dragleave', function () {
-          row.classList.remove('is-drop-target');
-        });
-        row.addEventListener('drop', function (ev) {
-          ev.preventDefault();
-          row.classList.remove('is-drop-target');
-          var targetId = row.getAttribute('data-org-id') || '';
-          var srcId = draggedId || (ev.dataTransfer ? ev.dataTransfer.getData('text/plain') : '');
-          if (srcId && targetId && srcId !== targetId && root.RGCrmCore && root.RGCrmCore.reorderListByDragDrop) {
-            draftOrder = root.RGCrmCore.reorderListByDragDrop(draftOrder, srcId, targetId);
-            renderOrganizer();
-          }
-        });
-        row.addEventListener('dragend', function () {
-          draggedId = '';
-          modalRoot.querySelectorAll('.rg-org-row').forEach(function (r) {
-            r.classList.remove('is-dragging', 'is-drop-target');
-          });
-        });
-
-        var handle = row.querySelector('.rg-drag-handle');
-        if (handle) {
-          handle.addEventListener('pointerdown', function (ev) {
-            if (ev.pointerType === 'mouse') return;
-            ev.preventDefault();
-            var srcId = row.getAttribute('data-org-id') || '';
-            var dropTargetId = '';
-            row.classList.add('is-dragging');
-            function onMove(mv) {
-              var el = document.elementFromPoint(mv.clientX, mv.clientY);
-              var targetRow = el && el.closest ? el.closest('.rg-org-row[data-org-id]') : null;
-              modalRoot.querySelectorAll('.rg-org-row').forEach(function (r) { r.classList.remove('is-drop-target'); });
-              if (targetRow && targetRow !== row) {
-                dropTargetId = targetRow.getAttribute('data-org-id') || '';
-                targetRow.classList.add('is-drop-target');
-              } else {
-                dropTargetId = '';
-              }
-            }
-            function onUp() {
-              document.removeEventListener('pointermove', onMove);
-              document.removeEventListener('pointerup', onUp);
-              document.removeEventListener('pointercancel', onUp);
-              modalRoot.querySelectorAll('.rg-org-row').forEach(function (r) { r.classList.remove('is-dragging', 'is-drop-target'); });
-              if (srcId && dropTargetId && srcId !== dropTargetId && root.RGCrmCore && root.RGCrmCore.reorderListByDragDrop) {
-                draftOrder = root.RGCrmCore.reorderListByDragDrop(draftOrder, srcId, dropTargetId);
-                renderOrganizer();
-              }
-            }
-            document.addEventListener('pointermove', onMove, { passive: true });
-            document.addEventListener('pointerup', onUp);
-            document.addEventListener('pointercancel', onUp);
-          });
-        }
-      });
+      }
 
       document.getElementById('nav-org-reset').addEventListener('click', function () {
         draftOrder = NAV_ITEMS.filter(function (it) { return Boolean(allowedIds[it.id]); }).map(function (it) { return it.id; });
@@ -5135,12 +5169,6 @@
               '<button type="button" class="btn btn-icon topbar-mobile-only" id="topbar-cmd-mobile-btn" aria-label="' + (isEn ? 'Command Palette' : 'لوحة الأوامر السريعة') + '" title="' + (isEn ? 'Command Palette (Ctrl+K)' : 'لوحة الأوامر السريعة (Ctrl+K)') + '">' +
                 renderIcon('M21 21l-4.35-4.35M11 19a8 8 0 1 1 0-16 8 8 0 0 1 0 16z') +
               '</button>' +
-              ((root.RGInactive && (!root.RGCrmCore || ((!root.RGCrmCore.canUserViewCustomerId || root.RGCrmCore.canUserViewCustomerId(user)) && (!root.RGCrmCore.canUserUseActionButton || root.RGCrmCore.canUserUseActionButton(user, 'act_customer_id_lookup')))))
-                ? '<button type="button" class="btn btn-sm topbar-desktop-only rg-ui-res-id-lookup" id="topbar-id-lookup-btn" aria-label="' + (isEn ? 'ID Lookup' : 'بحث برقم الهوية') + '" title="' + (isEn ? 'Search customer by National ID' : 'البحث عن عميل وحجوزاته برقم الهوية') + '">' +
-                    renderIcon('M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12zm11 17l-4.35-4.35') +
-                    '<span>' + (isEn ? 'ID Lookup' : 'بحث بالهوية') + '</span>' +
-                  '</button>'
-                : '') +
               (canPreview
                 ? '<button type="button" class="btn btn-sm topbar-desktop-only rg-ui-preview-role-btn' + (isPreviewActive ? ' btn-primary' : '') + '" id="topbar-preview-role-btn" aria-label="' + (isEn ? 'Preview Role' : 'وضع المحاكاة') + '" title="' + (isEn ? 'Preview system as another role or employee' : 'معاينة النظام بصلاحيات دور أو موظف آخر') + '">' +
                     renderIcon('M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z') +
@@ -5181,13 +5209,6 @@
     renderPreviewRoleBanner();
     renderShiftAnnouncementBanner();
     updateOfflineBanner();
-
-    var idLookupTopBtn = document.getElementById('topbar-id-lookup-btn');
-    if (idLookupTopBtn && root.RGInactive && typeof root.RGInactive.openNationalIdLookupModal === 'function') {
-      idLookupTopBtn.addEventListener('click', function () {
-        root.RGInactive.openNationalIdLookupModal(buildAppCtx(), '');
-      });
-    }
 
     var previewTopBtn = document.getElementById('topbar-preview-role-btn');
     if (previewTopBtn) {
@@ -6591,6 +6612,7 @@
     getTimezoneMode: getTimezoneMode,
     getReservationsDisplayMode: getReservationsDisplayMode,
     getCalendarGranularity: getCalendarGranularity,
+    getReduceAnimations: function () { return Boolean(state.prefs.reduceAnimations); },
     setPersonalPreferences: setPersonalPreferences,
     formatTime: formatTimePref,
     formatDateTime: formatDateTimePref,
@@ -7189,6 +7211,47 @@
     ev.preventDefault();
     state.deferredInstallPrompt = ev;
   });
+
+  // Frontend runtime JS error capture -> Dev Control Center Error Logs
+  (function installClientErrorTelemetry() {
+    root.__RG_CLIENT_ERRORS__ = root.__RG_CLIENT_ERRORS__ || [];
+    var lastSentByMsg = {};
+    function recordClientErr(msg, stack, source, lineno, colno) {
+      var cleanMsg = String(msg || 'Runtime error').trim().slice(0, 360);
+      if (!cleanMsg || cleanMsg === 'Script error.') return;
+      var entry = {
+        message: cleanMsg,
+        stack: String(stack || '').slice(0, 900),
+        source: String(source || '').slice(0, 180),
+        lineno: Number(lineno || 0),
+        colno: Number(colno || 0),
+        view: state && state.route ? state.route : '',
+        at: new Date().toISOString()
+      };
+      root.__RG_CLIENT_ERRORS__.unshift(entry);
+      if (root.__RG_CLIENT_ERRORS__.length > 25) root.__RG_CLIENT_ERRORS__.length = 25;
+      var nowMs = Date.now();
+      if (lastSentByMsg[cleanMsg] && nowMs - lastSentByMsg[cleanMsg] < 30000) return;
+      lastSentByMsg[cleanMsg] = nowMs;
+      if (root.RGApi && typeof root.RGApi.callApi === 'function' && root.RGAuth && root.RGAuth.isAuthenticated && root.RGAuth.isAuthenticated()) {
+        root.RGApi.callApi('reportClientError', Object.assign({}, entry, {
+          silentRefresh: true,
+          backgroundSync: true,
+          userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : ''
+        })).catch(function () {});
+      }
+    }
+    window.addEventListener('error', function (ev) {
+      if (!ev) return;
+      recordClientErr(ev.message || (ev.error && ev.error.message), ev.error && ev.error.stack, ev.filename, ev.lineno, ev.colno);
+    });
+    window.addEventListener('unhandledrejection', function (ev) {
+      var reason = ev && ev.reason;
+      if (!reason) return;
+      if (reason && reason.aborted) return;
+      recordClientErr(reason.message || String(reason), reason.stack || '', 'unhandledrejection', 0, 0);
+    });
+  })();
 
   document.addEventListener('DOMContentLoaded', function () {
     applyThemeAndLang();

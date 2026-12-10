@@ -1345,8 +1345,7 @@
       form.addEventListener('submit', async function (ev) {
         ev.preventDefault();
         var btn = document.getElementById('kb-cmp-save');
-        if (btn) btn.disabled = true;
-        try {
+        var runSave = async function () {
           await callApi('saveKbCompany', {
             id: c.id || '',
             name: document.getElementById('kb-cmp-name').value,
@@ -1361,13 +1360,20 @@
             images: document.getElementById('kb-cmp-images').value,
             internalNotes: document.getElementById('kb-cmp-notes').value
           });
-          m.close();
           toast(ctx, en ? 'Company saved successfully' : 'تم حفظ بيانات الشركة بنجاح', 'success');
+          setTimeout(function () { m.close(); }, 250);
           await refreshCurrentView(ctx, true);
+          return { success: true };
+        };
+        try {
+          if (root.RGUiverse && typeof root.RGUiverse.runSendAction === 'function' && btn) {
+            await root.RGUiverse.runSendAction(btn, runSave);
+          } else {
+            if (btn) btn.disabled = true;
+            try { await runSave(); } finally { if (btn && btn.isConnected) btn.disabled = false; }
+          }
         } catch (err) {
           toast(ctx, err.message, 'error');
-        } finally {
-          if (btn) btn.disabled = false;
         }
       });
     }
@@ -1422,8 +1428,7 @@
       form.addEventListener('submit', async function (ev) {
         ev.preventDefault();
         var btn = document.getElementById('kb-br-save');
-        if (btn) btn.disabled = true;
-        try {
+        var runSave = async function () {
           await callApi('saveKbBranch', {
             id: b.id || '',
             companyId: (form.querySelector('#kb-br-cmp') || {}).value || '',
@@ -1438,13 +1443,20 @@
             services: document.getElementById('kb-br-services').value,
             notes: document.getElementById('kb-br-notes').value
           });
-          m.close();
           toast(ctx, en ? 'Branch saved successfully' : 'تم حفظ بيانات الفرع بنجاح', 'success');
+          setTimeout(function () { m.close(); }, 250);
           await refreshCurrentView(ctx, true);
+          return { success: true };
+        };
+        try {
+          if (root.RGUiverse && typeof root.RGUiverse.runSendAction === 'function' && btn) {
+            await root.RGUiverse.runSendAction(btn, runSave);
+          } else {
+            if (btn) btn.disabled = true;
+            try { await runSave(); } finally { if (btn && btn.isConnected) btn.disabled = false; }
+          }
         } catch (err) {
           toast(ctx, err.message, 'error');
-        } finally {
-          if (btn) btn.disabled = false;
         }
       });
     }
@@ -1544,8 +1556,7 @@
       form.addEventListener('submit', async function (ev) {
         ev.preventDefault();
         var btn = document.getElementById('kb-pol-save');
-        if (btn) btn.disabled = true;
-        try {
+        var runSave = async function () {
           var rawAtts = String(document.getElementById('kb-pol-m-atts').value || '').split(/\n+/).map(function (ln) {
             var trimmed = ln.trim();
             if (!trimmed) return null;
@@ -1569,17 +1580,24 @@
             descriptionHtml: rte ? rte.innerHTML : '',
             attachments: rawAtts
           });
-          m.close();
           if (savedRes && savedRes.policy && savedRes.policy.sectionKey && isPolicySection(savedRes.policy.sectionKey)) {
             kbState.tab = savedRes.policy.sectionKey;
             kbState.expandedPolicyIds[savedRes.policy.id] = true;
           }
           toast(ctx, en ? 'Policy saved successfully' : 'تم حفظ السياسة بنجاح', 'success');
+          setTimeout(function () { m.close(); }, 250);
           await refreshCurrentView(ctx, true);
+          return { success: true };
+        };
+        try {
+          if (root.RGUiverse && typeof root.RGUiverse.runSendAction === 'function' && btn) {
+            await root.RGUiverse.runSendAction(btn, runSave);
+          } else {
+            if (btn) btn.disabled = true;
+            try { await runSave(); } finally { if (btn && btn.isConnected) btn.disabled = false; }
+          }
         } catch (err) {
           toast(ctx, err.message, 'error');
-        } finally {
-          if (btn) btn.disabled = false;
         }
       });
     }
@@ -1629,8 +1647,7 @@
       form.addEventListener('submit', async function (ev) {
         ev.preventDefault();
         var btn = document.getElementById('kb-faq-save');
-        if (btn) btn.disabled = true;
-        try {
+        var runSave = async function () {
           await callApi('saveKbFaq', {
             id: f.id || '',
             question: document.getElementById('kb-faq-m-q').value,
@@ -1640,13 +1657,20 @@
             publishStatus: document.getElementById('kb-faq-m-pub').value,
             answerText: document.getElementById('kb-faq-m-ans').value
           });
-          m.close();
           toast(ctx, en ? 'FAQ saved successfully' : 'تم حفظ السؤال الشائع بنجاح', 'success');
+          setTimeout(function () { m.close(); }, 250);
           await refreshCurrentView(ctx, true);
+          return { success: true };
+        };
+        try {
+          if (root.RGUiverse && typeof root.RGUiverse.runSendAction === 'function' && btn) {
+            await root.RGUiverse.runSendAction(btn, runSave);
+          } else {
+            if (btn) btn.disabled = true;
+            try { await runSave(); } finally { if (btn && btn.isConnected) btn.disabled = false; }
+          }
         } catch (err) {
           toast(ctx, err.message, 'error');
-        } finally {
-          if (btn) btn.disabled = false;
         }
       });
     }
@@ -1720,8 +1744,7 @@
       form.addEventListener('submit', async function (ev) {
         ev.preventDefault();
         var btn = document.getElementById('kb-qr-save');
-        if (btn) btn.disabled = true;
-        try {
+        var runSave = async function () {
           await callApi('saveKbQuickReply', {
             id: qr.id || '',
             title: document.getElementById('kb-qr-m-title').value,
@@ -1732,13 +1755,20 @@
             status: document.getElementById('kb-qr-m-st').value,
             messageText: document.getElementById('kb-qr-m-msg').value
           });
-          m.close();
           toast(ctx, en ? 'Quick reply saved successfully' : 'تم حفظ الرد الجاهز بنجاح', 'success');
+          setTimeout(function () { m.close(); }, 250);
           await refreshCurrentView(ctx, true);
+          return { success: true };
+        };
+        try {
+          if (root.RGUiverse && typeof root.RGUiverse.runSendAction === 'function' && btn) {
+            await root.RGUiverse.runSendAction(btn, runSave);
+          } else {
+            if (btn) btn.disabled = true;
+            try { await runSave(); } finally { if (btn && btn.isConnected) btn.disabled = false; }
+          }
         } catch (err) {
           toast(ctx, err.message, 'error');
-        } finally {
-          if (btn) btn.disabled = false;
         }
       });
     }

@@ -1,0 +1,461 @@
+/* ==========================================================================
+   RENTAL GATE CRM — SCOPED UIVERSE COMPONENTS & MOTION TOKENS
+   ========================================================================== */
+
+:root {
+  --rg-dur-micro: 120ms;
+  --rg-dur-base: 220ms;
+  --rg-dur-panel: 300ms;
+  --rg-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --rg-ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/*
+From Uiverse.io by marcelodolza - https://uiverse.io/marcelodolza/fat-zebra-11
+MIT License, Copyright (c) marcelodolza (Marcelo Dolza)
+*/
+.rg-uiv-send-btn {
+  --rg-send-bg-1: #8e1736;
+  --rg-send-bg-2: #b81d46;
+  --rg-send-glow: rgba(184, 29, 70, 0.45);
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  overflow: hidden;
+  border: 0;
+  color: #ffffff !important;
+  background: linear-gradient(135deg, var(--rg-send-bg-1) 0%, var(--rg-send-bg-2) 100%) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -3px 6px rgba(0, 0, 0, 0.24),
+    0 6px 16px -4px var(--rg-send-glow) !important;
+  transform: translate3d(0, 0, 0);
+  transition:
+    transform var(--rg-dur-base) var(--rg-ease-out),
+    box-shadow var(--rg-dur-base) var(--rg-ease-out),
+    background var(--rg-dur-base) ease,
+    opacity var(--rg-dur-micro) ease;
+  isolation: isolate;
+}
+
+.rg-uiv-send-btn.rg-uiv-send-sm {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 12px;
+  border-radius: 10px;
+}
+
+.rg-uiv-send-btn.rg-uiv-send-md {
+  min-height: 38px;
+  padding: 7px 16px;
+  font-size: 13px;
+  border-radius: 12px;
+}
+
+.rg-uiv-send-btn.rg-uiv-send-lg {
+  min-height: 44px;
+  padding: 10px 22px;
+  font-size: 14px;
+  border-radius: 14px;
+}
+
+.rg-uiv-send-btn .rg-uiv-send-outline {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.rg-uiv-send-btn .rg-uiv-send-outline::before {
+  content: "";
+  position: absolute;
+  inset: -120%;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    rgba(255, 255, 255, 0.45) 45deg,
+    transparent 95deg,
+    transparent 360deg
+  );
+  opacity: 0;
+  transition: opacity 0.25s ease;
+  animation: rgUivSendOutlineSpin 2.6s linear infinite;
+}
+
+.rg-uiv-send-btn:hover:not(:disabled) .rg-uiv-send-outline::before,
+.rg-uiv-send-btn[data-uiv-state="loading"] .rg-uiv-send-outline::before {
+  opacity: 0.72;
+}
+
+.rg-uiv-send-btn .rg-uiv-send-wave {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background: radial-gradient(circle at center, rgba(255, 255, 255, 0.34) 0%, transparent 64%);
+  opacity: 0;
+  transform: scale(0.45);
+}
+
+.rg-uiv-send-btn:hover:not(:disabled) .rg-uiv-send-wave {
+  animation: rgUivSendWavePulse 1.3s ease-out infinite;
+}
+
+.rg-uiv-send-btn:hover:not(:disabled) {
+  transform: translate3d(0, -1px, 0) scale(1.015);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.35),
+    inset 0 -3px 6px rgba(0, 0, 0, 0.22),
+    0 10px 24px -4px rgba(184, 29, 70, 0.58) !important;
+}
+
+.rg-uiv-send-btn:active:not(:disabled) {
+  transform: translate3d(0, 1px, 0) scale(0.98);
+}
+
+.rg-uiv-send-btn:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 3px rgba(142, 23, 54, 0.28),
+    0 8px 20px -4px var(--rg-send-glow) !important;
+}
+
+.rg-uiv-send-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.68;
+}
+
+.rg-uiv-send-btn .rg-uiv-send-inner {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.rg-uiv-send-btn .rg-uiv-send-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  transition: transform var(--rg-dur-base) var(--rg-ease-out);
+}
+
+html[dir="rtl"] .rg-uiv-send-btn .rg-uiv-send-plane {
+  transform: scaleX(-1);
+}
+
+.rg-uiv-send-btn:hover:not(:disabled) .rg-uiv-send-plane {
+  transform: translate3d(2px, -2px, 0) scale(1.08);
+}
+
+html[dir="rtl"] .rg-uiv-send-btn:hover:not(:disabled) .rg-uiv-send-plane {
+  transform: scaleX(-1) translate3d(2px, -2px, 0) scale(1.08);
+}
+
+.rg-uiv-send-btn .rg-uiv-send-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.32);
+  border-top-color: #ffffff;
+  animation: rgUivSpin 0.7s linear infinite;
+}
+
+.rg-uiv-send-btn[data-uiv-state="sent"] {
+  --rg-send-bg-1: #059669;
+  --rg-send-bg-2: #10b981;
+  --rg-send-glow: rgba(16, 185, 129, 0.5);
+}
+
+.rg-uiv-send-btn[data-uiv-state="sent"] .rg-uiv-send-icon {
+  animation: rgUivCheckPop 0.32s var(--rg-ease-spring);
+}
+
+.rg-uiv-send-btn[data-uiv-state="error"] {
+  --rg-send-bg-1: #b91c1c;
+  --rg-send-bg-2: #ef4444;
+  --rg-send-glow: rgba(239, 68, 68, 0.5);
+}
+
+@keyframes rgUivSendOutlineSpin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes rgUivSendWavePulse {
+  0% { opacity: 0.4; transform: scale(0.45); }
+  100% { opacity: 0; transform: scale(1.65); }
+}
+
+@keyframes rgUivCheckPop {
+  0% { opacity: 0; transform: scale(0.5); }
+  70% { opacity: 1; transform: scale(1.18); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes rgUivSpin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+
+/*
+From Uiverse.io by _2944 - https://uiverse.io/_2944/weak-squid-36
+MIT License, Copyright (c) _2944 (Матвій Овчинніков)
+*/
+.rg-uiv-switch-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  vertical-align: middle;
+}
+
+.rg-uiv-emp-switch {
+  --sw-w: 50px;
+  --sw-h: 26px;
+  --sw-c: 20px;
+  --sw-pad: 3px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: var(--sw-w);
+  height: var(--sw-h);
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+  flex-shrink: 0;
+}
+
+.rg-uiv-emp-switch:focus-visible .rg-uiv-emp-slider {
+  box-shadow: 0 0 0 3px rgba(142, 23, 54, 0.28);
+}
+
+.rg-uiv-emp-slider {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: #ef4444;
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.25),
+    0 0 11px rgba(239, 68, 68, 0.36);
+  transition: background var(--rg-dur-base) ease, box-shadow var(--rg-dur-base) ease, opacity var(--rg-dur-micro) ease;
+}
+
+.rg-uiv-emp-switch[aria-checked="true"] .rg-uiv-emp-slider {
+  background: #10b981;
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.16),
+    0 0 13px rgba(16, 185, 129, 0.45);
+  animation: rgEmpSwitchPulse 2.2s ease-in-out infinite;
+}
+
+.rg-uiv-emp-switch[data-unavailable="true"] .rg-uiv-emp-slider {
+  background: #64748b !important;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.2) !important;
+  opacity: 0.72;
+  animation: none !important;
+}
+
+.rg-uiv-emp-circle {
+  position: absolute;
+  top: var(--sw-pad);
+  left: var(--sw-pad);
+  width: var(--sw-c);
+  height: var(--sw-c);
+  border-radius: 50%;
+  background: #ffffff;
+  color: #dc2626;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.28);
+  transform: translate3d(0, 0, 0) rotate(0deg);
+  transition:
+    transform var(--rg-dur-panel) var(--rg-ease-spring),
+    color var(--rg-dur-base) ease;
+}
+
+.rg-uiv-emp-switch[aria-checked="true"] .rg-uiv-emp-circle {
+  color: #059669;
+  transform: translate3d(calc(var(--sw-w) - var(--sw-c) - var(--sw-pad) * 2), 0, 0) rotate(360deg);
+}
+
+html[dir="rtl"] .rg-uiv-emp-circle {
+  left: auto;
+  right: var(--sw-pad);
+  transform: translate3d(0, 0, 0) rotate(0deg);
+}
+
+html[dir="rtl"] .rg-uiv-emp-switch[aria-checked="true"] .rg-uiv-emp-circle {
+  transform: translate3d(calc(-1 * (var(--sw-w) - var(--sw-c) - var(--sw-pad) * 2)), 0, 0) rotate(-360deg);
+}
+
+.rg-uiv-emp-switch:disabled {
+  cursor: not-allowed;
+}
+
+.rg-uiv-emp-switch[data-loading="true"] .rg-uiv-emp-circle {
+  color: #0f172a;
+}
+
+.rg-uiv-emp-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid rgba(15, 23, 42, 0.22);
+  border-top-color: #0f172a;
+  animation: rgUivSpin 0.65s linear infinite;
+}
+
+.rg-uiv-emp-status-text {
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.rg-uiv-emp-status-text.is-active {
+  color: var(--status-success-text, #047857);
+}
+
+.rg-uiv-emp-status-text.is-disabled {
+  color: var(--status-danger-text, #b91c1c);
+}
+
+.rg-uiv-emp-status-text.is-unavailable {
+  color: var(--text-muted, #64748b);
+}
+
+@keyframes rgEmpSwitchPulse {
+  0%, 100% {
+    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.16), 0 0 10px rgba(16, 185, 129, 0.35);
+  }
+  50% {
+    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.16), 0 0 18px rgba(16, 185, 129, 0.65);
+  }
+}
+
+
+/*
+From Uiverse.io by FazlahmadHotaki - https://uiverse.io/FazlahmadHotaki/foolish-cheetah-12
+MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
+*/
+.rg-pull-mini-car-btn {
+  position: relative;
+  display: inline-flex !important;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 12px !important;
+  background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 45%, #8e1736 100%) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(56, 189, 248, 0.45) !important;
+  box-shadow:
+    0 6px 18px -4px rgba(142, 23, 54, 0.45),
+    0 0 14px rgba(56, 189, 248, 0.25) !important;
+  overflow: hidden;
+  cursor: pointer !important;
+}
+
+.rg-pull-mini-car-stage {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 20px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.rg-pull-mini-car-svg {
+  width: 30px;
+  height: 16px;
+  animation: rgMiniCarBounce 0.55s ease-in-out infinite alternate;
+}
+
+html[dir="rtl"] .rg-pull-mini-car-svg {
+  transform: scaleX(-1);
+}
+
+.rg-pull-mini-wheel {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: rgUivSpin 0.42s linear infinite;
+}
+
+.rg-pull-mini-road {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: repeating-linear-gradient(
+    90deg,
+    rgba(248, 250, 252, 0.9) 0px,
+    rgba(248, 250, 252, 0.9) 6px,
+    transparent 6px,
+    transparent 12px
+  );
+  background-size: 24px 2px;
+  animation: rgMiniRoadMove 0.55s linear infinite;
+}
+
+.rg-pull-mini-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.22);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  font-size: 10.5px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes rgMiniCarBounce {
+  0% { transform: translateY(0px); }
+  100% { transform: translateY(-1.5px); }
+}
+
+@keyframes rgMiniRoadMove {
+  0% { background-position: 0 0; }
+  100% { background-position: -24px 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rg-uiv-send-btn,
+  .rg-uiv-send-btn .rg-uiv-send-outline::before,
+  .rg-uiv-send-btn .rg-uiv-send-wave,
+  .rg-uiv-send-btn .rg-uiv-send-spinner,
+  .rg-uiv-emp-slider,
+  .rg-uiv-emp-spinner,
+  .rg-pull-mini-car-svg,
+  .rg-pull-mini-wheel,
+  .rg-pull-mini-road {
+    animation: none !important;
+    transition: opacity 0.1s ease !important;
+  }
+}
+
+html[data-reduced-motion="true"] .rg-uiv-send-btn,
+html[data-reduced-motion="true"] .rg-uiv-send-btn .rg-uiv-send-outline::before,
+html[data-reduced-motion="true"] .rg-uiv-send-btn .rg-uiv-send-wave,
+html[data-reduced-motion="true"] .rg-uiv-send-btn .rg-uiv-send-spinner,
+html[data-reduced-motion="true"] .rg-uiv-emp-slider,
+html[data-reduced-motion="true"] .rg-uiv-emp-spinner,
+html[data-reduced-motion="true"] .rg-pull-mini-car-svg,
+html[data-reduced-motion="true"] .rg-pull-mini-wheel,
+html[data-reduced-motion="true"] .rg-pull-mini-road {
+  animation: none !important;
+  transition: opacity 0.1s ease !important;
+}
