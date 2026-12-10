@@ -353,6 +353,8 @@ const ACTION_SCOPE_MAP: Record<string, { eventType: 'delta' | 'announcement' | '
   pauseSheetsMirror: { eventType: 'settings', scopes: ['settings', 'sync', 'activity'], persistVersion: true },
   resumeSheetsMirror: { eventType: 'settings', scopes: ['settings', 'sync', 'activity'], persistVersion: true },
   stopCurrentSync: { eventType: 'settings', scopes: ['sync'], persistVersion: false },
+  pauseCurrentSync: { eventType: 'settings', scopes: ['sync'], persistVersion: false },
+  resumeCurrentSync: { eventType: 'delta', scopes: ['reservations', 'todayRadar', 'customers', 'dashboard', 'employees', 'reports', 'activity', 'sync'], persistVersion: true },
   importReservationsFromExcel: { eventType: 'delta', scopes: ['reservations', 'todayRadar', 'followUps', 'customers', 'dashboard', 'employees', 'reports', 'activity'], persistVersion: true },
   deleteAllReservations: { eventType: 'delta', scopes: ['reservations', 'todayRadar', 'followUps', 'problems', 'customers', 'dashboard', 'employees', 'reports', 'activity', 'sync'], persistVersion: true },
   updateSettings: { eventType: 'settings', scopes: ['settings', 'reservations', 'todayRadar', 'customers', 'dashboard', 'reports', 'activity', 'sync'], persistVersion: true },

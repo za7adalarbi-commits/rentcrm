@@ -101,6 +101,7 @@ export function GlobalLoadingOverlay() {
     !bridgeSnap.isCollapsed &&
     (bridgeSnap.isSyncing ||
       isSyncActiveLifecycle(bridgeSnap.lifecycleState) ||
+      bridgeSnap.lifecycleState === 'PAUSED' ||
       bridgeSnap.lifecycleState === 'FAILED' ||
       bridgeSnap.lifecycleState === 'STOPPED' ||
       bridgeSnap.lifecycleState === 'COMPLETED');
@@ -108,14 +109,19 @@ export function GlobalLoadingOverlay() {
   const hasFallbackOverlayVisible = isSyncOverlayVisible(overlayState);
   const visible = hasBridgeVisible || hasFallbackOverlayVisible;
 
+  const isClockActive =
+    visible &&
+    (!hasBridgeVisible || bridgeSnap.isSyncing || isSyncActiveLifecycle(bridgeSnap.lifecycleState));
+
   useEffect(() => {
     if (!visible) return;
     setNowMs(Date.now());
+    if (!isClockActive) return;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 250);
     return () => window.clearInterval(timer);
-  }, [visible]);
+  }, [visible, isClockActive]);
 
   const handleCollapse = () => {
     const bridge = (window as any).RGSyncState;
@@ -171,6 +177,16 @@ export function GlobalLoadingOverlay() {
         lang={lang}
         nowMs={nowMs}
         onCollapse={handleCollapse}
+        onPause={() => {
+          if (bridge && typeof bridge.pauseRunningSync === 'function') {
+            void bridge.pauseRunningSync();
+          }
+        }}
+        onResume={() => {
+          if (bridge && typeof bridge.resumePausedSync === 'function') {
+            void bridge.resumePausedSync();
+          }
+        }}
         onStop={() => {
           if (bridge && typeof bridge.stopRunningSync === 'function') {
             void bridge.stopRunningSync();

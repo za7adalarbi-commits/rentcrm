@@ -267,6 +267,12 @@ export async function dispatchCrmRequest(
       case 'stopCurrentSync':
         result = await queries.stopCurrentSync(executor, session);
         break;
+      case 'pauseCurrentSync':
+        result = await queries.pauseCurrentSync(executor, session);
+        break;
+      case 'resumeCurrentSync':
+        result = await queries.resumeCurrentSyncAction(executor, session, payload);
+        break;
       case 'getDeveloperSyncDiagnostics':
         result = await queries.getDeveloperSyncDiagnostics(executor, session, payload);
         break;

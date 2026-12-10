@@ -12175,6 +12175,7 @@
   var FOREGROUND_SYNC_ACTIONS = {
     syncRentalGate: true,
     pullReservations: true,
+    resumeCurrentSync: true,
     syncKbCompaniesFromApi: true,
     retryFailedSyncRecords: true,
     syncLocalCache: true,
@@ -12828,7 +12829,7 @@
           setLocalDetailState(ns, parsed.data);
         } else if (action === 'getReservations' && parsed.data && Array.isArray(parsed.data.items) && parsed.data.items.length > 0) {
           pendingIdbOps.push(writeLocalReservationsState(ns, parsed.data.items, false).idbPromise);
-        } else if ((action === 'pullReservations' || action === 'syncRentalGate' || action === 'retryFailedSyncRecords') && parsed.data) {
+        } else if ((action === 'pullReservations' || action === 'syncRentalGate' || action === 'retryFailedSyncRecords' || action === 'resumeCurrentSync') && parsed.data) {
           localReservationsFreshInPage[ns] = false;
           if (localMetaByNs[ns]) localMetaByNs[ns].allReservationsHydrated = false;
           if (Array.isArray(parsed.data.changedReservations) && parsed.data.changedReservations.length > 0) {

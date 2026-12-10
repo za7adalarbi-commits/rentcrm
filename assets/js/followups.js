@@ -281,7 +281,14 @@
       });
       return '<div class="rg-kanban-board rg-stagger-in" data-kanban-board="myfu">' +
         cols.map(function (col) {
-          var cards = buckets[col.key] || [];
+          var rawCards = buckets[col.key] || [];
+          var cards = core && typeof core.sortKanbanCardsBySavedOrder === 'function'
+            ? core.sortKanbanCardsBySavedOrder(rawCards, {})
+            : rawCards.slice().sort(function (a, b) {
+                var pa = Number(a && a.kanbanPosition ? a.kanbanPosition : 1000000);
+                var pb = Number(b && b.kanbanPosition ? b.kanbanPosition : 1000000);
+                return pa - pb;
+              });
           return '<section class="rg-kanban-col" data-col-key="' + esc(col.key) + '" data-target-status="' + esc(col.targetStatus) + '">' +
             '<header class="rg-kanban-col-head">' +
               '<span class="rg-kanban-col-title"><span class="status-tag ' + col.tone + '">' + esc(col.title) + '</span></span>' +
