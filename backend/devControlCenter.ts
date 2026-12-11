@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { crmCore, type AuthSession } from './auth.js';
 import {
   getDatabaseProviderInfo,
@@ -538,7 +539,6 @@ export async function runSystemDiagnosticsSuite(
   // 6. UI Bundle & Assets Integrity Test (server check; DOM check merged on frontend)
   if (wants('ui') || wants('health')) {
     const t0 = Date.now();
-    const rootDir = process.cwd();
     const requiredAssets = [
       'assets/js/core.js',
       'assets/js/dragEngine.js',
@@ -549,7 +549,32 @@ export async function runSystemDiagnosticsSuite(
       'assets/js/syncStateManager.js',
       'assets/css/uiverse-components.css'
     ];
-    const missingAssets = requiredAssets.filter((rel) => !fs.existsSync(path.resolve(rootDir, rel)));
+    // The API may run with cwd set to the deployment output/function directory,
+    // not the repository root. Resolve against cwd AND this module's location,
+    // then prefer the candidate containing the greatest number of real files.
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidateRoots = Array.from(new Set([
+      process.cwd(),
+      path.resolve(process.cwd(), '..'),
+      path.resolve(process.cwd(), '../..'),
+      moduleDir,
+      path.resolve(moduleDir, '..'),
+      path.resolve(moduleDir, '../..'),
+      path.resolve(process.cwd(), 'dist')
+    ]));
+    const assetRootCheck = candidateRoots.map((root) => {
+      const present = requiredAssets.filter((rel) => {
+        try {
+          const stat = fs.statSync(path.resolve(root, rel));
+          return stat.isFile() && stat.size > 0;
+        } catch {
+          return false;
+        }
+      });
+      return { root, present, score: present.length };
+    }).sort((a, b) => b.score - a.score)[0];
+    const resolvedRoot = assetRootCheck?.root || process.cwd();
+    const missingAssets = requiredAssets.filter((rel) => !assetRootCheck?.present.includes(rel));
     const manifest = readServerVersionManifest();
     checks.push({
       key: 'ui_assets',
@@ -557,9 +582,16 @@ export async function runSystemDiagnosticsSuite(
       status: missingAssets.length === 0 ? 'pass' : 'fail',
       latencyMs: Math.max(1, Date.now() - t0),
       summary: missingAssets.length === 0
-        ? `جميع وحدات الواجهة الأساسية محملة (${requiredAssets.length}/${requiredAssets.length} · الإصدار ${manifest.version}).`
-        : `ملفات واجهة مفقودة: ${missingAssets.join(', ')}`,
-      details: { checkedAssets: requiredAssets.length, missingAssets, version: manifest.version }
+        ? `تم العثور على جميع ملفات الواجهة الأساسية (${requiredAssets.length}/${requiredAssets.length}) بعد حل مسار المشروع تلقائياً · الإصدار ${manifest.version}.`
+        : `تعذر العثور على ${missingAssets.length} من ${requiredAssets.length} ملفاً ضمن مسارات المشروع المنشورة: ${missingAssets.join(', ')}`,
+      details: {
+        checkedAssets: requiredAssets.length,
+        foundAssets: assetRootCheck?.present || [],
+        missingAssets,
+        checkedRoot: path.relative(process.cwd(), resolvedRoot) || '.',
+        candidateRootsChecked: candidateRoots.length,
+        version: manifest.version
+      }
     });
   }
 

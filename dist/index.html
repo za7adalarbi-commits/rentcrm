@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ar" dir="rtl" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RENTAL GATE CRM</title>
+    <meta name="description" content="نظام متقدم لإدارة الحجوزات ومتابعات العملاء والمشكلات وأداء الموظفين لشركة Rental Gate عبر GitHub Pages وGoogle Sheets وGoogle Apps Script." />
+    <meta property="og:title" content="RENTAL GATE CRM" />
+    <meta property="og:description" content="نظام متقدم لإدارة الحجوزات ومتابعات العملاء والمشكلات وأداء الموظفين لشركة Rental Gate عبر GitHub Pages وGoogle Sheets وGoogle Apps Script." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#D91F2B" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="RG CRM" />
+    <link rel="icon" type="image/png" href="/assets/logo-lSsaLgL2.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="preconnect" href="https://script.google.com" crossorigin />
+    <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin />
+    <link rel="dns-prefetch" href="https://script.google.com" />
+    <link rel="dns-prefetch" href="https://script.googleusercontent.com" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Tajawal:wght@400;500;700&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var BUILD_VER = "202612110135-bc58cb";
+          if (localStorage.getItem('rg_crm_client_build') !== BUILD_VER) {
+            try { sessionStorage.removeItem('rg_crm_swr_v1'); } catch (_s) {}
+            ['rg_crm_gas_url', 'rg_crm_backend_url', 'rg_crm_backend_api_url'].forEach(function (k) {
+              try { localStorage.removeItem(k); } catch (_l) {}
+            });
+            try {
+              if (typeof indexedDB !== 'undefined' && typeof indexedDB.deleteDatabase === 'function') {
+                indexedDB.deleteDatabase('rg_crm_idb_v1');
+              }
+            } catch (_i) {}
+            try {
+              if (window.caches && typeof window.caches.keys === 'function') {
+                window.caches.keys().then(function (names) {
+                  names.forEach(function (n) {
+                    window.caches.delete(n).catch(function () {});
+                  });
+                }).catch(function () {});
+              }
+            } catch (_c) {}
+            try { localStorage.setItem('rg_crm_client_build', BUILD_VER); } catch (_b) {}
+          }
+          var raw = localStorage.getItem('rg_crm_user_prefs');
+          var prefs = raw ? JSON.parse(raw) : null;
+          var theme = prefs && (prefs.theme === 'dark' || prefs.theme === 'light') ? prefs.theme : '';
+          if (!theme && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            theme = 'dark';
+          }
+          theme = theme === 'dark' ? 'dark' : 'light';
+          var lang = prefs && prefs.lang === 'en' ? 'en' : 'ar';
+          var navPos = prefs && (prefs.sidebarPosition === 'top' || prefs.sidebarPosition === 'bottom') ? prefs.sidebarPosition : 'side';
+          var timeFmt = prefs && prefs.timeFormat === '12h' ? '12h' : '24h';
+          var tzMode = prefs && (prefs.timezoneMode === 'sa' || prefs.timezoneMode === 'eg') ? prefs.timezoneMode : 'both';
+          var reduceMotion = prefs && (prefs.reduceAnimations === true || prefs.reduce_animations === true) ? 'true' : 'false';
+          var html = document.documentElement;
+          html.setAttribute('data-theme', theme);
+          html.setAttribute('lang', lang);
+          html.setAttribute('dir', lang === 'en' ? 'ltr' : 'rtl');
+          html.setAttribute('data-nav-pos', navPos);
+          html.setAttribute('data-time-format', timeFmt);
+          html.setAttribute('data-timezone-mode', tzMode);
+          html.dataset.reducedMotion = reduceMotion;
+          if (theme === 'dark') html.classList.add('dark');
+          else html.classList.remove('dark');
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-CgIMJVDg.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-Ck5qqbxo.css">
+      <script>window.__RG_BASE_URL__ = "/";window.__RG_BUILD_VERSION__ = "202612110135-bc58cb";window.__RG_BUILD_AT__ = "2026-12-11T01:35:10.186Z";window.__RG_DEFAULT_GAS_URL__ = "";window.__RG_DEFAULT_BACKEND_API_URL__ = "";</script>
+  <link rel="manifest" href="/manifest.webmanifest"></head>
+  <body>
+    <div id="app-root">
+      <div class="rg-boot-splash" role="status" aria-live="polite" aria-label="Loading Rental Gate CRM">
+        <div class="rg-boot-logo-stage">
+          <div class="rg-boot-orb" aria-hidden="true"></div>
+          <img src="/assets/logo-lSsaLgL2.png" alt="Rental Gate" class="rg-boot-logo" />
+        </div>
+        <div class="rg-powered-by rg-powered-by-splash" dir="ltr">powerd by zeyad</div>
+      </div>
+    </div>
+    <div id="modal-root"></div>
+    <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+    <div id="root"></div>
+
+    <script defer src="/assets/js/config.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/core.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/idb.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/api.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/auth.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/mentions.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/studioCore.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/dragEngine.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/excelDesigner.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/exportMenu.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/dashboard.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/pdfControls.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/reports.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/reservations.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/followups.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/problems.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/employees.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/devControlCenter.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/settings.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/datepicker.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/pdfPreview.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/handover.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/dropdowns.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/inactive.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/customers.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/knowledgeBase.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/uiverseComponents.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/syncStateManager.js?v=202612110135-bc58cb"></script>
+    <script defer src="/assets/js/app.js?v=202612110135-bc58cb"></script>
+  </body>
+</html>

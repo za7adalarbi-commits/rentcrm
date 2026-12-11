@@ -147,6 +147,12 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   function computeRealProgress() {
     if (state.lifecycleState === 'COMPLETED') return { percent: 100, isIndeterminate: false };
     if (state.lifecycleState === 'IDLE') return { percent: 0, isIndeterminate: false };
+    // Finishing includes final DB outcome recording and lock release. Counts are
+    // no longer a meaningful denominator here, so show a live indeterminate
+    // finish state instead of a misleading, apparently frozen 99%.
+    if (String(state.backendPhase || '').toLowerCase() === 'finishing') {
+      return { percent: 99, isIndeterminate: true };
+    }
     var total = Number(state.totalExpected || 0);
     var cur = Math.max(Number(state.fetchedCount || 0), Number(state.processedCount || 0));
     if (total > 0) {

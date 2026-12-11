@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RENTAL GATE CRM</title>
+    <script>
+      (function () {
+        var base = "/";
+        var pathname = window.location.pathname || '/';
+        var cleanBase = base === './' ? '/' : base;
+        var relative = pathname.indexOf(cleanBase) === 0
+          ? pathname.slice(cleanBase.length)
+          : pathname.replace(/^\//, '');
+        var route = relative.replace(/^\/+|\/+$/g, '').split('/')[0] || '';
+        if (route && route !== 'index.html' && route !== '404.html') {
+          try {
+            sessionStorage.setItem('rg_crm_redirect_route', route);
+          } catch (e) {}
+        }
+        var target = (base === './' ? './' : cleanBase) + (route && route !== 'index.html' && route !== '404.html' ? ('#' + encodeURIComponent(route)) : '');
+        window.location.replace(target);
+      })();
+    </script>
+  </head>
+  <body></body>
+</html>
