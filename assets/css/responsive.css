@@ -856,6 +856,41 @@
   .rg-xl-presets-grid {
     grid-template-columns: 1fr;
   }
+
+  .page-content,
+  .surface-card,
+  .chart-card,
+  .rg-kanban-board,
+  .rg-kanban-col,
+  .rg-kanban-card,
+  .rg-dev-cc-shell,
+  .rg-dev-cc-card {
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .rg-dev-cc-grid {
+    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  }
+
+  .rg-dev-cc-err-hint {
+    grid-template-columns: 1fr;
+  }
+
+  .rg-inactive-toolbar-filters {
+    min-width: 0;
+    flex-basis: 100%;
+  }
+
+  .rg-fu-cat-filter-items {
+    flex-wrap: wrap;
+  }
 }
 
 @media print {

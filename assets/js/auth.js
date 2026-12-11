@@ -8,9 +8,28 @@
   var pendingBootstrap = null;
   var restoredLayoutPrefs = null;
   var restoredUiConfig = null;
+  var restoreSessionPromise = null;
+  var loginInFlightPromise = null;
+  var lastRestoreTransientError = '';
+
+  function isExplicitUnauthorizedResult(resOrErr) {
+    if (!resOrErr) return false;
+    var errCode = String(resOrErr.error || resOrErr.code || '').toUpperCase();
+    var msg = String(resOrErr.message || '');
+    var status = Number(resOrErr.status || resOrErr.statusCode || 0);
+    if (status === 401 || status === 403) return true;
+    if (errCode.indexOf('UNAUTHORIZED') === 0 || errCode === 'INVALID_TOKEN' || errCode === 'SESSION_EXPIRED' || errCode === 'FORBIDDEN') return true;
+    if (msg.indexOf('UNAUTHORIZED') !== -1 || msg.indexOf('انتهت صلاحية الجلسة') !== -1) return true;
+    return false;
+  }
 
   function getUser() {
     return currentUser;
+  }
+
+  function isAuthenticated() {
+    var hasToken = Boolean(root.RGApi && typeof root.RGApi.getToken === 'function' && root.RGApi.getToken());
+    return Boolean(currentUser && hasToken);
   }
 
   function setUser(user) {
@@ -64,31 +83,64 @@
     return out;
   }
 
+  function getLastRestoreError() {
+    return lastRestoreTransientError;
+  }
+
   async function restoreSession() {
-    var token = root.RGApi.getToken();
-    if (!token) return null;
-    try {
-      var res = await root.RGApi.callApi('getMe', {});
-      if (res && res.success && res.data && res.data.user) {
-        currentUser = res.data.user;
-        restoredLayoutPrefs = res.data.layoutPrefs || null;
-        restoredUiConfig = (res.data.roleUiDefaults || res.data.uiSimplification)
-          ? {
-              roleUiDefaults: res.data.roleUiDefaults || null,
-              uiSimplification: res.data.uiSimplification || null
-            }
-          : null;
-        return currentUser;
+    var token = root.RGApi && root.RGApi.getToken ? root.RGApi.getToken() : '';
+    if (!token) {
+      lastRestoreTransientError = '';
+      return null;
+    }
+    if (restoreSessionPromise) {
+      return restoreSessionPromise;
+    }
+    restoreSessionPromise = (async function () {
+      lastRestoreTransientError = '';
+      try {
+        var res = await root.RGApi.callApi('getMe', {});
+        if (res && res.success && res.data && res.data.user) {
+          currentUser = res.data.user;
+          restoredLayoutPrefs = res.data.layoutPrefs || null;
+          restoredUiConfig = (res.data.roleUiDefaults || res.data.uiSimplification)
+            ? {
+                roleUiDefaults: res.data.roleUiDefaults || null,
+                uiSimplification: res.data.uiSimplification || null
+              }
+            : null;
+          return currentUser;
+        }
+        if (isExplicitUnauthorizedResult(res)) {
+          root.RGApi.setToken('');
+          currentUser = null;
+          restoredLayoutPrefs = null;
+          restoredUiConfig = null;
+          return null;
+        }
+        lastRestoreTransientError = (res && res.message) || 'تعذر التحقق من الجلسة مؤقتاً.';
+        return null;
+      } catch (e) {
+        if (isExplicitUnauthorizedResult(e)) {
+          root.RGApi.setToken('');
+          currentUser = null;
+          restoredLayoutPrefs = null;
+          restoredUiConfig = null;
+          return null;
+        }
+        lastRestoreTransientError = (e && e.message) || 'تعذر الاتصال بالخادم لاستعادة الجلسة.';
+        return null;
+      } finally {
+        restoreSessionPromise = null;
       }
-    } catch (e) {}
-    root.RGApi.setToken('');
-    currentUser = null;
-    restoredLayoutPrefs = null;
-    restoredUiConfig = null;
-    return null;
+    })();
+    return restoreSessionPromise;
   }
 
   async function login(username, password, opts) {
+    if (loginInFlightPromise) {
+      return loginInFlightPromise;
+    }
     var cleanUser = (root.RGCrmCore && root.RGCrmCore.normalizeLoginUsername)
       ? root.RGCrmCore.normalizeLoginUsername(username)
       : String(username || '').trim().toLowerCase();
@@ -102,39 +154,46 @@
         error: 'VALIDATION'
       };
     }
-    try {
-      var res = await root.RGApi.callApi('login', {
-        username: cleanUser,
-        password: cleanPass,
-        includeBootstrap: true,
-        range: range
-      });
-      if (res && res.success && res.data && res.data.token && res.data.user) {
-        root.RGApi.setToken(res.data.token);
-        currentUser = res.data.user;
-        restoredLayoutPrefs = (res.data.bootstrap && res.data.bootstrap.layoutPrefs) || null;
-        if (res.data.bootstrap) {
-          pendingBootstrap = { range: range, data: res.data.bootstrap };
-          primeBootstrapCaches(res.data.bootstrap, range);
-        } else {
-          pendingBootstrap = null;
+    loginInFlightPromise = (async function () {
+      try {
+        var res = await root.RGApi.callApi('login', {
+          username: cleanUser,
+          password: cleanPass,
+          includeBootstrap: true,
+          range: range
+        });
+        if (res && res.success && res.data && res.data.token && res.data.user) {
+          root.RGApi.setToken(res.data.token);
+          currentUser = res.data.user;
+          lastRestoreTransientError = '';
+          restoredLayoutPrefs = (res.data.bootstrap && res.data.bootstrap.layoutPrefs) || null;
+          if (res.data.bootstrap) {
+            pendingBootstrap = { range: range, data: res.data.bootstrap };
+            primeBootstrapCaches(res.data.bootstrap, range);
+          } else {
+            pendingBootstrap = null;
+          }
         }
+        return res || { success: false, message: 'تعذر إتمام تسجيل الدخول.' };
+      } catch (err) {
+        return {
+          success: false,
+          message: 'حدث خطأ أثناء تسجيل الدخول: ' + (err && err.message ? err.message : err),
+          data: null,
+          error: 'LOGIN_EXCEPTION'
+        };
+      } finally {
+        loginInFlightPromise = null;
       }
-      return res || { success: false, message: 'تعذر إتمام تسجيل الدخول.' };
-    } catch (err) {
-      return {
-        success: false,
-        message: 'حدث خطأ أثناء تسجيل الدخول: ' + (err && err.message ? err.message : err),
-        data: null,
-        error: 'LOGIN_EXCEPTION'
-      };
-    }
+    })();
+    return loginInFlightPromise;
   }
 
   async function logout() {
     pendingBootstrap = null;
     restoredLayoutPrefs = null;
     restoredUiConfig = null;
+    lastRestoreTransientError = '';
     try {
       if (root.RGApi.getToken()) {
         await root.RGApi.callApi('logout', {});
@@ -146,9 +205,12 @@
 
   root.RGAuth = {
     getUser: getUser,
+    isAuthenticated: isAuthenticated,
     setUser: setUser,
     updateCurrentUser: updateCurrentUser,
     restoreSession: restoreSession,
+    getLastRestoreError: getLastRestoreError,
+    isExplicitUnauthorizedResult: isExplicitUnauthorizedResult,
     login: login,
     logout: logout,
     consumeBootstrap: consumeBootstrap,

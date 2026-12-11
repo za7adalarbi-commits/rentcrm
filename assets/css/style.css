@@ -1816,7 +1816,7 @@ html[data-theme="dark"] .topbar-search-kbd {
   position: relative;
 }
 
-.btn[aria-busy="true"]::after {
+.btn[aria-busy="true"]:not(.rg-uiv-send-btn):not(.rg-pull-mini-car-btn):not(.rg-spinning):not(.btn-icon):not([data-single-spinner="true"])::after {
   content: "";
   width: 12px;
   height: 12px;

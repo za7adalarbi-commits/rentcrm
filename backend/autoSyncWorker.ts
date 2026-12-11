@@ -1,4 +1,5 @@
 import {
+  DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES,
   computeNextScheduledRunAt,
   deriveWorkerStatus,
   normalizeAutoSyncConfig
@@ -15,6 +16,7 @@ import {
   isRgAuthFailure,
   pullFromRentalGateDirect,
   readWorkerStateRow,
+  reconcileSyncWithSource,
   recordWorkerSyncOutcome,
   triggerGasIncrementalSyncAction
 } from './syncService.js';
@@ -56,7 +58,11 @@ async function readSettingsMapForWorker(executor: DbExecutor): Promise<Record<st
       'auto_sync_interval_value',
       'auto_sync_interval_unit',
       'auto_sync_interval_hours',
-      'auto_sync_interval_minutes'
+      'auto_sync_interval_minutes',
+      'sync_batch_size',
+      'sync_overlap_minutes',
+      'sync_request_delay_ms',
+      'sync_reconcile_interval_minutes'
     )`
   );
   const out: Record<string, any> = {};
@@ -227,9 +233,28 @@ export async function runAutoSyncCycle(
       const syncResult = await pullFromRentalGateDirect(
         executor,
         SYSTEM_SYNC_ACTOR,
-        { triggerType: 'auto' },
+        { triggerType: 'auto', syncMode: 'hybrid' },
         fetchFn
       );
+      const reconcileIntervalMin = Math.max(
+        0,
+        Number(settingsMap.sync_reconcile_interval_minutes ?? DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES) || DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES
+      );
+      if (reconcileIntervalMin > 0) {
+        try {
+          const ckRes = await executor.query<any>(
+            `SELECT meta FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
+          );
+          const rawMeta = ckRes.rows?.[0]?.meta;
+          const ckMeta = rawMeta ? (typeof rawMeta === 'string' ? JSON.parse(rawMeta) : rawMeta) : {};
+          const lastRecAtMs = ckMeta?.lastReconciliationAt ? Date.parse(String(ckMeta.lastReconciliationAt)) : NaN;
+          if (Number.isFinite(lastRecAtMs) && nowMs - lastRecAtMs >= reconcileIntervalMin * 60 * 1000) {
+            await reconcileSyncWithSource(executor, SYSTEM_SYNC_ACTOR, { triggerType: 'auto' }, fetchFn).catch(() => undefined);
+          }
+        } catch {
+          // Non-fatal periodic reconciliation check
+        }
+      }
       const updatedState = await readWorkerStateRow(executor);
       const outNext = updatedState?.next_run_at
         ? (updatedState.next_run_at instanceof Date ? updatedState.next_run_at.toISOString() : String(updatedState.next_run_at))

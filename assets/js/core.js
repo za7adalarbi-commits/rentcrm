@@ -4423,6 +4423,7 @@
     var key = normalizeStr(action);
     if (
       key === 'pullReservations' ||
+      key === 'resumeCurrentSync' ||
       key === 'syncRentalGate' ||
       key === 'retryFailedSyncRecords' ||
       key === 'exportReportData' ||
@@ -4608,6 +4609,9 @@
     pauseSheetsMirror: { cacheable: false, ttlMs: 0, scope: 'sync' },
     resumeSheetsMirror: { cacheable: false, ttlMs: 0, scope: 'sync' },
     stopCurrentSync: { cacheable: false, ttlMs: 0, scope: 'sync' },
+    pauseCurrentSync: { cacheable: false, ttlMs: 0, scope: 'sync' },
+    resumeCurrentSync: { cacheable: false, ttlMs: 0, scope: 'sync' },
+    reconcileSync: { cacheable: false, ttlMs: 0, scope: 'sync' },
     getShiftHandoverDataset: { cacheable: false, ttlMs: 0, scope: 'reservations' },
     getTodayAndRadar: { cacheable: true, ttlMs: 25000, scope: 'todayRadar' },
     getReservations: { cacheable: true, ttlMs: 60000, scope: 'reservations' },
@@ -4723,12 +4727,15 @@
     pullReservations: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
     importReservationsFromExcel: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
     syncRentalGate: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
+    reconcileSync: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
     retryFailedSyncRecords: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
     pauseAutoSync: ['settings', 'sync', 'activity'],
     resumeAutoSync: ['settings', 'sync', 'activity'],
     pauseSheetsMirror: ['settings', 'sync', 'activity'],
     resumeSheetsMirror: ['settings', 'sync', 'activity'],
     stopCurrentSync: ['settings', 'sync', 'activity'],
+    pauseCurrentSync: ['settings', 'sync', 'activity'],
+    resumeCurrentSync: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
     cancelOutboxPreview: [],
     resolveSystemError: ['settings', 'activity'],
     reopenSystemError: ['settings', 'activity'],
@@ -9684,6 +9691,8 @@
     pauseSheetsMirror: true,
     resumeSheetsMirror: true,
     stopCurrentSync: true,
+    pauseCurrentSync: true,
+    resumeCurrentSync: true,
     getShiftHandoverDataset: true,
     getAnnouncements: true,
     getDelegations: true,
@@ -12181,6 +12190,8 @@
       ? resolveSourceWorkflowStatus(r)
       : normalizeStr(r.internalStatus || r.internal_status || r.originalStatusAr || r.original_status_ar || translateOriginalStatus(statusCode));
     var hasExtCnt = r.extensionsCount !== undefined || r.extensions_count !== undefined;
+    var extCntVal = Math.floor(toNum(r.extensionsCount !== undefined ? r.extensionsCount : r.extensions_count, 0));
+    var hasActiveExtensions = extCntVal > 0 || Boolean(r.hasExtensions || r.has_extensions || r.extended);
     var hasFieldProj = Boolean(
       r && (
         r.customerName !== undefined ||
@@ -12189,6 +12200,9 @@
         r.start_date !== undefined
       )
     );
+    var rawEndPref = (isRgSource || hasActiveExtensions)
+      ? (r.actualEndDate || r.extendedUntilDate || r.extended_until_date || r.endDate || r.end_date || r.return_date || r.toDate || r.dateTo)
+      : (r.actualEndDate || r.endDate || r.end_date || r.return_date || r.toDate || r.dateTo || r.extendedUntilDate || r.extended_until_date);
     return {
       id: id,
       sourceReservationId: srcId,
@@ -12208,8 +12222,8 @@
       ),
       startDate: formatDisplayDate(r.startDate || r.start_date || r.pickup_date || r.fromDate || r.dateFrom),
       startTime: normalizeStr(r.startTime || r.start_time || extractTimeOnly(r.startDate || r.start_date)),
-      endDate: formatDisplayDate(r.actualEndDate || r.extendedUntilDate || r.extended_until_date || r.endDate || r.end_date || r.return_date || r.toDate || r.dateTo),
-      endTime: normalizeStr(r.endTime || r.end_time || extractTimeOnly(r.actualEndDate || r.endDate || r.end_date)),
+      endDate: formatDisplayDate(rawEndPref),
+      endTime: normalizeStr(r.endTime || r.end_time || extractTimeOnly(rawEndPref)),
       carName: normalizeStr(
         r.carName || r.car_name || r.carNameAr || r.carNameEn ||
         (r.companyCar && r.companyCar.car && (r.companyCar.car.carNameAr || r.companyCar.car.carNameEn || r.companyCar.car.name)) ||
@@ -12221,7 +12235,7 @@
         (r.company && (r.company.arabicName || r.company.name)) ||
         r.newCompanyName || r.new_company_name
       ),
-      extensionsCount: Math.floor(toNum(r.extensionsCount !== undefined ? r.extensionsCount : r.extensions_count, 0)),
+      extensionsCount: extCntVal,
       hasExtensionCount: hasExtCnt,
       _hasFieldProjection: hasFieldProj,
       updatedAt: normalizeStr(r.lastUpdatedAt || r.updatedAt || r.updated_at)

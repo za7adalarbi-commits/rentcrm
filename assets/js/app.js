@@ -3491,7 +3491,9 @@
       });
     }
 
+    var loginInFlight = false;
     async function performLoginSubmit() {
+      if (loginInFlight) return;
       var errEl = document.getElementById('login-error');
       var submitBtn = document.getElementById('login-submit-btn');
       var uEl = document.getElementById('login-username');
@@ -3513,35 +3515,55 @@
         return;
       }
 
+      loginInFlight = true;
+      var loginSucceeded = false;
+      var loadingLabel = isEn ? 'Signing in...' : 'جارٍ تسجيل الدخول...';
       if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
-        root.RGUiverse.setSendState(submitBtn, 'loading', isEn ? 'Signing in...' : 'جاري الدخول...');
+        root.RGUiverse.setSendState(submitBtn, 'loading', loadingLabel);
       } else {
+        submitBtn.setAttribute('data-single-spinner', 'true');
         submitBtn.disabled = true;
-        submitBtn.textContent = isEn ? 'Signing in...' : 'جاري الدخول...';
+        submitBtn.textContent = loadingLabel;
       }
-      var dashRange = (state.dashboard && state.dashboard.range) || '30d';
-      var res = await root.RGAuth.login(u, p, { range: dashRange });
 
-      if (!res || !res.success) {
+      try {
+        var dashRange = (state.dashboard && state.dashboard.range) || '30d';
+        var res = await root.RGAuth.login(u, p, { range: dashRange });
+
+        if (!res || !res.success) {
+          var rawMsg = (res && res.message) || (isEn ? 'Unable to sign in. Please verify your credentials.' : 'تعذر تسجيل الدخول، يرجى التحقق من البيانات.');
+          if (isLive && rawMsg.indexOf('اسم المستخدم أو كلمة المرور غير صحيحة') !== -1) {
+            errEl.textContent = rawMsg + ' لا يوجد حساب مسجّل بهذه البيانات، يرجى التأكد من صحة بيانات الدخول أو التواصل مع المبرمج للتحقق من المشكلة.';
+          } else {
+            errEl.textContent = rawMsg;
+          }
+          errEl.classList.remove('hidden');
+          return;
+        }
+        loginSucceeded = true;
         if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
-          root.RGUiverse.setSendState(submitBtn, 'error', isEn ? 'Retry Sign In' : 'إعادة المحاولة');
-        } else {
-          submitBtn.disabled = false;
-          submitBtn.textContent = isEn ? 'Sign In to System' : 'دخول إلى النظام';
+          root.RGUiverse.setSendState(submitBtn, 'sent', isEn ? 'Signed In' : 'تم الدخول');
         }
-        var rawMsg = (res && res.message) || (isEn ? 'Unable to sign in. Please verify your credentials.' : 'تعذر تسجيل الدخول، يرجى التحقق من البيانات.');
-        if (isLive && rawMsg.indexOf('اسم المستخدم أو كلمة المرور غير صحيحة') !== -1) {
-          errEl.textContent = rawMsg + ' لا يوجد حساب مسجّل بهذه البيانات، يرجى التأكد من صحة بيانات الدخول أو التواصل مع المبرمج للتحقق من المشكلة.';
-        } else {
-          errEl.textContent = rawMsg;
-        }
+        await bootAuthenticatedApp();
+      } catch (_err) {
+        loginSucceeded = false;
+        errEl.textContent = isEn
+          ? 'Connection error while signing in. Please try again.'
+          : 'حدث خطأ أثناء الاتصال بالخادم عند تسجيل الدخول، يرجى المحاولة مرة أخرى.';
         errEl.classList.remove('hidden');
-        return;
+      } finally {
+        loginInFlight = false;
+        if (!loginSucceeded && submitBtn && submitBtn.isConnected !== false) {
+          var idleLabel = isEn ? 'Sign In to System' : 'دخول إلى النظام';
+          if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
+            root.RGUiverse.setSendState(submitBtn, 'idle', idleLabel);
+          } else {
+            submitBtn.disabled = false;
+            submitBtn.removeAttribute('aria-busy');
+            submitBtn.textContent = idleLabel;
+          }
+        }
       }
-      if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
-        root.RGUiverse.setSendState(submitBtn, 'sent', isEn ? 'Signed In' : 'تم الدخول');
-      }
-      await bootAuthenticatedApp();
     }
 
     document.querySelectorAll('.demo-fill-btn').forEach(function (btn) {
@@ -5180,7 +5202,7 @@
                     renderIcon('M3 11l18-5v12L3 14v-3zm8 4v5a2 2 0 0 1-4 0v-5') +
                   '</button>'
                 : '') +
-              '<button type="button" class="btn btn-icon rg-ui-topbar-refresh" id="refresh-view-btn" aria-label="' + t('refresh') + '" title="' + t('refresh') + '">' +
+              '<button type="button" class="btn btn-icon rg-ui-topbar-refresh" id="refresh-view-btn" data-single-spinner="true" aria-label="' + t('refresh') + '" title="' + t('refresh') + '">' +
                 renderIcon('M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15') +
               '</button>' +
               '<button type="button" class="btn btn-icon rg-ui-topbar-notif" id="notif-toggle-btn" aria-label="الإشعارات" aria-haspopup="dialog" aria-expanded="false">' +
@@ -5315,12 +5337,14 @@
     if (refreshBtn) {
       refreshBtn.addEventListener('click', function () {
         withActionLock(refreshBtn, 'manualRefresh', async function () {
+          refreshBtn.disabled = true;
           refreshBtn.classList.add('rg-spinning');
           try {
             await refreshCurrentRouteAndNotifications({ manual: true });
             toast(t('refresh_done'));
           } finally {
             refreshBtn.classList.remove('rg-spinning');
+            if (refreshBtn.isConnected !== false) refreshBtn.disabled = false;
           }
         });
       });
@@ -6444,57 +6468,164 @@
     return realUser;
   }
 
+  var bootInFlightPromise = null;
+
+  function renderSessionTransientErrorScreen(errMsg) {
+    var appRoot = document.getElementById('app-root');
+    if (!appRoot) return;
+    var isEn = state.prefs.lang === 'en';
+    appRoot.innerHTML =
+      '<main class="auth-screen" style="display:flex;align-items:center;justify-content:center;padding:24px;">' +
+        '<div class="surface-card" style="max-width:440px;width:100%;text-align:center;padding:28px;">' +
+          '<h2 style="margin:0 0 8px;">' + (isEn ? 'Connection Interrupted' : 'تعذر الاتصال بالخادم مؤقتاً') + '</h2>' +
+          '<p style="color:var(--text-secondary);font-size:13.5px;line-height:1.6;margin:0 0 18px;">' + escapeHtml(errMsg || (isEn ? 'Unable to verify your active session right now. Your login session is still preserved.' : 'تعذر التحقق من الجلسة الحالية بسبب انقطاع مؤقت، وتم الاحتفاظ بجلسة دخولك دون حذفها.')) + '</p>' +
+          '<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">' +
+            '<button type="button" class="btn btn-primary" id="btn-retry-session-boot" data-single-spinner="true">' + (isEn ? 'Retry' : 'إعادة المحاولة') + '</button>' +
+            '<button type="button" class="btn" id="btn-force-login-screen">' + (isEn ? 'Sign In Again' : 'صفحة تسجيل الدخول') + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</main>';
+    var retryBtn = document.getElementById('btn-retry-session-boot');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', function () {
+        bootAuthenticatedApp();
+      });
+    }
+    var backLoginBtn = document.getElementById('btn-force-login-screen');
+    if (backLoginBtn) {
+      backLoginBtn.addEventListener('click', function () {
+        renderLoginScreen();
+      });
+    }
+  }
+
   async function bootAuthenticatedApp() {
-    installAuthPreviewBridge();
-    if (root.RGApi && root.RGApi.ready) {
-      await root.RGApi.ready();
+    if (bootInFlightPromise) {
+      return bootInFlightPromise;
     }
-    var dashRange = (state.dashboard && state.dashboard.range) || '30d';
-    var consumed = root.RGAuth.consumeBootstrap ? root.RGAuth.consumeBootstrap() : null;
-    var user = getRealUser();
-
-    if (user && consumed && consumed.data) {
-      if (root.RGAuth.primeBootstrapCaches) {
-        root.RGAuth.primeBootstrapCaches(consumed.data, consumed.range || dashRange);
-      }
-      if (consumed.data.employees) syncEmployeesStateFromPayload(consumed.data.employees);
-      hydrateRealtimeBootstrapState(consumed.data);
-      user = restorePersistedPreviewIfAllowed(user);
-      restoreRouteFilters(user);
-      hydrateLayoutPrefsFromServer(consumed.data.layoutPrefs, user);
-      renderAppShell(user);
-      if (consumed.data.notifications) applyNotificationsState(consumed.data.notifications);
-      await renderRoute();
-      startAutoRefreshLoop();
-      if (root.RGApi && root.RGApi.hasCached && !root.RGApi.hasCached('getTodayAndRadar', {})) {
-        root.RGApi.callApi('getTodayAndRadar', {
-          todayDate: (root.RGCrmCore && root.RGCrmCore.getRiyadhDateString) ? root.RGCrmCore.getRiyadhDateString() : '',
-          nowMs: Date.now(),
-          silentRefresh: true
-        }).catch(function () {});
-      }
-      return;
-    }
-
-    if (!user && root.RGApi.getToken && root.RGApi.getToken()) {
-      var bootRes = await root.RGApi.callApi('getAppBootstrap', { range: dashRange });
-      var bootUser = (bootRes && bootRes.success && bootRes.data)
-        ? (bootRes.data.user || (bootRes.data.me && bootRes.data.me.user) || null)
-        : null;
-      if (bootUser) {
-        user = bootUser;
-        if (root.RGAuth.setUser) root.RGAuth.setUser(user);
-        if (root.RGAuth.primeBootstrapCaches) {
-          root.RGAuth.primeBootstrapCaches(Object.assign({ user: bootUser }, bootRes.data), dashRange);
+    bootInFlightPromise = (async function () {
+      try {
+        installAuthPreviewBridge();
+        if (root.RGApi && root.RGApi.ready) {
+          await root.RGApi.ready();
         }
-        if (bootRes.data.employees) syncEmployeesStateFromPayload(bootRes.data.employees);
-        hydrateRealtimeBootstrapState(bootRes.data);
-        user = restorePersistedPreviewIfAllowed(user);
+        var dashRange = (state.dashboard && state.dashboard.range) || '30d';
+        var consumed = root.RGAuth.consumeBootstrap ? root.RGAuth.consumeBootstrap() : null;
+        var user = getRealUser();
+
+        if (user && consumed && consumed.data) {
+          if (root.RGAuth.primeBootstrapCaches) {
+            root.RGAuth.primeBootstrapCaches(consumed.data, consumed.range || dashRange);
+          }
+          if (consumed.data.employees) syncEmployeesStateFromPayload(consumed.data.employees);
+          hydrateRealtimeBootstrapState(consumed.data);
+          user = restorePersistedPreviewIfAllowed(user);
+          restoreRouteFilters(user);
+          hydrateLayoutPrefsFromServer(consumed.data.layoutPrefs, user);
+          renderAppShell(user);
+          if (consumed.data.notifications) applyNotificationsState(consumed.data.notifications);
+          await renderRoute();
+          startAutoRefreshLoop();
+          if (root.RGApi && root.RGApi.hasCached && !root.RGApi.hasCached('getTodayAndRadar', {})) {
+            root.RGApi.callApi('getTodayAndRadar', {
+              todayDate: (root.RGCrmCore && root.RGCrmCore.getRiyadhDateString) ? root.RGCrmCore.getRiyadhDateString() : '',
+              nowMs: Date.now(),
+              silentRefresh: true
+            }).catch(function () {});
+          }
+          return;
+        }
+
+        if (!user && root.RGApi.getToken && root.RGApi.getToken()) {
+          var bootRes = null;
+          try {
+            bootRes = await root.RGApi.callApi('getAppBootstrap', { range: dashRange });
+          } catch (bootErr) {
+            bootRes = {
+              success: false,
+              error: bootErr && (bootErr.error || bootErr.code) ? String(bootErr.error || bootErr.code) : 'NETWORK_ERROR',
+              message: bootErr && bootErr.message ? bootErr.message : ''
+            };
+          }
+          var bootUser = (bootRes && bootRes.success && bootRes.data)
+            ? (bootRes.data.user || (bootRes.data.me && bootRes.data.me.user) || null)
+            : null;
+          if (bootUser) {
+            user = bootUser;
+            if (root.RGAuth.setUser) root.RGAuth.setUser(user);
+            if (root.RGAuth.primeBootstrapCaches) {
+              root.RGAuth.primeBootstrapCaches(Object.assign({ user: bootUser }, bootRes.data), dashRange);
+            }
+            if (bootRes.data.employees) syncEmployeesStateFromPayload(bootRes.data.employees);
+            hydrateRealtimeBootstrapState(bootRes.data);
+            user = restorePersistedPreviewIfAllowed(user);
+            restoreRouteFilters(user);
+            hydrateLayoutPrefsFromServer(bootRes.data.layoutPrefs, user);
+            renderAppShell(user);
+            if (bootRes.data.notifications) applyNotificationsState(bootRes.data.notifications);
+            await renderRoute();
+            startAutoRefreshLoop();
+            if (root.RGApi && root.RGApi.hasCached && !root.RGApi.hasCached('getTodayAndRadar', {})) {
+              root.RGApi.callApi('getTodayAndRadar', {
+                todayDate: (root.RGCrmCore && root.RGCrmCore.getRiyadhDateString) ? root.RGCrmCore.getRiyadhDateString() : '',
+                nowMs: Date.now(),
+                silentRefresh: true
+              }).catch(function () {});
+            }
+            return;
+          }
+          if (root.RGAuth.isExplicitUnauthorizedResult && root.RGAuth.isExplicitUnauthorizedResult(bootRes)) {
+            root.RGApi.setToken('');
+            if (root.RGAuth.setUser) root.RGAuth.setUser(null);
+            stopAutoRefreshLoop();
+            renderLoginScreen();
+            return;
+          }
+        }
+
+        if (!user) {
+          user = await root.RGAuth.restoreSession();
+        }
+        if (!user) {
+          stopAutoRefreshLoop();
+          var transientErr = root.RGAuth.getLastRestoreError ? root.RGAuth.getLastRestoreError() : '';
+          var stillHasToken = Boolean(root.RGApi && root.RGApi.getToken && root.RGApi.getToken());
+          if (transientErr && stillHasToken) {
+            renderSessionTransientErrorScreen(transientErr);
+            return;
+          }
+          renderLoginScreen();
+          return;
+        }
+
+        var restoredUiCfg = (root.RGAuth && root.RGAuth.consumeRestoredUiConfig)
+          ? root.RGAuth.consumeRestoredUiConfig()
+          : null;
+        if (restoredUiCfg && restoredUiCfg.roleUiDefaults) {
+          setRoleUiDefaults(restoredUiCfg.roleUiDefaults);
+        }
+        if (restoredUiCfg && restoredUiCfg.uiSimplification) {
+          applyUiSimplification(restoredUiCfg.uiSimplification, true);
+        } else {
+          applyUiSimplification(state.uiSimplification, true);
+        }
         restoreRouteFilters(user);
-        hydrateLayoutPrefsFromServer(bootRes.data.layoutPrefs, user);
+        hydrateLayoutPrefsFromServer(
+          (root.RGAuth && root.RGAuth.consumeRestoredLayoutPrefs) ? root.RGAuth.consumeRestoredLayoutPrefs() : null,
+          user
+        );
         renderAppShell(user);
-        if (bootRes.data.notifications) applyNotificationsState(bootRes.data.notifications);
-        await renderRoute();
+        await Promise.all([
+          renderRoute(),
+          refreshNotifications(),
+          root.RGApi.callApi('getAnnouncements', { silentRefresh: true }).then(function (r) {
+            if (r && r.success && r.data && Array.isArray(r.data.activeItems)) setAnnouncements(r.data.activeItems);
+          }).catch(function () {}),
+          root.RGApi.callApi('getReservationLocks', { silentRefresh: true }).then(function (r) {
+            if (r && r.success && r.data && Array.isArray(r.data.items)) setActiveLocks(r.data.items);
+          }).catch(function () {})
+        ]);
+        state.lastDeltaSyncAt = new Date().toISOString();
         startAutoRefreshLoop();
         if (root.RGApi && root.RGApi.hasCached && !root.RGApi.hasCached('getTodayAndRadar', {})) {
           root.RGApi.callApi('getTodayAndRadar', {
@@ -6503,62 +6634,11 @@
             silentRefresh: true
           }).catch(function () {});
         }
-        return;
+      } finally {
+        bootInFlightPromise = null;
       }
-      if (bootRes && String(bootRes.error || '').indexOf('UNAUTHORIZED') === 0) {
-        root.RGApi.setToken('');
-        if (root.RGAuth.setUser) root.RGAuth.setUser(null);
-        stopAutoRefreshLoop();
-        renderLoginScreen();
-        return;
-      }
-    }
-
-    if (!user) {
-      user = await root.RGAuth.restoreSession();
-    }
-    if (!user) {
-      stopAutoRefreshLoop();
-      renderLoginScreen();
-      return;
-    }
-
-    var restoredUiCfg = (root.RGAuth && root.RGAuth.consumeRestoredUiConfig)
-      ? root.RGAuth.consumeRestoredUiConfig()
-      : null;
-    if (restoredUiCfg && restoredUiCfg.roleUiDefaults) {
-      setRoleUiDefaults(restoredUiCfg.roleUiDefaults);
-    }
-    if (restoredUiCfg && restoredUiCfg.uiSimplification) {
-      applyUiSimplification(restoredUiCfg.uiSimplification, true);
-    } else {
-      applyUiSimplification(state.uiSimplification, true);
-    }
-    restoreRouteFilters(user);
-    hydrateLayoutPrefsFromServer(
-      (root.RGAuth && root.RGAuth.consumeRestoredLayoutPrefs) ? root.RGAuth.consumeRestoredLayoutPrefs() : null,
-      user
-    );
-    renderAppShell(user);
-    await Promise.all([
-      renderRoute(),
-      refreshNotifications(),
-      root.RGApi.callApi('getAnnouncements', { silentRefresh: true }).then(function (r) {
-        if (r && r.success && r.data && Array.isArray(r.data.activeItems)) setAnnouncements(r.data.activeItems);
-      }).catch(function () {}),
-      root.RGApi.callApi('getReservationLocks', { silentRefresh: true }).then(function (r) {
-        if (r && r.success && r.data && Array.isArray(r.data.items)) setActiveLocks(r.data.items);
-      }).catch(function () {})
-    ]);
-    state.lastDeltaSyncAt = new Date().toISOString();
-    startAutoRefreshLoop();
-    if (root.RGApi && root.RGApi.hasCached && !root.RGApi.hasCached('getTodayAndRadar', {})) {
-      root.RGApi.callApi('getTodayAndRadar', {
-        todayDate: (root.RGCrmCore && root.RGCrmCore.getRiyadhDateString) ? root.RGCrmCore.getRiyadhDateString() : '',
-        nowMs: Date.now(),
-        silentRefresh: true
-      }).catch(function () {});
-    }
+    })();
+    return bootInFlightPromise;
   }
 
   root.RGApp = {

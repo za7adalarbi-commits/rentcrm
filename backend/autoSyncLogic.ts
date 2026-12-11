@@ -397,3 +397,311 @@ export function deriveWorkerStatus(input: {
   }
   return input.enabled ? 'running' : 'stopped';
 }
+
+export type SyncExecutionMode = 'initial' | 'incremental' | 'reconcile';
+
+export type SyncCanonicalLifecycleState =
+  | 'Idle'
+  | 'Initializing'
+  | 'Running'
+  | 'Pausing'
+  | 'Paused'
+  | 'Stopping'
+  | 'Stopped'
+  | 'Completed'
+  | 'Failed';
+
+export const DEFAULT_SYNC_BATCH_SIZE = 500;
+export const MIN_SYNC_BATCH_SIZE = 25;
+export const MAX_SYNC_BATCH_SIZE = 2000;
+export const DEFAULT_SYNC_OVERLAP_MINUTES = 10;
+export const DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES = 60;
+
+export interface SyncExecutionPlanInput {
+  requestedMode?: unknown;
+  lastSuccessfulAt?: string | Date | null;
+  resumeRun?: boolean;
+  hasCustomRange?: boolean;
+  overlapMinutes?: unknown;
+  batchSize?: unknown;
+  requestDelayMs?: unknown;
+  nowMs?: number;
+}
+
+export interface SyncExecutionPlan {
+  mode: SyncExecutionMode;
+  sinceIso: string;
+  sinceMs: number | null;
+  overlapMinutes: number;
+  batchSize: number;
+  requestDelayMs: number;
+}
+
+export function resolveSyncExecutionPlan(input: SyncExecutionPlanInput): SyncExecutionPlan {
+  const rawMode = String(input.requestedMode ?? '').trim().toLowerCase();
+  const parsedBatch = Number(input.batchSize);
+  const batchSize = Number.isFinite(parsedBatch) && parsedBatch > 0
+    ? Math.max(1, Math.min(MAX_SYNC_BATCH_SIZE, Math.round(parsedBatch)))
+    : DEFAULT_SYNC_BATCH_SIZE;
+  const parsedOverlap = Number(input.overlapMinutes);
+  const overlapMinutes = Number.isFinite(parsedOverlap) && parsedOverlap >= 0
+    ? Math.max(0, Math.min(1440, Math.round(parsedOverlap)))
+    : DEFAULT_SYNC_OVERLAP_MINUTES;
+  const parsedDelay = Number(input.requestDelayMs);
+  const requestDelayMs = Number.isFinite(parsedDelay) && parsedDelay > 0
+    ? Math.max(0, Math.min(5000, Math.round(parsedDelay)))
+    : 0;
+
+  if (rawMode === 'reconcile') {
+    return { mode: 'reconcile', sinceIso: '', sinceMs: null, overlapMinutes, batchSize, requestDelayMs };
+  }
+
+  const lastSuccMs = input.lastSuccessfulAt
+    ? (input.lastSuccessfulAt instanceof Date ? input.lastSuccessfulAt.getTime() : Date.parse(String(input.lastSuccessfulAt)))
+    : NaN;
+  const hasValidLastSuccess = Number.isFinite(lastSuccMs) && lastSuccMs > 0;
+
+  if (
+    rawMode === 'initial' ||
+    rawMode === 'full' ||
+    rawMode === 'full_snapshot' ||
+    input.hasCustomRange ||
+    (!hasValidLastSuccess && rawMode !== 'incremental')
+  ) {
+    return {
+      mode: 'initial',
+      sinceIso: '',
+      sinceMs: null,
+      overlapMinutes,
+      batchSize,
+      requestDelayMs
+    };
+  }
+
+  if (rawMode === 'incremental' || hasValidLastSuccess) {
+    const refMs = hasValidLastSuccess
+      ? lastSuccMs
+      : ((Number.isFinite(input.nowMs) ? Number(input.nowMs) : Date.now()) - 24 * 60 * 60 * 1000);
+    const sinceMs = Math.max(0, refMs - overlapMinutes * 60 * 1000);
+    return {
+      mode: 'incremental',
+      sinceIso: new Date(sinceMs).toISOString(),
+      sinceMs,
+      overlapMinutes,
+      batchSize,
+      requestDelayMs
+    };
+  }
+
+  return { mode: 'initial', sinceIso: '', sinceMs: null, overlapMinutes, batchSize, requestDelayMs };
+}
+
+export function extractSourceUpdatedTimestampMs(raw: any): number | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidates = [
+    raw.updatedAt,
+    raw.updated_at,
+    raw.modifiedAt,
+    raw.modified_at,
+    raw.lastUpdatedAt,
+    raw.last_updated_at,
+    raw.lastModified,
+    raw.last_modified,
+    raw.reservation?.updatedAt,
+    raw.reservation?.updated_at
+  ];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const ms = cand instanceof Date ? cand.getTime() : Date.parse(String(cand));
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return null;
+}
+
+export function filterIncrementalRows(
+  rows: any[],
+  opts: {
+    mode: SyncExecutionMode;
+    sinceMs: number | null;
+    existingByKey?: Map<string, { statusCode?: string; internalStatus?: string }>;
+    extractKey?: (row: any) => string;
+    extractStatusCode?: (row: any) => string;
+  }
+): {
+  changedRows: any[];
+  skippedUnchangedCount: number;
+  hasAnySourceTimestamp: boolean;
+} {
+  const safeRows = Array.isArray(rows) ? rows : [];
+  let hasAnySourceTimestamp = false;
+  for (const row of safeRows) {
+    if (extractSourceUpdatedTimestampMs(row) !== null) {
+      hasAnySourceTimestamp = true;
+      break;
+    }
+  }
+  if (opts.mode !== 'incremental' || !opts.sinceMs || opts.sinceMs <= 0) {
+    return { changedRows: safeRows, skippedUnchangedCount: 0, hasAnySourceTimestamp };
+  }
+
+  const changedRows: any[] = [];
+  let skippedUnchangedCount = 0;
+  for (const row of safeRows) {
+    const ts = extractSourceUpdatedTimestampMs(row);
+    // Rows without updated_at metadata or updated within [sinceMs .. now] MUST be processed (supports updating old Booking IDs).
+    if (ts === null || ts >= opts.sinceMs) {
+      changedRows.push(row);
+      continue;
+    }
+    const key = opts.extractKey ? opts.extractKey(row) : '';
+    const existing = key && opts.existingByKey ? opts.existingByKey.get(key) : undefined;
+    // Never skip a booking missing from PostgreSQL!
+    if (!existing) {
+      changedRows.push(row);
+      continue;
+    }
+    const srcStatus = opts.extractStatusCode ? String(opts.extractStatusCode(row) || '').trim().toLowerCase() : '';
+    const dbStatus = String(existing.statusCode || '').trim().toLowerCase();
+    if (srcStatus && dbStatus && srcStatus !== dbStatus) {
+      changedRows.push(row);
+      continue;
+    }
+    skippedUnchangedCount += 1;
+  }
+
+  return { changedRows, skippedUnchangedCount, hasAnySourceTimestamp };
+}
+
+export function toCanonicalSyncLifecycleState(input: {
+  phase?: string;
+  workerStatus?: string;
+  isSyncing?: boolean;
+  pauseRequested?: boolean;
+  cancelRequested?: boolean;
+  lastStatus?: string;
+  lastError?: string;
+}): SyncCanonicalLifecycleState {
+  const phase = String(input.phase || '').trim().toLowerCase();
+  const workerStatus = String(input.workerStatus || '').trim().toLowerCase();
+  const lastStatus = String(input.lastStatus || '').trim().toLowerCase();
+  const isSyncing = Boolean(input.isSyncing);
+
+  if (phase === 'stopping' || (input.cancelRequested && isSyncing)) return 'Stopping';
+  if (phase === 'pausing' || (input.pauseRequested && isSyncing)) return 'Pausing';
+  if (phase === 'paused' || (!isSyncing && (workerStatus === 'paused' || lastStatus === 'paused'))) return 'Paused';
+  if (phase === 'cancelled' || phase === 'stopped' || (!isSyncing && (lastStatus === 'cancelled' || lastStatus === 'stopped'))) {
+    return 'Stopped';
+  }
+  if (
+    phase === 'error' ||
+    phase === 'failed' ||
+    (!isSyncing && (workerStatus === 'error' || lastStatus === 'error' || lastStatus === 'auth_error'))
+  ) {
+    return 'Failed';
+  }
+  if (phase === 'initializing' || phase === 'connecting' || phase === 'verifying_connection' || phase === 'starting') {
+    return 'Initializing';
+  }
+  if (phase === 'completed' || (!isSyncing && lastStatus === 'completed')) {
+    return 'Completed';
+  }
+  if (isSyncing || (phase && phase !== 'idle')) {
+    return 'Running';
+  }
+  if (lastStatus === 'success' && workerStatus !== 'stopped' && workerStatus !== 'idle') {
+    return 'Completed';
+  }
+  return 'Idle';
+}
+
+export interface ReconciliationSummaryResult {
+  apiCount: number;
+  pgCount: number;
+  countDiff: number;
+  unsyncedIds: string[];
+  statusDrift: Array<{ identifier: string; sourceStatus: string; dbStatus: string; reservationNumber: string }>;
+  oldModifiedIds: string[];
+  duplicateIds: string[];
+  missingInSourceIds: string[];
+}
+
+export function computeReconciliationDiff(
+  apiRows: Array<{
+    key: string;
+    reservationNumber: string;
+    statusCode: string;
+    updatedAtMs: number | null;
+  }>,
+  pgRows: Array<{
+    key: string;
+    reservationNumber: string;
+    statusCode: string;
+    lastSyncAtMs: number | null;
+    updatedAtMs: number | null;
+  }>
+): ReconciliationSummaryResult {
+  const pgByKey = new Map<string, (typeof pgRows)[number]>();
+  const pgSeenKeys = new Set<string>();
+  const duplicateSet = new Set<string>();
+
+  for (const pr of pgRows) {
+    if (!pr.key) continue;
+    if (pgSeenKeys.has(pr.key)) {
+      duplicateSet.add(pr.key);
+    }
+    pgSeenKeys.add(pr.key);
+    pgByKey.set(pr.key, pr);
+  }
+
+  const apiSeenKeys = new Set<string>();
+  const unsyncedIds: string[] = [];
+  const statusDrift: Array<{ identifier: string; sourceStatus: string; dbStatus: string; reservationNumber: string }> = [];
+  const oldModifiedIds: string[] = [];
+
+  for (const ar of apiRows) {
+    if (!ar.key) continue;
+    if (apiSeenKeys.has(ar.key)) {
+      duplicateSet.add(ar.key);
+      continue;
+    }
+    apiSeenKeys.add(ar.key);
+    const pg = pgByKey.get(ar.key);
+    if (!pg) {
+      unsyncedIds.push(ar.key);
+      continue;
+    }
+    const srcSt = String(ar.statusCode || '').trim().toLowerCase();
+    const dbSt = String(pg.statusCode || '').trim().toLowerCase();
+    if (srcSt && dbSt && srcSt !== dbSt) {
+      statusDrift.push({
+        identifier: ar.key,
+        sourceStatus: srcSt,
+        dbStatus: dbSt,
+        reservationNumber: pg.reservationNumber || ar.reservationNumber
+      });
+    }
+    const pgRefMs = pg.lastSyncAtMs || pg.updatedAtMs || 0;
+    if (ar.updatedAtMs !== null && pgRefMs > 0 && ar.updatedAtMs > pgRefMs + 5000) {
+      oldModifiedIds.push(ar.key);
+    }
+  }
+
+  const missingInSourceIds: string[] = [];
+  for (const pr of pgRows) {
+    if (pr.key && !apiSeenKeys.has(pr.key)) {
+      missingInSourceIds.push(pr.key);
+    }
+  }
+
+  return {
+    apiCount: apiRows.length,
+    pgCount: pgRows.length,
+    countDiff: apiRows.length - pgRows.length,
+    unsyncedIds,
+    statusDrift,
+    oldModifiedIds,
+    duplicateIds: Array.from(duplicateSet),
+    missingInSourceIds
+  };
+}
+

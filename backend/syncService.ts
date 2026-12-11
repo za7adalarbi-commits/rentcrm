@@ -1,9 +1,20 @@
 import crypto from 'node:crypto';
 import { crmCore, generateId, parseJsonArray } from './auth.js';
 import {
+  DEFAULT_SYNC_BATCH_SIZE,
+  DEFAULT_SYNC_OVERLAP_MINUTES,
+  DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES,
   computeNextScheduledRunAt,
+  computeReconciliationDiff,
   deriveWorkerStatus,
-  normalizeAutoSyncConfig
+  extractSourceUpdatedTimestampMs,
+  filterIncrementalRows,
+  normalizeAutoSyncConfig,
+  resolveSyncExecutionPlan,
+  toCanonicalSyncLifecycleState,
+  type ReconciliationSummaryResult,
+  type SyncCanonicalLifecycleState,
+  type SyncExecutionMode
 } from './autoSyncLogic.js';
 import { invalidateAndBumpVersion } from './cache.js';
 import {
@@ -145,6 +156,14 @@ export interface SyncBatchPayload {
   dedupeCollapsedCount?: number;
   resNonProbeDuplicatesSkipped?: number;
   duplicateSourceRowsSkipped?: number;
+  isIncrementalChunk?: boolean;
+  syncMode?: SyncExecutionMode | string;
+  batchSize?: number;
+  batchNumber?: number;
+  skippedCount?: number;
+  sinceIso?: string;
+  streamCommittedCount?: number;
+  onProgress?: (processedCount: number, totalCount: number) => void;
 }
 
 export interface SyncIngestResult {
@@ -192,6 +211,14 @@ export interface SyncIngestResult {
   retryCount?: number;
   remainingCount?: number;
   cancelled?: boolean;
+  paused?: boolean;
+  lastCursor?: string;
+  syncMode?: SyncExecutionMode;
+  canonicalStatus?: SyncCanonicalLifecycleState;
+  batchSize?: number;
+  batchNumber?: number;
+  skippedCount?: number;
+  resumedFromPage?: number;
 }
 
 function str(v: unknown, fallback = ''): string {
@@ -863,6 +890,7 @@ function execReservationUpsertBatch(tx: DbClient, chunk: Record<string, any>[]) 
        last_updated_at = EXCLUDED.last_updated_at,
        has_problem = EXCLUDED.has_problem,
        updated_at = EXCLUDED.updated_at,
+       last_sync_at = EXCLUDED.updated_at,
        status_history = EXCLUDED.status_history,
        raw_json = EXCLUDED.raw_json,
        source_order = COALESCE(EXCLUDED.source_order, reservations.source_order),
@@ -1451,6 +1479,13 @@ export async function ingestIncrementalSyncBatch(
             mutatedReservations.push(clientRes);
           }
         }
+        if (typeof payload?.onProgress === 'function') {
+          try {
+            payload.onProgress(successfullyPersistedRes.size, reservationBatch.length);
+          } catch {
+            // Non-fatal UI telemetry callback
+          }
+        }
       };
 
       // Chunked UNNEST upserts for Reservations with SAVEPOINT + single-row fallback isolation + safe PK collision retry
@@ -1711,6 +1746,27 @@ export async function ingestIncrementalSyncBatch(
         );
       }
 
+      if (payload?.isIncrementalChunk === true) {
+        const chunkFinishedAt = new Date().toISOString();
+        await upsertSyncCheckpointSafe(
+          tx,
+          sourceName,
+          'running',
+          successfullyPersistedRes.size + extensionsCount,
+          '',
+          {
+            syncMode: str(payload?.syncMode || 'initial'),
+            batchSize: num(payload?.batchSize, DEFAULT_SYNC_BATCH_SIZE),
+            batchNumber: num(payload?.batchNumber, 1),
+            chunkImportedCount: importedCount,
+            chunkUpdatedCount: updatedCount,
+            chunkCommittedAt: chunkFinishedAt
+          },
+          str(payload?.cursor || '')
+        );
+        return { missingNationalIdCount: 0, missingNationalIdReservations: [], isChunkCommit: true };
+      }
+
       // Post-upsert DB reconciliation check across all expected source bookings
       const verifyNums = Array.from(new Set(reservationBatch.map((r) => str(r.reservationNumber)).filter(Boolean)));
       const verifySrcIds = Array.from(new Set([
@@ -1898,8 +1954,9 @@ export async function ingestIncrementalSyncBatch(
         payload?.totalInSource,
         reservationBatch.length + failedRecords.filter((f) => f.entityType !== 'extension').length
       );
+      const streamCommittedCnt = Math.max(0, num((payload as any)?.streamCommittedCount, 0));
       unfetchedSourceGap = (!payload?.isRetryPass && payload?.totalInSource !== undefined)
-        ? Math.max(0, totalInSource - (reservationBatch.length + backfillFailedIds.length + excludedCnt + rangeCnt + dedupeCollapsedCnt + resDupPageCnt))
+        ? Math.max(0, totalInSource - (reservationBatch.length + streamCommittedCnt + backfillFailedIds.length + excludedCnt + rangeCnt + dedupeCollapsedCnt + resDupPageCnt))
         : 0;
 
       const syncComplete =
@@ -2076,8 +2133,75 @@ export async function ingestIncrementalSyncBatch(
         );
       }
 
-      return { missingNationalIdCount, missingNationalIdReservations };
+      return { missingNationalIdCount, missingNationalIdReservations, isChunkCommit: false };
     });
+
+    if (payload?.isIncrementalChunk === true) {
+      const chunkFinishedAt = new Date().toISOString();
+      const emptyReconciliation: SyncReconciliationReport = {
+        totalInSource: incomingRes.length,
+        fetchedCount: incomingRes.length,
+        uniqueSourceCount: reservationBatch.length,
+        savedOrUpdatedCount: importedCount + updatedCount,
+        importedCount,
+        updatedCount,
+        dbTotalReservations: 0,
+        sourceEligibleCount: 0,
+        dbEligibleCount: 0,
+        eligibleCountGap: 0,
+        missingEligibleIds: [],
+        extraEligibleDbIds: [],
+        duplicateHandledCount,
+        excludedFilteredCount: 0,
+        excludedSourceIds: [],
+        rangeFilteredCount: 0,
+        failedCount: failedRecords.length,
+        failedRecords,
+        missingLocalCount: 0,
+        missingSourceIds: [],
+        incompleteEndpoints,
+        backfillFailedIds: [],
+        unfetchedSourceGap: 0,
+        syncComplete: failedRecords.length === 0,
+        verifiedAt: chunkFinishedAt
+      };
+      return {
+        syncId,
+        status: failedRecords.length === 0 ? 'success' : 'partial',
+        syncComplete: failedRecords.length === 0,
+        importedCount,
+        updatedCount,
+        extensionsCount,
+        pagesFetched,
+        durationMs: Date.now() - startMs,
+        startedAt,
+        finishedAt: chunkFinishedAt,
+        checkpointAt: chunkFinishedAt,
+        changedReservations,
+        mutatedReservations,
+        fetchedCount: incomingRes.length,
+        totalInSource: incomingRes.length,
+        savedOrUpdatedCount: importedCount + updatedCount,
+        dbTotalReservations: 0,
+        sourceEligibleCount: 0,
+        dbEligibleCount: 0,
+        eligibleCountGap: 0,
+        missingEligibleIds: [],
+        extraEligibleDbIds: [],
+        duplicateHandledCount,
+        failedCount: failedRecords.length,
+        failedRecords,
+        missingLocalCount: 0,
+        missingSourceIds: [],
+        incompleteEndpoints,
+        backfillFailedIds: [],
+        unfetchedSourceGap: 0,
+        excludedSourceIds: [],
+        reconciliation: emptyReconciliation,
+        batchNumber: num(payload?.batchNumber, 1),
+        batchSize: num(payload?.batchSize, DEFAULT_SYNC_BATCH_SIZE)
+      };
+    }
 
     const finishedAt = new Date().toISOString();
     if (importedCount > 0 || updatedCount > 0 || extensionsCount > 0) {
@@ -2238,6 +2362,7 @@ export const OUTBOX_CANONICAL_STATUSES = ['pending', 'processing', 'retry', 'com
 export const OUTBOX_DEFAULT_BATCH_SIZE = 8;
 export const OUTBOX_MAX_BATCH_SIZE = 10;
 export const OUTBOX_DEFAULT_EXECUTION_BUDGET_MS = 26000;
+export const OUTBOX_RECEIPT_RESERVE_MS = 4000;
 const OUTBOX_HEAVY_PAYLOAD_BYTES_THRESHOLD = 48 * 1024;
 const OUTBOX_MAX_RETRY_SUBCHUNK_SIZE = 4;
 
@@ -2297,9 +2422,9 @@ export async function enqueueSheetsMirror(
   const idempotencyKey = buildOutboxIdempotencyKey(entityType, entityId, cleanAction, payload);
   const outboxId = generateId('MIR');
   const correlationId = str(payload?.correlationId);
-  await runWithSavepoint(
+  const primaryInserted = await runWithSavepoint(
     client,
-    'enqueue_sheets_mirror',
+    'enqueue_sheets_mirror_full',
     async () => {
       await client.query(
         `INSERT INTO sheets_mirror_outbox (
@@ -2311,7 +2436,16 @@ export async function enqueueSheetsMirror(
            correlation_id = COALESCE(NULLIF(EXCLUDED.correlation_id, ''), sheets_mirror_outbox.correlation_id),
            updated_at = NOW()`,
         [outboxId, entityType, entityId, cleanAction, JSON.stringify(payload || {}), idempotencyKey, correlationId]
-      ).catch(async () => {
+      );
+      return true;
+    },
+    false
+  );
+  if (!primaryInserted) {
+    await runWithSavepoint(
+      client,
+      'enqueue_sheets_mirror_legacy',
+      async () => {
         await client.query(
           `INSERT INTO sheets_mirror_outbox (
              id, entity_type, entity_id, action, payload, status, retry_count, next_retry_at, idempotency_key, created_at
@@ -2322,10 +2456,10 @@ export async function enqueueSheetsMirror(
              updated_at = NOW()`,
           [outboxId, entityType, entityId, cleanAction, JSON.stringify(payload || {}), idempotencyKey]
         );
-      });
-    },
-    undefined
-  );
+      },
+      undefined
+    );
+  }
   return { enqueued: true, outboxId };
 }
 
@@ -2975,7 +3109,7 @@ export async function triggerGasIncrementalSyncAction(
 }
 
 async function upsertSyncCheckpointSafe(
-  executor: DbExecutor,
+  executor: Pick<DbExecutor, 'query'>,
   source: string,
   status: string,
   batchCount: number,
@@ -3361,12 +3495,14 @@ async function verifyOutboxReceiptInGas(
   try {
     const items = candidateRows.map((r: any) => {
       const payload = typeof r.payload === 'string' ? JSON.parse(r.payload) : (r.payload || {});
+      const reservationNumber = str(payload?.reservationNumber || payload?.reservation_number);
       return {
         id: str(r.id),
         idempotencyKey: str(r.idempotency_key) || buildOutboxIdempotencyKey(str(r.entity_type), str(r.entity_id), str(r.action), payload),
         entityType: str(r.entity_type),
         entityId: str(r.entity_id),
-        action: str(r.action)
+        action: str(r.action),
+        ...(reservationNumber ? { reservationNumber } : {})
       };
     });
     const idempotencyKeys = items.map((x) => x.idempotencyKey).filter(Boolean);
@@ -3747,18 +3883,47 @@ async function flushSheetsMirrorOutboxInternal(
     return cls;
   };
 
+  const releaseUnattemptedToPending = async (targetIds: string[]) => {
+    if (!targetIds.length) return;
+    await safeExec.query(
+      `UPDATE sheets_mirror_outbox
+       SET status = 'pending',
+           locked_at = NULL,
+           worker_id = '',
+           next_retry_at = NOW(),
+           updated_at = NOW()
+       WHERE id = ANY($1::text[])
+         AND status = 'processing'`,
+      [targetIds]
+    ).catch(async () => {
+      await safeExec.query(
+        `UPDATE sheets_mirror_outbox
+         SET status = 'pending',
+             locked_at = NULL,
+             worker_id = '',
+             next_retry_at = NOW(),
+             updated_at = NOW()
+         WHERE id = ANY($1::text[])`,
+        [targetIds]
+      ).catch(() => undefined);
+    });
+  };
+
+  const effectiveReceiptReserveMs = executionBudgetMs >= 10000 ? OUTBOX_RECEIPT_RESERVE_MS : 0;
+
   try {
     for (let batchIdx = 0; batchIdx < maxBatches; batchIdx++) {
       const elapsedMs = Date.now() - flushStartedMs;
-      if (batchIdx > 0 && elapsedMs >= executionBudgetMs) {
+      const availableBudgetMs = executionBudgetMs - elapsedMs - effectiveReceiptReserveMs;
+      if (batchIdx > 0 && availableBudgetMs < 3000) {
         stoppedByBudget = true;
         await upsertSyncCheckpointSafe(
           safeExec,
           'google_sheets_mirror',
           cumulativeFailed > 0 ? 'warning' : 'ok',
           cumulativeSent,
-          `TIME_BUDGET_PAUSE: توقف آمن بعد ${batchesCompleted} دفعة قبل انتهاء مهلة الخادم (${elapsedMs}ms).`,
-          { batchId: lastBatchId, correlationId, batchesCompleted, cumulativeSent, pausedByBudget: true },
+          `TIME_BUDGET_PAUSE: توقف آمن بعد ${batchesCompleted} دفعة قبل انتهاء مهلة الخادم مع حجز وقت التحقق من الاستلام (${elapsedMs}ms).`,
+          { batchId: lastBatchId, correlationId, batchesCompleted, cumulativeSent, pausedByBudget: true, receiptReserveMs: effectiveReceiptReserveMs },
           lastCursor
         );
         break;
@@ -3766,7 +3931,7 @@ async function flushSheetsMirrorOutboxInternal(
 
       const batchId = generateId('OBX_B');
       lastBatchId = batchId;
-      const remainingBudgetMs = Math.max(3000, executionBudgetMs - elapsedMs);
+      const remainingBudgetMs = Math.max(3000, availableBudgetMs);
       const mirrorTimeoutMs = Math.min(resolveGasMirrorTimeoutMs(opts.timeoutMs, 24000), remainingBudgetMs);
 
       const claimedRows = await safeExec.withTransaction(async (tx) => {
@@ -3779,11 +3944,11 @@ async function flushSheetsMirrorOutboxInternal(
         );
 
         if (batchIdx === 0) {
-          await runWithSavepoint(
+          const releasedStale = await runWithSavepoint(
             tx,
-            'obx_release_stale_locks',
-            () =>
-              tx.query(
+            'obx_release_stale_locks_full',
+            async () => {
+              await tx.query(
                 `UPDATE sheets_mirror_outbox
                  SET retry_count = COALESCE(retry_count, 0) + 1,
                      status = CASE
@@ -3822,8 +3987,17 @@ async function flushSheetsMirrorOutboxInternal(
                    AND locked_at IS NOT NULL
                    AND locked_at < NOW() - INTERVAL '5 minutes'`,
                 [correlationId]
-              ).catch(() =>
-                tx.query(
+              );
+              return true;
+            },
+            false
+          );
+          if (!releasedStale) {
+            await runWithSavepoint(
+              tx,
+              'obx_release_stale_locks_legacy',
+              async () => {
+                await tx.query(
                   `UPDATE sheets_mirror_outbox
                    SET retry_count = COALESCE(retry_count, 0) + 1,
                        status = CASE
@@ -3841,10 +4015,11 @@ async function flushSheetsMirrorOutboxInternal(
                    WHERE status = 'processing'
                      AND locked_at IS NOT NULL
                      AND locked_at < NOW() - INTERVAL '5 minutes'`
-                )
-              ),
-            undefined
-          );
+                );
+              },
+              undefined
+            );
+          }
         }
 
         const claimParams = opts.targetOutboxId
@@ -4075,7 +4250,15 @@ async function flushSheetsMirrorOutboxInternal(
       for (let chunkIdx = 0; chunkIdx < subChunks.length; chunkIdx++) {
         const chunk = subChunks[chunkIdx];
         const chunkBatchId = subChunks.length > 1 ? `${batchId}_C${chunkIdx + 1}` : batchId;
-        const chunkRemainingBudgetMs = Math.max(3000, executionBudgetMs - (Date.now() - flushStartedMs));
+        const chunkAvailableMs = executionBudgetMs - (Date.now() - flushStartedMs) - effectiveReceiptReserveMs;
+        if (chunkIdx > 0 && chunkAvailableMs < 3000) {
+          const deferredIds = subChunks.slice(chunkIdx).flatMap((c) => c.rows.map((r: any) => str(r.id)).filter(Boolean));
+          await releaseUnattemptedToPending(deferredIds);
+          stoppedByBudget = true;
+          chunkAborted = true;
+          break;
+        }
+        const chunkRemainingBudgetMs = Math.max(3000, chunkAvailableMs);
         const chunkTimeoutMs = Math.min(mirrorTimeoutMs, chunkRemainingBudgetMs);
         let lastHttpStatus = 0;
         let lastRawBody = '';
@@ -4390,16 +4573,19 @@ async function flushSheetsMirrorOutboxInternal(
           }
 
           const unattemptedRows = subChunks.slice(chunkIdx + 1).flatMap((c) => c.rows);
-          const allFailedForChunkAndRest = [...remainingFailedRows, ...unattemptedRows];
+          if (unattemptedRows.length > 0) {
+            const unattemptedIds = unattemptedRows.map((r: any) => str(r.id)).filter(Boolean);
+            await releaseUnattemptedToPending(unattemptedIds);
+          }
 
-          for (const row of allFailedForChunkAndRest) {
+          for (const row of remainingFailedRows) {
             const rowCls = await recordRowFailure(row, err, detail.httpStatus, chunkBatchId, detail.responseBody);
             cumulativeFailed++;
             if (rowCls.permanent) cumulativePermanentFailed++;
           }
 
-          if (allFailedForChunkAndRest.length > 0) {
-            await upsertSyncCheckpointSafe(safeExec, 'google_apps_script_sheets', 'error', allFailedForChunkAndRest.length, detail.formattedMessage, {
+          if (remainingFailedRows.length > 0) {
+            await upsertSyncCheckpointSafe(safeExec, 'google_apps_script_sheets', 'error', remainingFailedRows.length, detail.formattedMessage, {
               category: cls.category,
               permanent: cls.permanent,
               httpStatus: detail.httpStatus,
@@ -4408,14 +4594,15 @@ async function flushSheetsMirrorOutboxInternal(
               batchId: chunkBatchId,
               adaptiveSubChunkSize
             }, lastCursor);
-            await upsertSyncCheckpointSafe(safeExec, 'google_sheets_mirror', 'error', allFailedForChunkAndRest.length, detail.formattedMessage, {
+            await upsertSyncCheckpointSafe(safeExec, 'google_sheets_mirror', 'error', remainingFailedRows.length, detail.formattedMessage, {
               category: cls.category,
               correlationId,
               batchId: chunkBatchId,
               adaptiveSubChunkSize
             }, lastCursor);
             await logBackendError(safeExec, 'syncService', 'flushSheetsMirrorOutbox', err instanceof Error ? err : new Error(detail.formattedMessage), {
-              batchSize: allFailedForChunkAndRest.length,
+              batchSize: remainingFailedRows.length,
+              unattemptedReleasedCount: unattemptedRows.length,
               permanent: cls.permanent,
               category: cls.category,
               httpStatus: detail.httpStatus,
@@ -5626,11 +5813,14 @@ export function isRgAuthFailure(err: unknown): boolean {
 interface ActiveSyncRunState {
   runId: string;
   triggerType: 'auto' | 'manual';
+  syncMode: SyncExecutionMode;
+  canonicalStatus: SyncCanonicalLifecycleState;
   actorId: string;
   lockOwner: string;
   startedAt: string;
   startedMs: number;
   phase:
+    | 'initializing'
     | 'starting'
     | 'connecting'
     | 'verifying_connection'
@@ -5644,11 +5834,21 @@ interface ActiveSyncRunState {
     | 'mirroring'
     | 'retrying_failed'
     | 'finishing'
+    | 'pausing'
+    | 'paused'
+    | 'stopping'
     | 'completed'
     | 'cancelled'
     | 'error';
   cancelRequested: boolean;
+  pauseRequested: boolean;
   stopRequestedAt: string;
+  pausedAt: string;
+  lastCursor: string;
+  batchSize: number;
+  batchNumber: number;
+  sinceIso: string;
+  resumedFromPage: number;
   processedCount: number;
   remainingCount: number;
   failedCount: number;
@@ -5673,7 +5873,173 @@ let activeSyncRunState: ActiveSyncRunState | null = null;
 export function getActiveSyncRunState(): Omit<ActiveSyncRunState, 'abortController' | 'authError'> | null {
   if (!activeSyncRunState) return null;
   const { abortController: _ac, authError: _ae, ...safeState } = activeSyncRunState;
-  return { ...safeState };
+  const canonicalStatus = toCanonicalSyncLifecycleState({
+    phase: safeState.phase,
+    isSyncing: true,
+    pauseRequested: safeState.pauseRequested,
+    cancelRequested: safeState.cancelRequested
+  });
+  return { ...safeState, canonicalStatus };
+}
+
+export async function requestPauseCurrentSync(
+  executor: DbExecutor,
+  actor?: SyncActor | null
+): Promise<{
+  paused: boolean;
+  wasRunning: boolean;
+  runId: string;
+  phase: string;
+  canonicalStatus: SyncCanonicalLifecycleState;
+  lastCursor: string;
+  message: string;
+}> {
+  const safeExec = ensureDbExecutor(executor);
+  const nowIso = new Date().toISOString();
+  const stateSnap = activeSyncRunState;
+  let dbWasRunning = false;
+  let dbRunId = stateSnap?.runId || '';
+  try {
+    const rowRes = await safeExec.query<{ is_syncing: boolean; current_run_id: string }>(
+      `SELECT is_syncing, COALESCE(current_run_id, '') AS current_run_id FROM sync_worker_state WHERE id = 'primary' LIMIT 1`
+    );
+    dbWasRunning = Boolean(rowRes.rows?.[0]?.is_syncing);
+    if (!dbRunId && rowRes.rows?.[0]?.current_run_id) {
+      dbRunId = str(rowRes.rows[0].current_run_id);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  if (!stateSnap && !dbWasRunning) {
+    return {
+      paused: false,
+      wasRunning: false,
+      runId: '',
+      phase: 'idle',
+      canonicalStatus: 'Idle',
+      lastCursor: '',
+      message: 'لا توجد عملية مزامنة جارية حالياً لإيقافها مؤقتاً.'
+    };
+  }
+
+  const savedCursor = stateSnap?.lastCursor || JSON.stringify({
+    endpoint: 'reservations/filter',
+    page: stateSnap?.currentPage || 0,
+    nextPage: stateSnap?.currentPage || 0,
+    batchNumber: stateSnap?.batchNumber || 0,
+    mode: stateSnap?.syncMode || 'initial',
+    sinceIso: stateSnap?.sinceIso || '',
+    fetchedCount: stateSnap?.fetchedCount || 0,
+    pausedAt: nowIso
+  });
+
+  if (stateSnap) {
+    stateSnap.pauseRequested = true;
+    stateSnap.pausedAt = nowIso;
+    stateSnap.phase = 'pausing';
+    stateSnap.canonicalStatus = 'Pausing';
+    const pauseErr: any = new Error('SYNC_PAUSED: تم الإيقاف المؤقت للمزامنة بأمان مع حفظ نقطة الاستئناف.');
+    pauseErr.isSyncPaused = true;
+    try {
+      stateSnap.abortController?.abort(pauseErr);
+    } catch {
+      // ignore
+    }
+    stateSnap.phase = 'paused';
+    stateSnap.canonicalStatus = 'Paused';
+  }
+
+  await safeExec.query(
+    `UPDATE sync_worker_state
+     SET status = 'paused',
+         paused_by = $1::text,
+         paused_at = $2::timestamptz,
+         is_syncing = FALSE,
+         locked_by = '',
+         lock_expires_at = NULL,
+         updated_at = NOW()
+     WHERE id = 'primary'`,
+    [str(actor?.id || 'OPERATOR'), nowIso]
+  ).catch(() => undefined);
+
+  await upsertSyncCheckpointSafe(
+    safeExec,
+    'rental_gate_direct',
+    'paused',
+    stateSnap?.fetchedCount || 0,
+    '',
+    {
+      pausedAt: nowIso,
+      pausedBy: str(actor?.id || 'OPERATOR'),
+      runId: dbRunId,
+      pausedPage: stateSnap?.currentPage || 0,
+      syncMode: stateSnap?.syncMode || 'initial',
+      batchNumber: stateSnap?.batchNumber || 0
+    },
+    savedCursor
+  );
+
+  await emitSyncWorkerStatusRealtime(safeExec, 'syncWorkerPaused', actor?.id || 'OPERATOR').catch(() => undefined);
+  return {
+    paused: true,
+    wasRunning: true,
+    runId: dbRunId || 'ACTIVE',
+    phase: 'paused',
+    canonicalStatus: 'Paused',
+    lastCursor: savedCursor,
+    message: 'تم الإيقاف المؤقت للمزامنة بأمان مع حفظ نقطة الاستئناف.'
+  };
+}
+
+export async function resumeCurrentSync(
+  executor: DbExecutor,
+  actor: SyncActor,
+  payload: Record<string, any> = {},
+  fetchFn: typeof fetch = fetch
+): Promise<SyncIngestResult> {
+  const safeExec = ensureDbExecutor(executor);
+  let resumeCursor: Record<string, any> = {};
+  try {
+    const ck = await safeExec.query<{ last_cursor: string; last_status: string; meta: any }>(
+      `SELECT last_cursor, last_status, meta FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
+    );
+    const rawCursor = str(ck.rows?.[0]?.last_cursor);
+    if (rawCursor && rawCursor.startsWith('{')) {
+      resumeCursor = JSON.parse(rawCursor);
+    }
+  } catch {
+    // Non-fatal
+  }
+  const resumePage = Number(
+    resumeCursor?.nextPage !== undefined && resumeCursor?.nextPage !== null
+      ? resumeCursor.nextPage
+      : (resumeCursor?.page || 0)
+  );
+  await safeExec.query(
+    `UPDATE sync_worker_state
+     SET paused_by = '',
+         paused_at = NULL,
+         status = 'running',
+         updated_at = NOW()
+     WHERE id = 'primary'`
+  ).catch(() => undefined);
+  await emitSyncWorkerStatusRealtime(safeExec, 'syncWorkerResumed', actor?.id || 'OPERATOR').catch(() => undefined);
+  return pullFromRentalGateDirect(
+    safeExec,
+    actor,
+    {
+      ...payload,
+      resumeRun: true,
+      resumedFromPage: Math.max(0, Number.isFinite(resumePage) ? resumePage : 0),
+      resumeNextPageUrl: str(resumeCursor?.nextPageUrl),
+      resumeNextCursor: str(resumeCursor?.nextCursor),
+      resumeBatchNumber: num(resumeCursor?.batchNumber, 0),
+      syncMode: payload?.syncMode || str(resumeCursor?.mode) || undefined,
+      sinceIsoOverride: str(resumeCursor?.sinceIso)
+    },
+    fetchFn
+  );
 }
 
 export async function requestStopCurrentSync(
@@ -5684,6 +6050,7 @@ export async function requestStopCurrentSync(
   wasRunning: boolean;
   runId: string;
   phase: string;
+  canonicalStatus: SyncCanonicalLifecycleState;
   message: string;
 }> {
   const safeExec = ensureDbExecutor(executor);
@@ -5709,6 +6076,7 @@ export async function requestStopCurrentSync(
       wasRunning: false,
       runId: '',
       phase: 'idle',
+      canonicalStatus: 'Idle',
       message: 'لا توجد عملية مزامنة جارية حالياً لإيقافها.'
     };
   }
@@ -5716,6 +6084,8 @@ export async function requestStopCurrentSync(
   if (stateSnap) {
     stateSnap.cancelRequested = true;
     stateSnap.stopRequestedAt = nowIso;
+    stateSnap.phase = 'stopping';
+    stateSnap.canonicalStatus = 'Stopping';
     try {
       stateSnap.abortController?.abort(new Error('SYNC_CANCELLED: تم طلب إيقاف المزامنة يدوياً.'));
     } catch {
@@ -5738,6 +6108,7 @@ export async function requestStopCurrentSync(
        SET is_syncing = FALSE,
            locked_by = '',
            lock_expires_at = NULL,
+           status = 'stopped',
            last_error = 'تم تحرير قفل المزامنة يدوياً بواسطة المطور',
            updated_at = NOW()
        WHERE id = 'primary'`,
@@ -5750,7 +6121,8 @@ export async function requestStopCurrentSync(
     stopped: true,
     wasRunning: true,
     runId: dbRunId || 'ACTIVE',
-    phase: stateSnap?.phase || 'running',
+    phase: stateSnap?.phase || 'stopping',
+    canonicalStatus: stateSnap ? 'Stopping' : 'Stopped',
     message: stateSnap
       ? 'تم إرسال إشارة الإيقاف التعاوني للمزامنة الجارية، سيتم إنهاء المعالجة بأمان وتحرير الأقفال.'
       : 'تم تحرير قفل المزامنة العالق بنجاح.'
@@ -6037,13 +6409,22 @@ export async function pullFromRentalGateDirect(
   activeSyncRunState = {
     runId,
     triggerType,
+    syncMode: 'initial',
+    canonicalStatus: 'Initializing',
     actorId: str(actor?.id || 'SYSTEM_AUTO_SYNC'),
     lockOwner,
     startedAt: pullStartedIso,
     startedMs: pullStartedMs,
-    phase: 'connecting',
+    phase: 'initializing',
     cancelRequested: false,
+    pauseRequested: false,
     stopRequestedAt: '',
+    pausedAt: '',
+    lastCursor: '',
+    batchSize: DEFAULT_SYNC_BATCH_SIZE,
+    batchNumber: 0,
+    sinceIso: '',
+    resumedFromPage: Math.max(0, num(payload?.resumedFromPage, 0)),
     processedCount: 0,
     remainingCount: 0,
     failedCount: 0,
@@ -6069,11 +6450,17 @@ export async function pullFromRentalGateDirect(
       cancelErr.isSyncCancelled = true;
       throw cancelErr;
     }
+    if (activeSyncRunState?.runId === runId && activeSyncRunState.pauseRequested) {
+      const pauseErr: any = new Error('SYNC_PAUSED: تم إيقاف المزامنة مؤقتاً بأمان مع حفظ نقطة الاستئناف.');
+      pauseErr.isSyncPaused = true;
+      throw pauseErr;
+    }
   };
   void emitSyncWorkerStatusRealtime(executor, 'syncWorkerStarted', actor?.id || 'SYSTEM_AUTO_SYNC').catch(() => undefined);
   try {
     if (activeSyncRunState?.runId === runId) {
       activeSyncRunState.phase = 'verifying_connection';
+      activeSyncRunState.canonicalStatus = 'Initializing';
     }
     const serverCfg = await resolveServerConfig(executor);
     const tokenCheck = validateRgToken(serverCfg.rgToken);
@@ -6099,6 +6486,58 @@ export async function pullFromRentalGateDirect(
     const maxPages = Math.min(500, Math.max(1, num(payload?.maxPages, 500)));
     const retryBaseDelayMs = Math.max(0, Math.min(2000, num(payload?.retryDelayMs, 150)));
     const maxRetries = Math.max(1, Math.min(4, num(payload?.maxRetries, 3)));
+
+    let syncConfigBatchSize = DEFAULT_SYNC_BATCH_SIZE;
+    let syncConfigOverlapMin = DEFAULT_SYNC_OVERLAP_MINUTES;
+    let syncConfigDelayMs = 0;
+    let existingPrimaryCk: any = null;
+    try {
+      const [cfgRes, ckRes] = await Promise.all([
+        executor.query<{ key: string; value: string }>(
+          `SELECT key, value FROM settings WHERE key IN ('sync_batch_size', 'sync_overlap_minutes', 'sync_request_delay_ms')`
+        ).catch(() => ({ rows: [] as Array<{ key: string; value: string }> })),
+        executor.query<any>(
+          `SELECT source, last_sync_at, last_successful_at, last_cursor, last_status, meta FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
+        ).catch(() => ({ rows: [] as any[] }))
+      ]);
+      for (const r of cfgRes.rows || []) {
+        if (r.key === 'sync_batch_size' && Number(r.value) > 0) syncConfigBatchSize = Number(r.value);
+        if (r.key === 'sync_overlap_minutes' && Number(r.value) >= 0) syncConfigOverlapMin = Number(r.value);
+        if (r.key === 'sync_request_delay_ms' && Number(r.value) >= 0) syncConfigDelayMs = Number(r.value);
+      }
+      existingPrimaryCk = (ckRes.rows || []).find((c: any) => str(c.source) === 'rental_gate_direct') || ckRes.rows?.[0] || null;
+    } catch {
+      // Non-fatal on partial mocks
+    }
+
+    const plan = resolveSyncExecutionPlan({
+      requestedMode: payload?.syncMode || payload?.mode || 'hybrid',
+      lastSuccessfulAt: payload?.sinceIsoOverride ? null : (existingPrimaryCk?.last_successful_at || null),
+      resumeRun: Boolean(payload?.resumeRun),
+      hasCustomRange: Boolean(appliedRange?.hasCustomRange),
+      overlapMinutes: payload?.overlapMinutes ?? syncConfigOverlapMin,
+      batchSize: payload?.batchSize ?? syncConfigBatchSize,
+      requestDelayMs: payload?.requestDelayMs ?? syncConfigDelayMs
+    });
+    if (payload?.sinceIsoOverride && !plan.sinceIso) {
+      const parsedSince = Date.parse(String(payload.sinceIsoOverride));
+      if (Number.isFinite(parsedSince) && parsedSince > 0) {
+        plan.mode = 'incremental';
+        plan.sinceIso = new Date(parsedSince).toISOString();
+        plan.sinceMs = parsedSince;
+      }
+    }
+    if (activeSyncRunState?.runId === runId) {
+      activeSyncRunState.syncMode = plan.mode;
+      activeSyncRunState.batchSize = plan.batchSize;
+      activeSyncRunState.batchNumber = Math.max(0, num(payload?.resumeBatchNumber, 0));
+      activeSyncRunState.sinceIso = plan.sinceIso;
+      activeSyncRunState.canonicalStatus = 'Running';
+    }
+    let streamChunkCommittedCount = 0;
+    let streamChunkImportedTotal = 0;
+    let streamChunkUpdatedTotal = 0;
+    const streamCommittedKeys = new Set<string>();
 
     const fetchWithRetry = (targetUrl: string): Promise<Response> => {
       throwIfSyncCancelled();
@@ -6150,8 +6589,14 @@ export async function pullFromRentalGateDirect(
       const visitedUrls = new Set<string>();
       const visitedCursors = new Set<string>();
       let pages = 0;
-      let explicitNextUrl = '';
-      let nextCursorUrl = '';
+      let explicitNextUrl =
+        endpoint === 'reservations/filter' && payload?.resumeRun && payload?.resumeNextPageUrl
+          ? resolveSafeNextUrl(str(payload.resumeNextPageUrl))
+          : '';
+      let nextCursorUrl =
+        endpoint === 'reservations/filter' && payload?.resumeRun && !explicitNextUrl && payload?.resumeNextCursor
+          ? buildRentalGateEndpointUrl(baseApi, endpoint, { cursor: str(payload.resumeNextCursor), size: pageSize })
+          : '';
       let nextOffsetUrl = '';
       let oneBasedClamped = false;
       let consecutiveZeroAdded = 0;
@@ -6163,23 +6608,41 @@ export async function pullFromRentalGateDirect(
       let duplicateRowsSkipped = 0;
       let nonProbeDuplicatesSkipped = 0;
       const isCompanyChangesEp = /company-changes/i.test(endpoint);
+      const isMainBookingsEp = endpoint === 'reservations/filter';
+      const startPageStep = isMainBookingsEp && payload?.resumeRun && !explicitNextUrl && !nextCursorUrl
+        ? Math.max(0, num(payload?.resumedFromPage, 0))
+        : 0;
+      let pendingStreamChunk: any[] = [];
+      let totalFetchedStreamCount = 0;
 
       for (let step = 0; step < maxPages; step++) {
         throwIfSyncCancelled();
+        if (step > 0 && plan.requestDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, plan.requestDelayMs));
+          throwIfSyncCancelled();
+        }
+        const effectiveStepPage = startPageStep + step;
+        const baseQueryParams: Record<string, string | number> = {
+          page: effectiveStepPage,
+          size: pageSize
+        };
+        if (isMainBookingsEp && plan.mode === 'incremental' && plan.sinceIso && !appliedRange?.hasCustomRange) {
+          baseQueryParams.updatedFrom = plan.sinceIso;
+        }
         const targetUrl =
           explicitNextUrl ||
           nextCursorUrl ||
           nextOffsetUrl ||
-          buildRentalGateEndpointUrl(baseApi, endpoint, { page: step, size: pageSize });
+          buildRentalGateEndpointUrl(baseApi, endpoint, baseQueryParams);
         if (visitedUrls.has(targetUrl)) {
-          if (latestReportedTotalElements !== null && latestReportedTotalElements > 0 && items.length < latestReportedTotalElements) {
+          if (latestReportedTotalElements !== null && latestReportedTotalElements > 0 && totalFetchedStreamCount < latestReportedTotalElements) {
             complete = false;
-            errorMsg = `PAGINATION_URL_LOOP (${items.length}/${latestReportedTotalElements})`;
+            errorMsg = `PAGINATION_URL_LOOP (${totalFetchedStreamCount}/${latestReportedTotalElements})`;
           }
           break;
         }
         visitedUrls.add(targetUrl);
-        const pageParam = extractUrlPageIndex(targetUrl, step);
+        const pageParam = extractUrlPageIndex(targetUrl, effectiveStepPage);
         const usedExplicitNext = Boolean(explicitNextUrl);
         const usedCursor = Boolean(nextCursorUrl);
         const usedOffset = Boolean(nextOffsetUrl);
@@ -6285,22 +6748,13 @@ export async function pullFromRentalGateDirect(
             seenKeys.add(rowKey);
           }
           items.push(row);
+          if (isMainBookingsEp) pendingStreamChunk.push(row);
+          totalFetchedStreamCount++;
           added++;
         }
 
-        if (activeSyncRunState?.runId === runId && endpoint === 'reservations/filter') {
-          activeSyncRunState.currentPage = pages;
-          if (latestReportedTotalPages !== null) activeSyncRunState.totalPages = latestReportedTotalPages;
-          if (latestReportedTotalElements !== null) activeSyncRunState.totalExpected = latestReportedTotalElements;
-          activeSyncRunState.fetchedCount = items.length;
-          activeSyncRunState.duplicateCount = duplicateRowsSkipped;
-          if (pages > 1) {
-            activeSyncRunState.phase = 'processing_pages';
-          }
-        }
-
         // Detect 1-based clamping (?page=0 returned page 1, so ?page=1 returned page 1 again with added=0)
-        const isFirstProbeDuplicate = step === 1 && !usedExplicitNext && !usedCursor && !usedOffset && parsedPage.rows.length > 0 && added === 0;
+        const isFirstProbeDuplicate = step === 1 && startPageStep === 0 && !usedExplicitNext && !usedCursor && !usedOffset && parsedPage.rows.length > 0 && added === 0;
         if (isFirstProbeDuplicate) {
           oneBasedClamped = true;
           consecutiveZeroAdded = 0;
@@ -6352,8 +6806,87 @@ export async function pullFromRentalGateDirect(
           }
         }
 
+        if (activeSyncRunState?.runId === runId && isMainBookingsEp) {
+          activeSyncRunState.currentPage = startPageStep + pages;
+          if (latestReportedTotalPages !== null) activeSyncRunState.totalPages = latestReportedTotalPages;
+          if (latestReportedTotalElements !== null) activeSyncRunState.totalExpected = latestReportedTotalElements;
+          activeSyncRunState.fetchedCount = totalFetchedStreamCount;
+          activeSyncRunState.duplicateCount = duplicateRowsSkipped;
+          const nextPageCalculated = parsedPage.nextPageNum !== null ? parsedPage.nextPageNum : (pageParam + 1);
+          activeSyncRunState.lastCursor = JSON.stringify({
+            endpoint,
+            page: pageParam,
+            nextPage: nextPageCalculated,
+            nextPageUrl: explicitNextUrl,
+            nextCursor: parsedPage.nextCursor || '',
+            batchNumber: activeSyncRunState.batchNumber,
+            mode: plan.mode,
+            sinceIso: plan.sinceIso,
+            fetchedCount: totalFetchedStreamCount,
+            totalExpected: latestReportedTotalElements ?? 0
+          });
+          if (pages > 1) {
+            activeSyncRunState.phase = 'processing_pages';
+          }
+        }
+
+        // Streamed batch persistence for initial/large datasets (>= plan.batchSize, e.g. 500 records)
+        const canStreamFlush =
+          isMainBookingsEp &&
+          !appliedRange?.hasCustomRange &&
+          pendingStreamChunk.length >= plan.batchSize;
+        if (canStreamFlush) {
+          const toCommit = pendingStreamChunk.splice(0, pendingStreamChunk.length);
+          const nextBatchNo = (activeSyncRunState?.runId === runId ? activeSyncRunState.batchNumber : streamChunkCommittedCount) + 1;
+          const chunkCursor = JSON.stringify({
+            endpoint,
+            page: pageParam,
+            nextPage: parsedPage.nextPageNum !== null ? parsedPage.nextPageNum : (pageParam + 1),
+            nextPageUrl: explicitNextUrl,
+            nextCursor: parsedPage.nextCursor || '',
+            batchNumber: nextBatchNo,
+            mode: plan.mode,
+            sinceIso: plan.sinceIso,
+            fetchedCount: totalFetchedStreamCount,
+            totalExpected: latestReportedTotalElements ?? 0
+          });
+          const chunkOut = await ingestIncrementalSyncBatch(executor, {
+            source: 'rental_gate_direct',
+            actor,
+            isIncrementalChunk: true,
+            syncMode: plan.mode,
+            batchSize: plan.batchSize,
+            batchNumber: nextBatchNo,
+            cursor: chunkCursor,
+            pagesFetched: pages,
+            reservations: toCommit,
+            extensions: []
+          });
+          streamChunkCommittedCount++;
+          streamChunkImportedTotal += num(chunkOut.importedCount, 0);
+          streamChunkUpdatedTotal += num(chunkOut.updatedCount, 0);
+          for (const rec of chunkOut.changedReservations || []) {
+            const rk = str(rec?.sourceReservationId || rec?.reservationNumber);
+            if (rk) streamCommittedKeys.add(rk.replace(/^#+/, '').trim());
+          }
+          // Release already-committed items from the in-memory `items` array so large imports don't bloat memory
+          if (items.length > toCommit.length) {
+            items.splice(0, items.length - pendingStreamChunk.length);
+          } else {
+            items.length = 0;
+          }
+          if (activeSyncRunState?.runId === runId) {
+            activeSyncRunState.batchNumber = nextBatchNo;
+            activeSyncRunState.importedCount = streamChunkImportedTotal;
+            activeSyncRunState.updatedCount = streamChunkUpdatedTotal;
+            activeSyncRunState.savedCount = streamChunkImportedTotal + streamChunkUpdatedTotal;
+            activeSyncRunState.processedCount = streamChunkImportedTotal + streamChunkUpdatedTotal;
+            activeSyncRunState.lastCursor = chunkCursor;
+          }
+        }
+
         const effectiveTotalElements = latestReportedTotalElements ?? (parsedPage.hasExplicitTotalElements ? parsedPage.totalElements : 0);
-        const hasMoreByTotal = effectiveTotalElements > 0 && items.length < effectiveTotalElements && parsedPage.rows.length > 0;
+        const hasMoreByTotal = effectiveTotalElements > 0 && totalFetchedStreamCount < effectiveTotalElements && parsedPage.rows.length > 0;
         const hasMoreByTotalPages = Boolean(
           oneBasedClamped &&
           latestReportedTotalPages !== null &&
@@ -6365,7 +6898,7 @@ export async function pullFromRentalGateDirect(
         if ((parsedPage.isLast && !hasMoreByTotal && !hasMoreByTotalPages && !hasNextNav) || stopOnZeroAdded) {
           if (hasMoreByTotal && stopOnZeroAdded) {
             complete = false;
-            errorMsg = `STOPPED_ON_DUPLICATE_PAGES (${items.length}/${effectiveTotalElements})`;
+            errorMsg = `STOPPED_ON_DUPLICATE_PAGES (${totalFetchedStreamCount}/${effectiveTotalElements})`;
           }
           break;
         }
@@ -6379,16 +6912,18 @@ export async function pullFromRentalGateDirect(
 
       if (
         complete &&
+        !payload?.resumeRun &&
         latestReportedTotalElements !== null &&
         latestReportedTotalElements > 0 &&
-        items.length + nonProbeDuplicatesSkipped < latestReportedTotalElements
+        totalFetchedStreamCount + nonProbeDuplicatesSkipped < latestReportedTotalElements
       ) {
         complete = false;
-        errorMsg = errorMsg || `INCOMPLETE_COUNT (${items.length}/${latestReportedTotalElements})`;
+        errorMsg = errorMsg || `INCOMPLETE_COUNT (${totalFetchedStreamCount}/${latestReportedTotalElements})`;
       }
 
       return {
         items,
+        totalFetchedCount: totalFetchedStreamCount,
         pages,
         ok: succeeded && complete,
         complete,
@@ -6455,8 +6990,7 @@ export async function pullFromRentalGateDirect(
       }
     }
 
-    // Backfill ALL cancelled/rejected booking IDs missing from reservations/filter using all ID/number aliases
-    const presentSrcIds = new Set<string>();
+    const presentSrcIds = new Set<string>(streamCommittedKeys);
     for (const it of resPaged.items) {
       const s1 = str(crmCore.extractSourceReservationId(it));
       const s2 = str(crmCore.extractReservationNumber(it)).replace(/^#+/, '').trim();
@@ -6715,6 +7249,59 @@ export async function pullFromRentalGateDirect(
       : afterExcludedRes;
     const rangeFilteredCount = afterExcludedRes.length - filteredRes.length;
 
+    let finalCommitRes = filteredRes;
+    let incrementalSkippedCount = 0;
+    const effectiveIncrementalActive =
+      !appliedRange?.hasCustomRange &&
+      !payload?.resumeRun &&
+      streamChunkCommittedCount === 0 &&
+      (payload?.syncMode === 'incremental' ||
+        (plan.mode === 'incremental' && filteredRes.some((it: any) => extractSourceUpdatedTimestampMs(it) !== null)));
+
+    if (effectiveIncrementalActive && plan.sinceMs && filteredRes.length > 0) {
+      const incCheckNums = filteredRes
+        .map((it: any) => str(extractSyncReservationNumber(it)))
+        .filter(Boolean);
+      const incCheckSrcs = filteredRes
+        .map((it: any) => str(crmCore.extractSourceReservationId(it)))
+        .filter(Boolean);
+      const existingByKey = new Map<string, { statusCode?: string; internalStatus?: string }>();
+      if (incCheckNums.length > 0 || incCheckSrcs.length > 0) {
+        const dbExistingRows = await executor.query<{
+          reservation_number: string;
+          source_reservation_id: string;
+          original_status_code: string;
+          internal_status: string;
+        }>(
+          `SELECT reservation_number, source_reservation_id, original_status_code, internal_status
+           FROM reservations
+           WHERE reservation_number = ANY($1::text[])
+              OR source_reservation_id = ANY($2::text[])`,
+          [incCheckNums, incCheckSrcs]
+        ).catch(() => ({ rows: [] as any[] }));
+        for (const r of dbExistingRows.rows || []) {
+          const info = { statusCode: str(r.original_status_code), internalStatus: str(r.internal_status) };
+          if (r.reservation_number) {
+            existingByKey.set(str(r.reservation_number), info);
+            existingByKey.set(str(r.reservation_number).replace(/^#+/, '').trim(), info);
+          }
+          if (r.source_reservation_id) {
+            existingByKey.set(str(r.source_reservation_id), info);
+            existingByKey.set(str(r.source_reservation_id).replace(/^#+/, '').trim(), info);
+          }
+        }
+      }
+      const incFiltered = filterIncrementalRows(filteredRes, {
+        mode: 'incremental',
+        sinceMs: plan.sinceMs,
+        existingByKey,
+        extractKey: (row) => str(crmCore.extractSourceReservationId(row) || extractSyncReservationNumber(row)).replace(/^#+/, '').trim(),
+        extractStatusCode: (row) => str(crmCore.extractReservationStatusCode(row, false))
+      });
+      finalCommitRes = incFiltered.changedRows;
+      incrementalSkippedCount = incFiltered.skippedUnchangedCount;
+    }
+
     const dedupedExt = crmCore.dedupeExtensionsByNumber(extPaged.items);
 
     const activeOrOtherCount = dedupedAllRes.filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'active').length;
@@ -6738,7 +7325,7 @@ export async function pullFromRentalGateDirect(
       return isPrimaryActiveStatus(item) && Boolean((sid && rccBySrcId.has(sid)) || item.rccStatus);
     }).length;
     const grossAcrossThreeLists = activeOrOtherCount + cancelledListCount + rejectedListCount;
-    const filteredEligibleSourceIds = filteredRes
+    const filteredEligibleSourceIds = finalCommitRes
       .filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'active')
       .map((item: any) => str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item)))
       .filter(Boolean);
@@ -6760,11 +7347,11 @@ export async function pullFromRentalGateDirect(
     };
 
     const dedupeCollapsedCount = Math.max(0, enrichedResItems.length - dedupedAllRes.length);
-    const totalInSource = Math.max(
-      dedupedAllRes.length + backfillFailedIds.length,
-      num(resPaged.reportedTotalElements, 0)
-    );
-    const expectedSourceIds = filteredRes
+    const totalFetchedAll = Math.max(dedupedAllRes.length, num((resPaged as any).totalFetchedCount, resPaged.items.length));
+    const totalInSource = effectiveIncrementalActive
+      ? finalCommitRes.length + backfillFailedIds.length
+      : Math.max(totalFetchedAll + backfillFailedIds.length, num(resPaged.reportedTotalElements, 0));
+    const expectedSourceIds = finalCommitRes
       .map((item: any) => str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item)))
       .filter(Boolean);
 
@@ -6774,21 +7361,22 @@ export async function pullFromRentalGateDirect(
       resPaged.duplicateRowsSkipped + extPaged.duplicateRowsSkipped + canPaged.duplicateRowsSkipped + rccPaged.duplicateRowsSkipped;
     if (activeSyncRunState?.runId === runId) {
       activeSyncRunState.apiResponseMs = apiResponseMs;
-      activeSyncRunState.fetchedCount = resPaged.items.length;
+      activeSyncRunState.fetchedCount = totalFetchedAll;
       activeSyncRunState.duplicateCount = totalDuplicateSkipped;
-      activeSyncRunState.skippedCount = excludedFilteredCount + rangeFilteredCount + dedupeCollapsedCount;
-      activeSyncRunState.totalExpected = Math.max(activeSyncRunState.totalExpected, totalInSource, filteredRes.length);
+      activeSyncRunState.skippedCount = excludedFilteredCount + rangeFilteredCount + dedupeCollapsedCount + incrementalSkippedCount;
+      activeSyncRunState.totalExpected = Math.max(activeSyncRunState.totalExpected, totalInSource, finalCommitRes.length);
       activeSyncRunState.phase = 'updating_db';
     }
     const dbProcessStartedMs = Date.now();
+    const isFullSnapshotCommit = !appliedRange?.hasCustomRange && !effectiveIncrementalActive && !payload?.resumeRun && streamChunkCommittedCount === 0;
     let syncResult = await ingestIncrementalSyncBatch(executor, {
       source: 'rental_gate_direct',
       actor,
       pagesFetched: resPaged.pages + extPaged.pages + canPaged.pages + rccPaged.pages,
       appliedRange,
-      isFullSnapshot: !appliedRange?.hasCustomRange,
-      cancelledAuthoritativeSynced: canAuthoritative && !appliedRange?.hasCustomRange,
-      rejectedAuthoritativeSynced: rccAuthoritative && !appliedRange?.hasCustomRange,
+      isFullSnapshot: isFullSnapshotCommit,
+      cancelledAuthoritativeSynced: canAuthoritative && isFullSnapshotCommit,
+      rejectedAuthoritativeSynced: rccAuthoritative && isFullSnapshotCommit,
       cancelledSourceIds: canAuthoritative ? Array.from(cancelledBySrcId.keys()) : undefined,
       rejectedSourceIds: rccAuthoritative ? Array.from(rccBySrcId.keys()) : undefined,
       expectedSourceIds,
@@ -6800,17 +7388,38 @@ export async function pullFromRentalGateDirect(
       backfillFailedIds,
       sourceBreakdown,
       excludedFilteredCount,
-      rangeFilteredCount,
+      rangeFilteredCount: rangeFilteredCount + incrementalSkippedCount,
       dedupeCollapsedCount,
       resNonProbeDuplicatesSkipped: resPaged.nonProbeDuplicatesSkipped,
       duplicateSourceRowsSkipped: totalDuplicateSkipped,
-      reservations: filteredRes,
+      reservations: finalCommitRes,
       extensions: dedupedExt,
+      syncMode: effectiveIncrementalActive ? 'incremental' : plan.mode,
+      batchSize: plan.batchSize,
+      batchNumber: streamChunkCommittedCount + 1,
+      skippedCount: incrementalSkippedCount,
+      sinceIso: plan.sinceIso,
+      streamCommittedCount: streamCommittedKeys.size,
       runId,
       apiResponseMs,
       retryCount: activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
-      remainingCount: 0
+      remainingCount: 0,
+      onProgress: (processedNow: number, totalBatchCount: number) => {
+        if (activeSyncRunState?.runId === runId) {
+          activeSyncRunState.processedCount = streamChunkImportedTotal + streamChunkUpdatedTotal + processedNow;
+          activeSyncRunState.savedCount = streamChunkImportedTotal + streamChunkUpdatedTotal + processedNow;
+          if (totalBatchCount > activeSyncRunState.totalExpected) {
+            activeSyncRunState.totalExpected = totalBatchCount;
+          }
+        }
+      }
     } as any);
+
+    if (streamChunkCommittedCount > 0) {
+      syncResult.importedCount = streamChunkImportedTotal + num(syncResult.importedCount, 0);
+      syncResult.updatedCount = streamChunkUpdatedTotal + num(syncResult.updatedCount, 0);
+      syncResult.savedOrUpdatedCount = syncResult.importedCount + syncResult.updatedCount;
+    }
 
     if (activeSyncRunState?.runId === runId) {
       activeSyncRunState.importedCount = num(syncResult.importedCount, 0);
@@ -7107,6 +7716,7 @@ export async function pullFromRentalGateDirect(
     });
     if (activeSyncRunState?.runId === runId) {
       activeSyncRunState.phase = 'completed';
+      activeSyncRunState.canonicalStatus = 'Completed';
     }
     await emitSyncWorkerStatusRealtime(executor, 'syncWorkerCompleted', actor?.id || 'SYSTEM_AUTO_SYNC').catch(() => undefined);
 
@@ -7118,9 +7728,15 @@ export async function pullFromRentalGateDirect(
       retryCount: retryCountOut,
       remainingCount: num(syncResult.missingLocalCount, 0),
       cancelled: false,
-      fetchedCount: resPaged.items.length,
+      fetchedCount: totalFetchedAll,
       excludedFilteredCount,
-      rangeFilteredCount
+      rangeFilteredCount,
+      syncMode: effectiveIncrementalActive ? 'incremental' : plan.mode,
+      canonicalStatus: 'Completed',
+      batchSize: plan.batchSize,
+      batchNumber: streamChunkCommittedCount + 1,
+      skippedCount: incrementalSkippedCount,
+      resumedFromPage: Math.max(0, num(payload?.resumedFromPage, 0))
     };
   } catch (err: any) {
     const errIso = new Date().toISOString();
@@ -7133,11 +7749,110 @@ export async function pullFromRentalGateDirect(
       !rootAuthErr &&
       ((activeSyncRunState?.runId === runId && activeSyncRunState.cancelRequested) || err?.isSyncCancelled)
     );
-    const isAuthErr = !isCancelled && isRgAuthFailure(effectiveErr);
-    const errMsg = isCancelled
-      ? 'SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان دون التأثير على البيانات المحفوظة.'
-      : String(effectiveErr?.message || 'فشلت عملية السحب من Rental Gate API.');
+    const isPaused = Boolean(
+      !rootAuthErr &&
+      !isCancelled &&
+      ((activeSyncRunState?.runId === runId && activeSyncRunState.pauseRequested) || err?.isSyncPaused)
+    );
+    const isAuthErr = !isCancelled && !isPaused && isRgAuthFailure(effectiveErr);
+    const errMsg = isPaused
+      ? 'SYNC_PAUSED: تم إيقاف المزامنة مؤقتاً بأمان مع حفظ نقطة الاستئناف.'
+      : isCancelled
+        ? 'SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان دون التأثير على البيانات المحفوظة.'
+        : String(effectiveErr?.message || 'فشلت عملية السحب من Rental Gate API.');
     const durationMs = Math.max(1, Date.now() - pullStartedMs);
+
+    if (isPaused) {
+      const savedCursor = activeSyncRunState?.lastCursor || JSON.stringify({ page: activeSyncRunState?.currentPage || 0, fetchedCount: activeSyncRunState?.fetchedCount || 0 });
+      await upsertSyncCheckpointSafe(
+        executor,
+        'rental_gate_direct',
+        'paused',
+        activeSyncRunState?.fetchedCount || 0,
+        '',
+        { runId, pausedAt: errIso, pausedBy: actor?.id || 'OPERATOR', pausedPage: activeSyncRunState?.currentPage || 0 },
+        savedCursor
+      );
+      await executor.query(
+        `UPDATE sync_worker_state
+         SET status = 'paused',
+             is_syncing = FALSE,
+             locked_by = '',
+             lock_expires_at = NULL,
+             paused_by = $1::text,
+             paused_at = $2::timestamptz,
+             updated_at = NOW()
+         WHERE id = 'primary'`,
+        [str(actor?.id || 'OPERATOR'), errIso]
+      ).catch(() => undefined);
+      await emitSyncWorkerStatusRealtime(executor, 'syncWorkerPaused', actor?.id || 'OPERATOR').catch(() => undefined);
+      return {
+        syncId: runId,
+        runId,
+        status: 'partial',
+        syncComplete: false,
+        paused: true,
+        cancelled: false,
+        canonicalStatus: 'Paused',
+        syncMode: activeSyncRunState?.syncMode || 'hybrid',
+        batchSize: activeSyncRunState?.batchSize || DEFAULT_SYNC_BATCH_SIZE,
+        batchNumber: activeSyncRunState?.batchNumber || 0,
+        lastCursor: savedCursor,
+        importedCount: activeSyncRunState?.importedCount || 0,
+        updatedCount: activeSyncRunState?.updatedCount || 0,
+        extensionsCount: 0,
+        pagesFetched: activeSyncRunState?.currentPage || 0,
+        durationMs,
+        startedAt: pullStartedIso,
+        finishedAt: errIso,
+        checkpointAt: errIso,
+        changedReservations: [],
+        fetchedCount: activeSyncRunState?.fetchedCount || 0,
+        totalInSource: activeSyncRunState?.totalExpected || 0,
+        savedOrUpdatedCount: activeSyncRunState?.savedCount || 0,
+        dbTotalReservations: 0,
+        sourceEligibleCount: 0,
+        dbEligibleCount: 0,
+        eligibleCountGap: 0,
+        missingEligibleIds: [],
+        extraEligibleDbIds: [],
+        duplicateHandledCount: activeSyncRunState?.duplicateCount || 0,
+        failedCount: 0,
+        failedRecords: [],
+        missingLocalCount: 0,
+        missingSourceIds: [],
+        incompleteEndpoints: [],
+        backfillFailedIds: [],
+        unfetchedSourceGap: 0,
+        reconciliation: {
+          totalInSource: activeSyncRunState?.totalExpected || 0,
+          fetchedCount: activeSyncRunState?.fetchedCount || 0,
+          uniqueSourceCount: activeSyncRunState?.fetchedCount || 0,
+          savedOrUpdatedCount: activeSyncRunState?.savedCount || 0,
+          importedCount: activeSyncRunState?.importedCount || 0,
+          updatedCount: activeSyncRunState?.updatedCount || 0,
+          dbTotalReservations: 0,
+          sourceEligibleCount: 0,
+          dbEligibleCount: 0,
+          eligibleCountGap: 0,
+          missingEligibleIds: [],
+          extraEligibleDbIds: [],
+          duplicateHandledCount: activeSyncRunState?.duplicateCount || 0,
+          excludedFilteredCount: 0,
+          excludedSourceIds: [],
+          rangeFilteredCount: 0,
+          failedCount: 0,
+          failedRecords: [],
+          missingLocalCount: 0,
+          missingSourceIds: [],
+          incompleteEndpoints: [],
+          backfillFailedIds: [],
+          unfetchedSourceGap: 0,
+          syncComplete: false,
+          verifiedAt: errIso
+        }
+      } as SyncIngestResult;
+    }
 
     let alreadyBlockedSameToken = false;
     if (isAuthErr && resolvedRgTokenHash) {
@@ -7261,6 +7976,7 @@ export async function pullFromRentalGateDirect(
     }
     if (activeSyncRunState?.runId === runId) {
       activeSyncRunState.phase = isCancelled ? 'cancelled' : 'error';
+      activeSyncRunState.canonicalStatus = isCancelled ? 'Stopped' : 'Failed';
     }
     await emitSyncWorkerStatusRealtime(
       executor,
@@ -7342,6 +8058,8 @@ export async function retryFailedSyncRecords(
   activeSyncRunState = {
     runId,
     triggerType: 'manual',
+    syncMode: 'reconcile',
+    canonicalStatus: 'Running',
     actorId: str(actor?.id || 'SYSTEM'),
     lockOwner,
     startedAt: retryStartedIso,
@@ -7349,6 +8067,13 @@ export async function retryFailedSyncRecords(
     phase: 'retrying_failed',
     cancelRequested: false,
     stopRequestedAt: '',
+    pauseRequested: false,
+    pausedAt: '',
+    lastCursor: '',
+    batchSize: DEFAULT_SYNC_BATCH_SIZE,
+    batchNumber: 1,
+    sinceIso: '',
+    resumedFromPage: 0,
     processedCount: 0,
     remainingCount: targetIds.length,
     failedCount: 0,
@@ -7838,5 +8563,149 @@ export async function fetchRentalGateSnapshotReadOnly(
     }
   };
 }
+
+export interface ReconcileExecutionResult {
+  checkedAt: string;
+  repairedCount: number;
+  summary: ReconciliationSummaryResult;
+  repairedIds: string[];
+  incompleteEndpoints: string[];
+  message: string;
+}
+
+/**
+ * Periodic & on-demand Reconciliation Engine:
+ * Compares lightweight API snapshot against PostgreSQL reservations without wiping data or triggering full re-imports,
+ * then selectively repairs only unsynced, status-drifted, or modified older bookings.
+ */
+export async function reconcileSyncWithSource(
+  executor: DbExecutor,
+  actor: SyncActor,
+  payload: Record<string, any> = {},
+  fetchFn: typeof fetch = fetch
+): Promise<ReconcileExecutionResult> {
+  const safeExec = ensureDbExecutor(executor);
+  const snapshot = await fetchRentalGateSnapshotReadOnly(
+    safeExec,
+    {
+      scopes: ['reservations', 'cancelled', 'company_changes'],
+      dateFrom: str(payload?.dateFrom),
+      dateTo: str(payload?.dateTo),
+      maxPages: num(payload?.maxPages, 80)
+    },
+    fetchFn
+  );
+
+  const pgRes = await safeExec.query<{
+    id: string;
+    reservation_number: string;
+    source_reservation_id: string;
+    original_status_code: string;
+    last_sync_at: any;
+    updated_at: any;
+  }>(
+    `SELECT id, reservation_number, source_reservation_id, original_status_code, last_sync_at, updated_at
+     FROM reservations
+     WHERE deleted_at IS NULL`
+  ).catch(() => ({ rows: [] as any[] }));
+
+  const toMs = (v: unknown): number | null => {
+    if (!v) return null;
+    const ms = v instanceof Date ? v.getTime() : Date.parse(String(v));
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  };
+
+  const apiByKey = new Map<string, any>();
+  const apiComparable = snapshot.reservations.map((raw: any) => {
+    const srcId = str(crmCore.extractSourceReservationId(raw) || extractSyncReservationNumber(raw));
+    const key = srcId.replace(/^#+/, '').trim();
+    const resNum = str(extractSyncReservationNumber(raw));
+    const statusCode = str(crmCore.extractReservationStatusCode(raw, false));
+    if (key) apiByKey.set(key, raw);
+    if (resNum) apiByKey.set(resNum.replace(/^#+/, '').trim(), raw);
+    return {
+      key,
+      reservationNumber: resNum,
+      statusCode,
+      updatedAtMs: extractSourceUpdatedTimestampMs(raw)
+    };
+  });
+
+  const pgComparable = (pgRes.rows || []).map((row: any) => {
+    const sid = str(row.source_reservation_id || row.reservation_number).replace(/^#+/, '').trim();
+    return {
+      key: sid,
+      reservationNumber: str(row.reservation_number),
+      statusCode: str(row.original_status_code),
+      lastSyncAtMs: toMs(row.last_sync_at),
+      updatedAtMs: toMs(row.updated_at)
+    };
+  });
+
+  const summary = computeReconciliationDiff(apiComparable, pgComparable);
+  const repairKeys = Array.from(new Set([
+    ...summary.unsyncedIds,
+    ...summary.statusDrift.map((d) => d.identifier),
+    ...summary.oldModifiedIds
+  ].filter(Boolean)));
+
+  let repairedCount = 0;
+  const repairedIds: string[] = [];
+  const shouldRepair = payload?.repair !== false;
+  if (shouldRepair && repairKeys.length > 0) {
+    const repairRows: any[] = [];
+    for (const k of repairKeys) {
+      const match = apiByKey.get(k);
+      if (match) repairRows.push(match);
+    }
+    if (repairRows.length > 0) {
+      for (const batch of chunkList(repairRows, DEFAULT_SYNC_BATCH_SIZE)) {
+        const res = await ingestIncrementalSyncBatch(safeExec, {
+          source: 'rental_gate_direct',
+          actor,
+          isFullSnapshot: false,
+          isIncrementalChunk: false,
+          isRetryPass: true,
+          syncMode: 'reconcile',
+          reservations: batch,
+          extensions: [],
+          totalInSource: batch.length,
+          pagesFetched: snapshot.pagesFetched
+        });
+        repairedCount += num(res.savedOrUpdatedCount, 0);
+      }
+      repairedIds.push(...repairKeys.slice(0, 100));
+    }
+  }
+
+  const checkedAt = new Date().toISOString();
+  const ckMetaPatch = {
+    lastReconciliationAt: checkedAt,
+    lastReconciliation: {
+      checkedAt,
+      repairedCount,
+      ...summary
+    }
+  };
+  await safeExec.query(
+    `UPDATE sync_checkpoints
+     SET meta = COALESCE(meta, '{}'::jsonb) || $1::jsonb,
+         updated_at = NOW()
+     WHERE source = 'rental_gate_direct'`,
+    [JSON.stringify(ckMetaPatch)]
+  ).catch(() => undefined);
+
+  return {
+    checkedAt,
+    repairedCount,
+    summary,
+    repairedIds,
+    incompleteEndpoints: snapshot.incompleteEndpoints || [],
+    message: repairKeys.length === 0
+      ? `تمت المطابقة بنجاح: جميع السجلات متطابقة (${summary.apiCount} API / ${summary.pgCount} PostgreSQL).`
+      : `تمت المطابقة وإصلاح ${repairedCount} سجل من أصل ${repairKeys.length} اختلاف مكتشف دون إعادة استيراد كاملة.`
+  };
+}
+
 
 

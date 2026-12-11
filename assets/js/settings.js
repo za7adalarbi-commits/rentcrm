@@ -246,15 +246,24 @@
       return 'كل ' + Math.round(sVal / 3600) + ' ساعة';
     };
     var autoSyncBadgeText = autoSyncEnabled ? ('مفعل — ' + formatIntervalSecondsAr(autoSyncNorm.intervalSeconds)) : 'متوقف حاليًا';
+    var syncBatchSizeVal = Math.max(50, Math.min(2000, Number(settings.sync_batch_size !== undefined ? settings.sync_batch_size : (syncData.batchSize || 500)) || 500));
+    var syncOverlapMinVal = Math.max(1, Math.min(180, Number(settings.sync_overlap_minutes !== undefined ? settings.sync_overlap_minutes : 10) || 10));
+    var syncReconcileMinVal = Math.max(5, Math.min(1440, Number(settings.sync_reconcile_interval_minutes !== undefined ? settings.sync_reconcile_interval_minutes : 60) || 60));
+
     var workerTelemetry = (syncData && syncData.worker && typeof syncData.worker === 'object')
       ? syncData.worker
       : {
           status: autoSyncEnabled ? ((syncData.consecutiveErrors > 0 && syncData.lastError) ? 'error' : 'running') : 'stopped',
+          lifecycleStatus: syncData.lifecycleStatus || (syncData.isSyncing ? 'Running' : 'Idle'),
           isSyncing: Boolean(syncData.isSyncing),
           autoSyncEnabled: autoSyncEnabled,
           intervalSeconds: autoSyncNorm.intervalSeconds,
           intervalValue: autoSyncNorm.value,
           intervalUnit: autoSyncNorm.unit,
+          syncMode: String(syncData.syncMode || (syncData.activeRun && syncData.activeRun.mode) || 'hybrid'),
+          batchSize: Number(syncData.batchSize || (syncData.activeRun && syncData.activeRun.batchSize) || syncBatchSizeVal || 500),
+          batchNumber: Number(syncData.batchNumber || (syncData.activeRun && syncData.activeRun.batchNumber) || 0),
+          skippedCount: Number(syncData.skippedCount || (lastSync && lastSync.skippedCount) || 0),
           lastRunAt: syncData.lastRunAt || (lastSync && (lastSync.startedAt || lastSync.finishedAt)) || '',
           lastSuccessAt: syncData.lastSuccessAt || '',
           nextRunAt: autoSyncEnabled ? (syncData.nextRunAt || '') : null,
@@ -282,6 +291,31 @@
           dbConnected: Boolean(syncData.dbConnected),
           hasDirectToken: Boolean(syncData.hasDirectToken)
         };
+
+    function resolveCanonicalSyncUi(wt) {
+      var raw = String((wt && (wt.lifecycleStatus || wt.canonicalStatus)) || '').trim();
+      if (!raw) {
+        if (wt && wt.isSyncing) raw = 'Running';
+        else if (wt && wt.activePhase === 'paused') raw = 'Paused';
+        else if (wt && wt.status === 'error') raw = 'Failed';
+        else if (wt && wt.status === 'stopped') raw = 'Stopped';
+        else raw = 'Idle';
+      }
+      var map = {
+        Idle: { code: 'Idle', label: 'خامل (Idle)', cls: 'status-info' },
+        Initializing: { code: 'Initializing', label: 'جارٍ التهيئة (Initializing)', cls: 'status-info' },
+        Running: { code: 'Running', label: 'قيد التشغيل (Running)', cls: 'status-success' },
+        Pausing: { code: 'Pausing', label: 'جارٍ الإيقاف المؤقت (Pausing)', cls: 'status-warning' },
+        Paused: { code: 'Paused', label: 'متوقف مؤقتاً (Paused)', cls: 'status-warning' },
+        Stopping: { code: 'Stopping', label: 'جارٍ الإيقاف (Stopping)', cls: 'status-warning' },
+        Stopped: { code: 'Stopped', label: 'متوقف (Stopped)', cls: 'status-warning' },
+        Completed: { code: 'Completed', label: 'مكتمل (Completed)', cls: 'status-success' },
+        Failed: { code: 'Failed', label: 'فشل (Failed)', cls: 'status-danger' }
+      };
+      return map[raw] || map.Idle;
+    }
+    var initialSyncCanonical = resolveCanonicalSyncUi(workerTelemetry);
+    var isPausedSyncRun = initialSyncCanonical.code === 'Paused' || String(workerTelemetry.activePhase || '') === 'paused' || String(syncData.lastCheckpointStatus || '') === 'paused';
     var autoSyncQuickPresets = [
       { value: 1, unit: 'seconds', label: 'كل ثانية' },
       { value: 5, unit: 'seconds', label: '5 ثوانٍ' },
@@ -619,9 +653,12 @@
             '<div class="toolbar-row" style="margin-bottom:0;flex-wrap:wrap;gap:6px;">' +
               '<button type="button" class="btn" id="btn-test-rg">اختبار الاتصال بـ Rental Gate</button>' +
               (canSync ? '<button type="button" class="btn btn-primary" id="btn-sync-now">سحب فوري الآن</button>' : '') +
+              (canSync ? '<button type="button" class="btn" id="btn-reconcile-sync">فحص ومطابقة الآن</button>' : '') +
+              (canSync ? '<button type="button" class="btn' + (workerTelemetry.isSyncing ? '' : ' hidden') + '" id="btn-pause-current-sync">إيقاف السحب مؤقتاً</button>' : '') +
+              (canSync ? '<button type="button" class="btn btn-primary' + (isPausedSyncRun ? '' : ' hidden') + '" id="btn-resume-current-sync">استئناف السحب</button>' : '') +
               (canSync ? '<button type="button" class="btn' + (autoSyncEnabled ? '' : ' hidden') + '" id="btn-pause-auto-sync">إيقاف التلقائي مؤقتاً</button>' : '') +
               (canSync ? '<button type="button" class="btn btn-primary' + (autoSyncEnabled ? ' hidden' : '') + '" id="btn-resume-auto-sync">استئناف التلقائي</button>' : '') +
-              (canSync ? '<button type="button" class="btn btn-danger" id="btn-stop-current-sync"' + (workerTelemetry.isSyncing ? '' : ' disabled') + '>إيقاف السحب الحالي</button>' : '') +
+              (canSync ? '<button type="button" class="btn btn-danger" id="btn-stop-current-sync"' + ((workerTelemetry.isSyncing || isPausedSyncRun) ? '' : ' disabled') + '>إيقاف السحب الحالي</button>' : '') +
             '</div>' +
           '</div>' +
 
@@ -632,8 +669,8 @@
                 '<span class="rg-sync-monitor-sub">تحديث لحظي لحالة السحب وزمن API مقابل معالجة Neon DB · <span class="mono" dir="ltr">' + (hasDatabaseUrl || isBackendConnected ? 'Neon DB: Connected' : 'Sandbox') + '</span> · <span class="mono" dir="ltr">' + (hasRgToken ? 'RG API: Token Ready' : 'RG API: Missing Token') + '</span></span>' +
               '</div>' +
               '<div class="rg-sync-monitor-badges">' +
-                '<span class="status-tag ' + (workerTelemetry.status === 'stopped' ? 'status-warning' : (workerTelemetry.status === 'error' ? 'status-danger' : 'status-success')) + '" id="sync-monitor-status-badge">' +
-                  (workerTelemetry.status === 'stopped' ? 'متوقف مؤقتاً' : (workerTelemetry.status === 'error' ? 'خطأ' : 'يعمل')) +
+                '<span class="status-tag ' + initialSyncCanonical.cls + '" id="sync-monitor-status-badge">' +
+                  escapeHtml(initialSyncCanonical.label) +
                 '</span>' +
                 '<span class="status-tag status-info rg-sync-pulling-pill' + (workerTelemetry.isSyncing ? '' : ' hidden') + '" id="sync-monitor-active-pill">جاري السحب الآن...</span>' +
               '</div>' +
@@ -641,11 +678,11 @@
 
             '<div class="rg-sync-monitor-grid">' +
               '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">حالة السحب / التشغيل الحالي</span>' +
+                '<span class="rg-sync-metric-k">حالة السحب / النمط / الدفعة</span>' +
                 '<strong class="rg-sync-metric-v" id="sync-monitor-state-text">' +
-                  (workerTelemetry.isSyncing ? 'جاري التنفيذ' : (workerTelemetry.status === 'stopped' ? 'متوقف مؤقتاً' : (workerTelemetry.status === 'error' ? 'خطأ — إعادة محاولة مجدولة' : 'يعمل تلقائياً'))) +
+                  escapeHtml(initialSyncCanonical.label) +
                 '</strong>' +
-                '<span class="rg-sync-next-ts mono" dir="ltr" id="sync-monitor-run-id">' + escapeHtml(workerTelemetry.currentRunId || (lastSync && lastSync.runId) || '-') + '</span>' +
+                '<span class="rg-sync-next-ts mono" dir="ltr" id="sync-monitor-run-id">' + escapeHtml((workerTelemetry.currentRunId || (lastSync && lastSync.runId) || '-') + ' · ' + (workerTelemetry.syncMode || 'hybrid') + ' · B#' + Number(workerTelemetry.batchNumber || 0) + ' (' + Number(workerTelemetry.batchSize || syncBatchSizeVal) + ')') + '</span>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
                 '<span class="rg-sync-metric-k">الفترة الزمنية المحددة</span>' +
@@ -665,8 +702,8 @@
                 '</strong>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">الحجوزات (جديد / محدث / تمديد)</span>' +
-                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-imported">' + Number(workerTelemetry.importedCount || 0) + ' / ' + Number(workerTelemetry.updatedCount || 0) + ' / ' + Number(workerTelemetry.extensionsCount || 0) + '</strong>' +
+                '<span class="rg-sync-metric-k">الحجوزات (جديد / محدث / متخطى)</span>' +
+                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-imported">' + Number(workerTelemetry.importedCount || 0) + ' / ' + Number(workerTelemetry.updatedCount || 0) + ' / ' + Number(workerTelemetry.skippedCount || 0) + '</strong>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
                 '<span class="rg-sync-metric-k">زمن API مقابل معالجة Neon DB</span>' +
@@ -732,6 +769,18 @@
                 '<div class="form-group rg-autosync-preview-group">' +
                   '<span class="form-label">معاينة الجدولة</span>' +
                   '<div class="rg-autosync-preview-box" id="auto-sync-live-preview">' + escapeHtml(autoSyncBadgeText) + '</div>' +
+                '</div>' +
+                '<div class="form-group">' +
+                  '<label class="form-label" for="set-sync-batch-size">حجم الدفعة الأولية (Batch Size)</label>' +
+                  '<input class="input tabular-nums" type="number" min="50" max="2000" step="50" id="set-sync-batch-size" value="' + escapeHtml(syncBatchSizeVal) + '" placeholder="500">' +
+                '</div>' +
+                '<div class="form-group">' +
+                  '<label class="form-label" for="set-sync-overlap-minutes">تداخل التحديث التدريجي (دقيقة)</label>' +
+                  '<input class="input tabular-nums" type="number" min="1" max="180" step="1" id="set-sync-overlap-minutes" value="' + escapeHtml(syncOverlapMinVal) + '" placeholder="10">' +
+                '</div>' +
+                '<div class="form-group">' +
+                  '<label class="form-label" for="set-sync-reconcile-interval">دورية المطابقة (Reconcile / دقيقة)</label>' +
+                  '<input class="input tabular-nums" type="number" min="5" max="1440" step="5" id="set-sync-reconcile-interval" value="' + escapeHtml(syncReconcileMinVal) + '" placeholder="60">' +
                 '</div>' +
               '</div>' +
 
@@ -1484,9 +1533,13 @@
 
     var monitorState = {
       status: workerTelemetry.status || 'running',
+      lifecycleStatus: initialSyncCanonical.code,
       isSyncing: Boolean(workerTelemetry.isSyncing),
       autoSyncEnabled: Boolean(autoSyncEnabled),
       intervalSeconds: Number(workerTelemetry.intervalSeconds || autoSyncNorm.intervalSeconds || 300),
+      syncMode: String(workerTelemetry.syncMode || 'hybrid'),
+      batchSize: Number(workerTelemetry.batchSize || syncBatchSizeVal || 500),
+      batchNumber: Number(workerTelemetry.batchNumber || 0),
       lastRunAt: workerTelemetry.lastRunAt || '',
       nextRunAt: autoSyncEnabled ? (workerTelemetry.nextRunAt || '') : '',
       lastDurationMs: Number(workerTelemetry.lastDurationMs || 0),
@@ -1498,11 +1551,13 @@
       importedCount: Number(workerTelemetry.importedCount || 0),
       updatedCount: Number(workerTelemetry.updatedCount || 0),
       extensionsCount: Number(workerTelemetry.extensionsCount || 0),
+      skippedCount: Number(workerTelemetry.skippedCount || 0),
       errorCount: Number(workerTelemetry.errorCount || 0),
       failedCount: Number(workerTelemetry.failedCount || 0),
       retryCount: Number(workerTelemetry.retryCount || 0),
       remainingCount: Number(workerTelemetry.remainingCount || 0),
       concurrentDetectedCount: Number(workerTelemetry.concurrentDetectedCount || 0),
+      activePhase: String(workerTelemetry.activePhase || ''),
       pausedBy: String(workerTelemetry.pausedBy || ''),
       pausedAt: String(workerTelemetry.pausedAt || ''),
       consecutiveErrors: Number(workerTelemetry.consecutiveErrors || 0),
@@ -1579,9 +1634,13 @@
     function updateSyncMonitorDom(workerPatch, fullSyncPayload) {
       if (workerPatch && typeof workerPatch === 'object') {
         if (workerPatch.status !== undefined) monitorState.status = workerPatch.status;
+        if (workerPatch.lifecycleStatus !== undefined) monitorState.lifecycleStatus = workerPatch.lifecycleStatus;
         if (workerPatch.isSyncing !== undefined) monitorState.isSyncing = Boolean(workerPatch.isSyncing);
         if (workerPatch.autoSyncEnabled !== undefined) monitorState.autoSyncEnabled = Boolean(workerPatch.autoSyncEnabled);
         if (workerPatch.intervalSeconds !== undefined) monitorState.intervalSeconds = Number(workerPatch.intervalSeconds || monitorState.intervalSeconds);
+        if (workerPatch.syncMode !== undefined) monitorState.syncMode = String(workerPatch.syncMode || monitorState.syncMode);
+        if (workerPatch.batchSize !== undefined) monitorState.batchSize = Number(workerPatch.batchSize || monitorState.batchSize);
+        if (workerPatch.batchNumber !== undefined) monitorState.batchNumber = Number(workerPatch.batchNumber || 0);
         if (workerPatch.lastRunAt !== undefined) monitorState.lastRunAt = workerPatch.lastRunAt || '';
         if (workerPatch.nextRunAt !== undefined) monitorState.nextRunAt = workerPatch.nextRunAt || '';
         if (workerPatch.lastDurationMs !== undefined) monitorState.lastDurationMs = Number(workerPatch.lastDurationMs || 0);
@@ -1593,15 +1652,24 @@
         if (workerPatch.importedCount !== undefined) monitorState.importedCount = Number(workerPatch.importedCount || 0);
         if (workerPatch.updatedCount !== undefined) monitorState.updatedCount = Number(workerPatch.updatedCount || 0);
         if (workerPatch.extensionsCount !== undefined) monitorState.extensionsCount = Number(workerPatch.extensionsCount || 0);
+        if (workerPatch.skippedCount !== undefined) monitorState.skippedCount = Number(workerPatch.skippedCount || 0);
         if (workerPatch.errorCount !== undefined) monitorState.errorCount = Number(workerPatch.errorCount || 0);
         if (workerPatch.failedCount !== undefined) monitorState.failedCount = Number(workerPatch.failedCount || 0);
         if (workerPatch.retryCount !== undefined) monitorState.retryCount = Number(workerPatch.retryCount || 0);
         if (workerPatch.remainingCount !== undefined) monitorState.remainingCount = Number(workerPatch.remainingCount || 0);
         if (workerPatch.concurrentDetectedCount !== undefined) monitorState.concurrentDetectedCount = Number(workerPatch.concurrentDetectedCount || 0);
+        if (workerPatch.activePhase !== undefined) monitorState.activePhase = String(workerPatch.activePhase || '');
         if (workerPatch.pausedBy !== undefined) monitorState.pausedBy = String(workerPatch.pausedBy || '');
         if (workerPatch.pausedAt !== undefined) monitorState.pausedAt = String(workerPatch.pausedAt || '');
         if (workerPatch.consecutiveErrors !== undefined) monitorState.consecutiveErrors = Number(workerPatch.consecutiveErrors || 0);
         if (workerPatch.lastError !== undefined) monitorState.lastError = String(workerPatch.lastError || '');
+      }
+      if (fullSyncPayload && typeof fullSyncPayload === 'object') {
+        if (fullSyncPayload.lifecycleStatus) monitorState.lifecycleStatus = fullSyncPayload.lifecycleStatus;
+        if (fullSyncPayload.syncMode) monitorState.syncMode = String(fullSyncPayload.syncMode);
+        if (fullSyncPayload.batchSize !== undefined) monitorState.batchSize = Number(fullSyncPayload.batchSize || monitorState.batchSize);
+        if (fullSyncPayload.batchNumber !== undefined) monitorState.batchNumber = Number(fullSyncPayload.batchNumber || 0);
+        if (fullSyncPayload.skippedCount !== undefined) monitorState.skippedCount = Number(fullSyncPayload.skippedCount || 0);
       }
       if (!monitorState.autoSyncEnabled) {
         monitorState.status = 'stopped';
@@ -1609,6 +1677,9 @@
       } else if (!monitorState.status || monitorState.status === 'stopped') {
         monitorState.status = (monitorState.consecutiveErrors > 0 && monitorState.lastError) ? 'error' : 'running';
       }
+
+      var canonicalUi = resolveCanonicalSyncUi(monitorState);
+      var isRunPaused = canonicalUi.code === 'Paused' || monitorState.activePhase === 'paused';
 
       var statusBadge = document.getElementById('sync-monitor-status-badge');
       var activePill = document.getElementById('sync-monitor-active-pill');
@@ -1629,24 +1700,28 @@
       var autoBadgeEl = document.getElementById('sync-auto-badge');
       var sumLastPullEl = document.getElementById('sync-summary-last-pull');
       var sumCountsEl = document.getElementById('sync-summary-counts');
+      var pauseRunBtn = document.getElementById('btn-pause-current-sync');
+      var resumeRunBtn = document.getElementById('btn-resume-current-sync');
       var pauseBtn = document.getElementById('btn-pause-auto-sync');
       var resumeBtn = document.getElementById('btn-resume-auto-sync');
       var stopBtn = document.getElementById('btn-stop-current-sync');
 
       if (statusBadge) {
-        statusBadge.className = 'status-tag ' + (monitorState.status === 'stopped' ? 'status-warning' : (monitorState.status === 'error' ? 'status-danger' : 'status-success'));
-        statusBadge.textContent = monitorState.status === 'stopped' ? 'متوقف مؤقتاً' : (monitorState.status === 'error' ? 'خطأ' : 'يعمل');
+        statusBadge.className = 'status-tag ' + canonicalUi.cls;
+        statusBadge.textContent = canonicalUi.label;
       }
       if (activePill) activePill.classList.toggle('hidden', !monitorState.isSyncing);
+      if (pauseRunBtn) pauseRunBtn.classList.toggle('hidden', !monitorState.isSyncing);
+      if (resumeRunBtn) resumeRunBtn.classList.toggle('hidden', !isRunPaused);
       if (pauseBtn) pauseBtn.classList.toggle('hidden', !monitorState.autoSyncEnabled);
       if (resumeBtn) resumeBtn.classList.toggle('hidden', monitorState.autoSyncEnabled);
-      if (stopBtn) stopBtn.disabled = !monitorState.isSyncing;
+      if (stopBtn) stopBtn.disabled = !(monitorState.isSyncing || isRunPaused);
       if (stateTextEl) {
-        stateTextEl.textContent = monitorState.isSyncing
-          ? 'جاري التنفيذ'
-          : (monitorState.status === 'stopped' ? 'متوقف مؤقتاً' : (monitorState.status === 'error' ? 'خطأ — إعادة محاولة مجدولة' : 'يعمل تلقائياً'));
+        stateTextEl.textContent = canonicalUi.label;
       }
-      if (runIdEl) runIdEl.textContent = monitorState.currentRunId || '-';
+      if (runIdEl) {
+        runIdEl.textContent = (monitorState.currentRunId || '-') + ' · ' + (monitorState.syncMode || 'hybrid') + ' · B#' + Number(monitorState.batchNumber || 0) + ' (' + Number(monitorState.batchSize || syncBatchSizeVal) + ')';
+      }
       if (lastOkRunEl) lastOkRunEl.textContent = monitorState.lastSuccessfulRunId || '-';
       var ivLabel = formatIntervalSecondsAr(monitorState.intervalSeconds);
       if (intervalEl) intervalEl.textContent = ivLabel;
@@ -1663,7 +1738,7 @@
           nextRunWrap.textContent = 'متوقف';
         }
       }
-      if (importedEl) importedEl.textContent = monitorState.importedCount + ' / ' + monitorState.updatedCount + ' / ' + monitorState.extensionsCount;
+      if (importedEl) importedEl.textContent = monitorState.importedCount + ' / ' + monitorState.updatedCount + ' / ' + monitorState.skippedCount;
       if (apiDbEl) {
         apiDbEl.textContent = (monitorState.apiResponseMs > 0 ? Math.round(monitorState.apiResponseMs) + 'ms' : '-') + ' / ' +
           (monitorState.dbProcessingMs > 0 ? Math.round(monitorState.dbProcessingMs) + 'ms' : '-');
@@ -2006,13 +2081,80 @@
       });
     }
 
+    var pauseCurSyncBtn = document.getElementById('btn-pause-current-sync');
+    if (pauseCurSyncBtn) {
+      pauseCurSyncBtn.addEventListener('click', function () {
+        runWithLock(pauseCurSyncBtn, 'pauseCurrentSync', async function () {
+          var res = await root.RGApi.callApi('pauseCurrentSync', { _spamChecked: true });
+          if (res && res.success) {
+            updateSyncMonitorDom((res.data && res.data.syncWorkerState) || { isSyncing: false, lifecycleStatus: 'Pausing', activePhase: 'pausing' }, null);
+            ctx.toast((res && res.message) || 'تم إرسال طلب إيقاف السحب مؤقتاً مع حفظ نقطة الاستئناف.');
+            setTimeout(function () { refreshSyncMonitorFromServer(); }, 450);
+          } else {
+            ctx.toast((res && res.message) || 'تعذر إيقاف السحب مؤقتاً.', true);
+          }
+        });
+      });
+    }
+
+    var resumeCurSyncBtn = document.getElementById('btn-resume-current-sync');
+    if (resumeCurSyncBtn) {
+      resumeCurSyncBtn.addEventListener('click', function () {
+        runWithLock(resumeCurSyncBtn, 'resumeCurrentSync', async function () {
+          var res = await root.RGApi.callApi('resumeCurrentSync', {});
+          if (res && res.success) {
+            ctx.toast((res && res.message) || 'تم استئناف المزامنة من آخر نقطة توقف.');
+            await refreshSyncMonitorFromServer();
+          } else {
+            ctx.toast((res && res.message) || 'تعذر استئناف المزامنة.', true);
+          }
+        });
+      });
+    }
+
+    var reconcileSyncBtn = document.getElementById('btn-reconcile-sync');
+    if (reconcileSyncBtn) {
+      reconcileSyncBtn.addEventListener('click', function () {
+        runWithLock(reconcileSyncBtn, 'reconcileSync', async function () {
+          var prevText = reconcileSyncBtn.textContent;
+          reconcileSyncBtn.textContent = 'جارٍ الفحص والمطابقة...';
+          try {
+            var res = await root.RGApi.callApi('reconcileSync', {});
+            if (res && res.success && res.data) {
+              var rd = res.data;
+              var recHost = document.getElementById('sync-reconciliation-host');
+              if (recHost) {
+                var gapAlert = Number(rd.missingInDbCount || 0) > 0 || Number(rd.statusDriftCount || 0) > 0 || Number(rd.duplicateNumberCount || 0) > 0;
+                recHost.innerHTML =
+                  '<div id="sync-reconciliation-summary" style="margin-bottom:14px;padding:10px 12px;border:1px solid ' + (gapAlert ? 'var(--danger,#ef4444)' : 'var(--border-hairline)') + ';border-radius:var(--radius-sm);background:var(--bg-surface-subtle);font-size:12.5px;color:var(--text-secondary);line-height:1.65;">' +
+                    '<strong>تقرير المطابقة السريعة:</strong> ' +
+                    'المصدر: <strong>' + Number(rd.sourceCount || 0) + '</strong> · ' +
+                    'PostgreSQL: <strong>' + Number(rd.dbTotalReservations || 0) + '</strong> · ' +
+                    'ناقص: <strong>' + Number(rd.missingInDbCount || 0) + '</strong> · ' +
+                    'تغيّر حالة: <strong>' + Number(rd.statusDriftCount || 0) + '</strong> · ' +
+                    'مكرر: <strong>' + Number(rd.duplicateNumberCount || 0) + '</strong> · ' +
+                    'تم إصلاح: <strong>' + Number(rd.repairedCount || 0) + '</strong>' +
+                  '</div>';
+              }
+              ctx.toast((res && res.message) || ('اكتملت المطابقة: تم إصلاح ' + Number(rd.repairedCount || 0) + ' سجل.'));
+              await refreshSyncMonitorFromServer();
+            } else {
+              ctx.toast((res && res.message) || 'تعذر تنفيذ فحص المطابقة.', true);
+            }
+          } finally {
+            if (reconcileSyncBtn.isConnected !== false) reconcileSyncBtn.textContent = prevText;
+          }
+        });
+      });
+    }
+
     var stopCurSyncBtn = document.getElementById('btn-stop-current-sync');
     if (stopCurSyncBtn) {
       stopCurSyncBtn.addEventListener('click', function () {
         runWithLock(stopCurSyncBtn, 'stopCurrentSync', async function () {
           var res = await root.RGApi.callApi('stopCurrentSync', { _spamChecked: true });
           if (res && res.success) {
-            updateSyncMonitorDom((res.data && res.data.syncWorkerState) || { isSyncing: false }, null);
+            updateSyncMonitorDom((res.data && res.data.syncWorkerState) || { isSyncing: false, lifecycleStatus: 'Stopping', activePhase: 'stopping' }, null);
             ctx.toast((res && res.message) || 'تم إرسال طلب إيقاف السحب الحالي.');
             setTimeout(function () { refreshSyncMonitorFromServer(); }, 600);
           } else {
@@ -2102,6 +2244,9 @@
     var autoEnabledInput = document.getElementById('set-auto-sync-enabled');
     var autoValueInput = document.getElementById('set-auto-sync-value');
     var autoUnitSelect = document.getElementById('set-auto-sync-unit');
+    var syncBatchSizeInput = document.getElementById('set-sync-batch-size');
+    var syncOverlapMinutesInput = document.getElementById('set-sync-overlap-minutes');
+    var syncReconcileIntervalInput = document.getElementById('set-sync-reconcile-interval');
     var autoPreviewEl = document.getElementById('auto-sync-live-preview');
     var autoShortWarnEl = document.getElementById('auto-sync-short-warning');
     var autoValidationMsgEl = document.getElementById('auto-sync-validation-msg');
@@ -2697,6 +2842,10 @@
       var prevBtnTxt = saveAutoBtn ? saveAutoBtn.textContent : '';
       if (saveAutoBtn) saveAutoBtn.textContent = 'جاري الحفظ والتطبيق...';
 
+      var nextBatchSize = Math.max(50, Math.min(2000, Math.round(Number(syncBatchSizeInput ? syncBatchSizeInput.value : syncBatchSizeVal) || 500)));
+      var nextOverlapMin = Math.max(1, Math.min(180, Math.round(Number(syncOverlapMinutesInput ? syncOverlapMinutesInput.value : syncOverlapMinVal) || 10)));
+      var nextReconcileMin = Math.max(5, Math.min(1440, Math.round(Number(syncReconcileIntervalInput ? syncReconcileIntervalInput.value : syncReconcileMinVal) || 60)));
+
       try {
         var res = await root.RGApi.callApi('updateSettings', {
           _spamChecked: true,
@@ -2705,7 +2854,10 @@
           auto_sync_interval_value: check.value,
           auto_sync_interval_unit: check.unit,
           auto_sync_interval_hours: check.hours,
-          auto_sync_interval_minutes: check.minutes
+          auto_sync_interval_minutes: check.minutes,
+          sync_batch_size: nextBatchSize,
+          sync_overlap_minutes: nextOverlapMin,
+          sync_reconcile_interval_minutes: nextReconcileMin
         });
         if (!res || !res.success) {
           var errMsg = (res && res.message) || 'تعذر حفظ إعدادات المزامنة التلقائية.';
@@ -2842,7 +2994,10 @@
       return JSON.stringify({
         autoEnabled: Boolean(autoEnabledInput && autoEnabledInput.checked),
         autoValue: autoValueInput ? String(autoValueInput.value || '') : '',
-        autoUnit: autoUnitSelect ? String(autoUnitSelect.value || 'seconds') : 'seconds'
+        autoUnit: autoUnitSelect ? String(autoUnitSelect.value || 'seconds') : 'seconds',
+        batchSize: syncBatchSizeInput ? String(syncBatchSizeInput.value || '500') : '500',
+        overlapMinutes: syncOverlapMinutesInput ? String(syncOverlapMinutesInput.value || '10') : '10',
+        reconcileInterval: syncReconcileIntervalInput ? String(syncReconcileIntervalInput.value || '60') : '60'
       });
     }
     function captureSysSnapshot() {

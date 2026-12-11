@@ -27,7 +27,11 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
       requestId: '',
       action: 'pullReservations',
       lifecycleState: 'IDLE',
+      canonicalStatus: 'Idle',
       backendPhase: 'idle',
+      syncMode: 'hybrid',
+      batchSize: 500,
+      batchNumber: 0,
       stageOrder: -1,
       isSyncing: false,
       isCollapsed: false,
@@ -74,9 +78,12 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
         runId: state.runId || '',
         requestId: state.requestId || '',
         action: state.action || 'pullReservations',
+        lifecycleState: state.lifecycleState || 'IDLE',
         isCollapsed: Boolean(state.isCollapsed),
         isSyncing: Boolean(state.isSyncing),
         startedAtMs: Number(state.startedAtMs || 0),
+        fetchedCount: Number(state.fetchedCount || 0),
+        totalExpected: Number(state.totalExpected || 0),
         updatedAtMs: Date.now()
       });
       if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(STORAGE_KEY, payload);
@@ -95,11 +102,13 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
     var phase = String(phaseRaw || '').trim().toLowerCase();
     var lastStatus = String(lastStatusRaw || '').trim().toLowerCase();
     if (phase === 'stopping' || phase === 'cancel_requested') return { lifecycleState: 'STOPPING', stageOrder: 3 };
+    if (phase === 'paused' || phase === 'pausing' || phase === 'pause_requested') return { lifecycleState: 'PAUSED', stageOrder: 2 };
     if (phase === 'cancelled' || phase === 'stopped') return { lifecycleState: 'STOPPED', stageOrder: -1 };
     if (phase === 'failed' || phase === 'error' || phase === 'auth_error') return { lifecycleState: 'FAILED', stageOrder: -1 };
     if (phase === 'completed' || phase === 'success' || phase === 'partial') return { lifecycleState: 'COMPLETED', stageOrder: 6 };
 
     switch (phase) {
+      case 'initializing':
       case 'starting':
       case 'connecting':
         return { lifecycleState: 'CONNECTING', stageOrder: 0 };
@@ -124,6 +133,7 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
         return { lifecycleState: 'VERIFYING', stageOrder: 6 };
       default:
         if (isSyncing) return { lifecycleState: 'FETCHING', stageOrder: 2 };
+        if (lastStatus === 'paused') return { lifecycleState: 'PAUSED', stageOrder: 2 };
         if (lastStatus === 'error' || lastStatus === 'auth_error') return { lifecycleState: 'FAILED', stageOrder: -1 };
         if (lastStatus === 'cancelled') return { lifecycleState: 'STOPPED', stageOrder: -1 };
         return { lifecycleState: 'IDLE', stageOrder: -1 };
@@ -134,12 +144,26 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
     return ls === 'CONNECTING' || ls === 'FETCHING' || ls === 'PROCESSING' || ls === 'SAVING' || ls === 'VERIFYING' || ls === 'STOPPING';
   }
 
-  function computePercent() {
-    if (state.lifecycleState === 'COMPLETED') return 100;
-    if (state.lifecycleState === 'IDLE') return 0;
-    var basePct = [10, 22, 38, 56, 74, 88, 96];
-    var order = Math.max(0, Math.min(6, Number(state.stageOrder || 0)));
-    return basePct[order] || 15;
+  function computeRealProgress() {
+    if (state.lifecycleState === 'COMPLETED') return { percent: 100, isIndeterminate: false };
+    if (state.lifecycleState === 'IDLE') return { percent: 0, isIndeterminate: false };
+    var total = Number(state.totalExpected || 0);
+    var cur = Math.max(Number(state.fetchedCount || 0), Number(state.processedCount || 0));
+    if (total > 0) {
+      return {
+        percent: Math.max(1, Math.min(99, Math.round((cur / total) * 100))),
+        isIndeterminate: false
+      };
+    }
+    var totalPages = Number(state.totalPages || 0);
+    var curPage = Number(state.currentPage || 0);
+    if (totalPages > 0 && curPage > 0) {
+      return {
+        percent: Math.max(1, Math.min(99, Math.round((curPage / totalPages) * 100))),
+        isIndeterminate: false
+      };
+    }
+    return { percent: 0, isIndeterminate: true };
   }
 
   function notify() {
@@ -155,20 +179,25 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
     } catch (_e2) {}
   }
 
-  function buildMiniCarButtonInner(pct) {
+  function buildMiniCarButtonInner(prog, isPaused) {
     var isEn = document.documentElement.getAttribute('lang') === 'en';
-    var label = isEn ? 'Pulling in background...' : 'السحب جارٍ بالخلفية...';
+    var label = isPaused
+      ? (isEn ? 'Sync paused' : 'السحب موقوف مؤقتاً')
+      : (isEn ? 'Pulling in background...' : 'السحب جارٍ بالخلفية...');
+    var badgeText = isPaused
+      ? (prog.isIndeterminate ? '⏸' : (prog.percent + '%'))
+      : (prog.isIndeterminate ? '...' : (prog.percent + '%'));
     return '<span class="rg-pull-mini-car-stage" aria-hidden="true">' +
-      '<svg class="rg-pull-mini-car-svg" viewBox="0 0 60 32" fill="none">' +
-        '<path d="M6 20 L8 13 L17 11 L24 5 L41 5 L48 12 L55 15 L55 21 L6 21 Z" fill="#D91F2B" stroke="#93C5FD" stroke-width="1.4"/>' +
+      '<svg class="rg-pull-mini-car-svg' + (isPaused ? ' is-paused' : '') + '" viewBox="0 0 60 32" fill="none">' +
+        '<path d="M6 20 L8 13 L17 11 L24 5 L41 5 L48 12 L55 15 L55 21 L6 21 Z" fill="#D91F2B" stroke="#E2E8F0" stroke-width="1.3"/>' +
         '<path d="M23 7 L40 7 L45 12 L20 12 Z" fill="#0F172A"/>' +
         '<circle class="rg-pull-mini-wheel" cx="17" cy="22" r="5" fill="#0F172A" stroke="#E2E8F0" stroke-width="1.6"/>' +
         '<circle class="rg-pull-mini-wheel" cx="44" cy="22" r="5" fill="#0F172A" stroke="#E2E8F0" stroke-width="1.6"/>' +
       '</svg>' +
-      '<span class="rg-pull-mini-road"></span>' +
+      '<span class="rg-pull-mini-road' + (isPaused ? ' is-paused' : '') + '"></span>' +
     '</span>' +
     '<span>' + label + '</span>' +
-    '<span class="rg-pull-mini-badge">' + pct + '%</span>';
+    '<span class="rg-pull-mini-badge">' + badgeText + '</span>';
   }
 
   function updateSinglePullButton(btn) {
@@ -177,13 +206,18 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
       btn.dataset.rgOrigPullHtml = btn.innerHTML;
       btn.dataset.rgOrigPullTitle = btn.getAttribute('title') || '';
     }
+    var isPaused = state.lifecycleState === 'PAUSED';
     var active = state.isSyncing || isActiveLifecycle(state.lifecycleState);
+    var showMini = (active || isPaused) && state.isCollapsed;
     var isEn = document.documentElement.getAttribute('lang') === 'en';
     var langTag = isEn ? 'en' : 'ar';
-    var pct = active && state.isCollapsed ? computePercent() : 0;
-    var modeKey = active && state.isCollapsed
-      ? ('mini:' + pct + ':' + langTag)
-      : (active ? 'active' : 'idle');
+    var prog = showMini ? computeRealProgress() : { percent: 0, isIndeterminate: false };
+    var badgeStr = isPaused
+      ? (prog.isIndeterminate ? 'pause' : String(prog.percent))
+      : (prog.isIndeterminate ? 'loading' : String(prog.percent));
+    var modeKey = showMini
+      ? ('mini:' + (isPaused ? 'paused:' : 'active:') + badgeStr + ':' + langTag)
+      : (active ? 'active' : (isPaused ? 'paused' : 'idle'));
 
     if (btn.dataset.rgPullModeKey === modeKey) {
       return;
@@ -191,25 +225,27 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
     var prevModeKey = btn.dataset.rgPullModeKey || '';
     btn.dataset.rgPullModeKey = modeKey;
 
-    if (active && state.isCollapsed) {
+    if (showMini) {
       btn.classList.add('rg-pull-mini-car-btn');
       btn.disabled = false;
-      btn.setAttribute('aria-busy', 'true');
+      btn.setAttribute('aria-busy', active ? 'true' : 'false');
       btn.setAttribute('data-sync-collapsed', 'true');
-      btn.setAttribute('title', isEn ? 'Sync running in background — click to reopen Car Loader' : 'السحب يعمل في الخلفية — اضغط لفتح نافذة التقدم');
-      if (prevModeKey.indexOf('mini:') === 0) {
+      btn.setAttribute('title', isEn ? 'Click to open Sync Progress & Controls' : 'اضغط لفتح نافذة السحب والتحكم');
+      if (prevModeKey.indexOf('mini:') === 0 && (prevModeKey.indexOf(':paused:') !== -1) === isPaused) {
         var badgeEl = btn.querySelector('.rg-pull-mini-badge');
-        var nextBadge = pct + '%';
+        var nextBadge = isPaused
+          ? (prog.isIndeterminate ? '⏸' : (prog.percent + '%'))
+          : (prog.isIndeterminate ? '...' : (prog.percent + '%'));
         if (badgeEl && badgeEl.textContent !== nextBadge) {
           badgeEl.textContent = nextBadge;
           return;
         }
       }
-      btn.innerHTML = buildMiniCarButtonInner(pct);
-    } else if (active) {
+      btn.innerHTML = buildMiniCarButtonInner(prog, isPaused);
+    } else if (active || isPaused) {
       btn.classList.remove('rg-pull-mini-car-btn');
       btn.removeAttribute('data-sync-collapsed');
-      btn.setAttribute('aria-busy', 'true');
+      btn.setAttribute('aria-busy', active ? 'true' : 'false');
       btn.disabled = false;
       if (prevModeKey.indexOf('mini:') === 0 && btn.dataset.rgOrigPullHtml) {
         btn.innerHTML = btn.dataset.rgOrigPullHtml;
@@ -238,7 +274,7 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
 
   async function pollServerSyncStatus() {
     if (pollInFlight || !root.RGApi || typeof root.RGApi.callApi !== 'function') return;
-    if (root.RGAuth && typeof root.RGAuth.isAuthenticated === 'function' && !root.RGAuth.isAuthenticated()) return;
+    if (!root.RGAuth || typeof root.RGAuth.isAuthenticated !== 'function' || !root.RGAuth.isAuthenticated()) return;
     pollInFlight = true;
     try {
       var res = await root.RGApi.callApi('getSyncStatus', { backgroundSync: true, forceRefresh: true });
@@ -264,7 +300,21 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   function applyServerSyncPayload(payload) {
     if (!payload || typeof payload !== 'object') return;
     var activeRun = payload.activeRun && typeof payload.activeRun === 'object' ? payload.activeRun : null;
-    var isServerSyncing = Boolean(payload.isSyncing || (activeRun && activeRun.phase && activeRun.phase !== 'completed' && activeRun.phase !== 'error' && activeRun.phase !== 'cancelled'));
+    var isServerPaused = Boolean(
+      (activeRun && activeRun.phase === 'paused') ||
+      payload.workerStatus === 'paused' ||
+      payload.lastCheckpointStatus === 'paused'
+    );
+    var isServerSyncing = Boolean(
+      !isServerPaused &&
+      (payload.isSyncing ||
+        (activeRun &&
+          activeRun.phase &&
+          activeRun.phase !== 'completed' &&
+          activeRun.phase !== 'error' &&
+          activeRun.phase !== 'cancelled' &&
+          activeRun.phase !== 'paused'))
+    );
     var lastSync = payload.lastSync || null;
 
     if (isServerSyncing && activeRun) {
@@ -273,7 +323,11 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
       state.runId = activeRun.runId || payload.currentRunId || state.runId;
       state.isSyncing = true;
       state.lifecycleState = mapped.lifecycleState;
+      state.canonicalStatus = payload.lifecycleStatus || activeRun.lifecycleStatus || (activeRun.phase === 'initializing' ? 'Initializing' : 'Running');
       state.backendPhase = activeRun.phase || 'fetching_bookings';
+      state.syncMode = activeRun.mode || payload.syncMode || state.syncMode;
+      state.batchSize = Number(activeRun.batchSize || payload.batchSize || state.batchSize || 500);
+      state.batchNumber = Number(activeRun.batchNumber || payload.batchNumber || state.batchNumber || 0);
       state.stageOrder = mapped.stageOrder;
       state.startedAtMs = activeRun.startedMs || (activeRun.startedAt ? Date.parse(activeRun.startedAt) : 0) || state.startedAtMs || Date.now();
       state.finishedAtMs = null;
@@ -288,6 +342,27 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
       state.totalExpected = Number(activeRun.totalExpected || state.totalExpected || 0);
       state.currentPage = Number(activeRun.currentPage || state.currentPage || 0);
       state.totalPages = Number(activeRun.totalPages || state.totalPages || 0);
+      writePersistedUiState();
+      ensurePolling();
+      notify();
+      return;
+    }
+
+    if (isServerPaused && (state.isSyncing || state.lifecycleState === 'PAUSED' || activeRun)) {
+      if (finishDismissTimer) { clearTimeout(finishDismissTimer); finishDismissTimer = null; }
+      state.isSyncing = false;
+      state.requestId = '';
+      state.lifecycleState = 'PAUSED';
+      state.backendPhase = 'paused';
+      state.stageOrder = 2;
+      if (activeRun) {
+        state.runId = activeRun.runId || state.runId;
+        state.fetchedCount = Number(activeRun.fetchedCount || state.fetchedCount || 0);
+        state.processedCount = Number(activeRun.processedCount || state.processedCount || 0);
+        state.totalExpected = Number(activeRun.totalExpected || state.totalExpected || 0);
+        state.currentPage = Number(activeRun.currentPage || state.currentPage || 0);
+        state.totalPages = Number(activeRun.totalPages || state.totalPages || 0);
+      }
       writePersistedUiState();
       ensurePolling();
       notify();
@@ -329,7 +404,7 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   function handleSyncProgressEvent(ev) {
     var d = (ev && ev.detail) || {};
     var act = String(d.action || '').trim();
-    var isBookingsSync = act === 'pullReservations' || act === 'syncRentalGate' || act === 'retryFailedSyncRecords';
+    var isBookingsSync = act === 'pullReservations' || act === 'syncRentalGate' || act === 'retryFailedSyncRecords' || act === 'resumeCurrentSync';
     if (!isBookingsSync && act) return;
 
     if (d.phase === 'start') {
@@ -341,20 +416,23 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
       state.isSyncing = true;
       state.isCollapsed = keepCollapsed;
       state.lifecycleState = 'CONNECTING';
-      state.backendPhase = 'connecting';
+      state.canonicalStatus = 'Initializing';
+      state.backendPhase = 'initializing';
       state.stageOrder = 0;
       state.startedAtMs = typeof d.timestamp === 'number' ? d.timestamp : Date.now();
       state.finishedAtMs = null;
       state.errorMessage = '';
-      state.fetchedCount = 0;
-      state.processedCount = 0;
-      state.savedCount = 0;
-      state.importedCount = 0;
-      state.updatedCount = 0;
-      state.extensionsCount = 0;
-      state.skippedCount = 0;
-      state.failedCount = 0;
-      state.missingCount = 0;
+      if (act !== 'resumeCurrentSync') {
+        state.fetchedCount = 0;
+        state.processedCount = 0;
+        state.savedCount = 0;
+        state.importedCount = 0;
+        state.updatedCount = 0;
+        state.extensionsCount = 0;
+        state.skippedCount = 0;
+        state.failedCount = 0;
+        state.missingCount = 0;
+      }
       writePersistedUiState();
       ensurePolling();
       notify();
@@ -364,6 +442,31 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
       state.isSyncing = false;
       state.requestId = '';
       state.finishedAtMs = Date.now();
+      if (resultData && resultData.paused === true) {
+        state.lifecycleState = 'PAUSED';
+        state.backendPhase = 'paused';
+        state.stageOrder = 2;
+        state.runId = resultData.runId || state.runId;
+        state.fetchedCount = Number(resultData.fetchedCount || state.fetchedCount || 0);
+        state.importedCount = Number(resultData.importedCount || state.importedCount || 0);
+        state.updatedCount = Number(resultData.updatedCount || state.updatedCount || 0);
+        state.savedCount = Number(resultData.savedOrUpdatedCount || state.savedCount || 0);
+        state.totalExpected = Number(resultData.totalInSource || state.totalExpected || 0);
+        state.summaryTextAr = 'تم إيقاف المزامنة مؤقتاً مع حفظ نقطة الاستئناف.';
+        state.summaryTextEn = 'Sync paused safely with resume checkpoint saved.';
+        writePersistedUiState();
+        ensurePolling();
+        notify();
+        return;
+      }
+      if (resultData && resultData.cancelled === true) {
+        state.lifecycleState = 'STOPPED';
+        state.backendPhase = 'cancelled';
+        clearPersistedUiState();
+        ensurePolling();
+        notify();
+        return;
+      }
       if (!ok) {
         state.lifecycleState = 'FAILED';
         state.backendPhase = 'failed';
@@ -395,7 +498,6 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
             ? ('Sync completed with gaps: +' + state.importedCount + ' new, ~' + state.updatedCount + ' updated, ' + (state.failedCount + state.missingCount) + ' incomplete')
             : ('Sync verified: ' + state.importedCount + ' new, ' + state.updatedCount + ' updated, ' + state.extensionsCount + ' extensions');
         }
-        // Keep visible briefly if user wasn't collapsed so they see 7/7 verified completion, unless collapsed
         if (state.isCollapsed) {
           state.lifecycleState = 'IDLE';
         } else {
@@ -433,6 +535,34 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
     notify();
   }
 
+  async function pauseRunningSync() {
+    if (!root.RGApi || typeof root.RGApi.callApi !== 'function') return;
+    state.isSyncing = false;
+    state.lifecycleState = 'PAUSED';
+    state.backendPhase = 'paused';
+    writePersistedUiState();
+    notify();
+    try {
+      await root.RGApi.callApi('pauseCurrentSync', { _spamChecked: true, silentRefresh: true });
+    } catch (_e) {}
+  }
+
+  async function resumePausedSync() {
+    if (!root.RGApi || typeof root.RGApi.callApi !== 'function') return;
+    state.isCollapsed = false;
+    state.lifecycleState = 'CONNECTING';
+    state.backendPhase = 'connecting';
+    state.isSyncing = true;
+    writePersistedUiState();
+    ensurePolling();
+    notify();
+    try {
+      return await root.RGApi.callApi('resumeCurrentSync', {});
+    } catch (_e) {
+      return null;
+    }
+  }
+
   async function stopRunningSync() {
     if (!root.RGApi || typeof root.RGApi.callApi !== 'function') return;
     state.lifecycleState = 'STOPPING';
@@ -444,7 +574,7 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   }
 
   function shouldInterceptPullClick() {
-    var active = state.isSyncing || isActiveLifecycle(state.lifecycleState);
+    var active = state.isSyncing || isActiveLifecycle(state.lifecycleState) || state.lifecycleState === 'PAUSED';
     if (active) {
       expand();
       return true;
@@ -463,7 +593,19 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
 
   function restoreAfterReload() {
     var persisted = readPersistedUiState();
-    if (persisted && persisted.isSyncing && Date.now() - Number(persisted.updatedAtMs || 0) < 300000) {
+    if (persisted && persisted.lifecycleState === 'PAUSED' && Date.now() - Number(persisted.updatedAtMs || 0) < 3600000) {
+      state.runId = persisted.runId || '';
+      state.action = persisted.action || 'pullReservations';
+      state.isCollapsed = Boolean(persisted.isCollapsed);
+      state.startedAtMs = Number(persisted.startedAtMs || Date.now());
+      state.fetchedCount = Number(persisted.fetchedCount || 0);
+      state.totalExpected = Number(persisted.totalExpected || 0);
+      state.isSyncing = false;
+      state.lifecycleState = 'PAUSED';
+      state.stageOrder = 2;
+      notify();
+      setTimeout(pollServerSyncStatus, 250);
+    } else if (persisted && persisted.isSyncing && Date.now() - Number(persisted.updatedAtMs || 0) < 300000) {
       state.runId = persisted.runId || '';
       state.action = persisted.action || 'pullReservations';
       state.isCollapsed = Boolean(persisted.isCollapsed);
@@ -483,9 +625,14 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
     document.addEventListener('rg:deltasync', function (ev) {
       var d = (ev && ev.detail) || {};
       if (d.syncWorkerState) {
-        applyServerSyncPayload({ worker: d.syncWorkerState, isSyncing: d.syncWorkerState.isSyncing, activeRun: d.syncWorkerState.activeRun || null });
+        applyServerSyncPayload({
+          worker: d.syncWorkerState,
+          workerStatus: d.syncWorkerState.status,
+          isSyncing: d.syncWorkerState.isSyncing,
+          activeRun: d.syncWorkerState.activeRun || null
+        });
       }
-      if (d.action === 'syncWorkerStarted' || d.action === 'syncWorkerCompleted' || d.action === 'syncWorkerError' || d.action === 'syncWorkerCancelled') {
+      if (d.action === 'syncWorkerStarted' || d.action === 'syncWorkerCompleted' || d.action === 'syncWorkerError' || d.action === 'syncWorkerCancelled' || d.action === 'syncWorkerPaused' || d.action === 'syncWorkerResumed') {
         void pollServerSyncStatus();
       }
     });
@@ -513,6 +660,8 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
     collapse: collapse,
     expand: expand,
     closeFinished: closeFinished,
+    pauseRunningSync: pauseRunningSync,
+    resumePausedSync: resumePausedSync,
     stopRunningSync: stopRunningSync,
     shouldInterceptPullClick: shouldInterceptPullClick,
     applyServerSyncPayload: applyServerSyncPayload,

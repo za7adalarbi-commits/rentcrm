@@ -81,6 +81,7 @@ MIT License, Copyright (c) _2944 (Матвій Овчинніков)
     else if (sizeHint === 'lg' || btn.classList.contains('auth-submit-btn')) sizeCls = 'rg-uiv-send-lg';
 
     btn.classList.add('rg-uiv-send-btn', sizeCls);
+    btn.setAttribute('data-single-spinner', 'true');
     renderButtonInner(btn, 'idle', rawText);
     return btn;
   }
@@ -103,7 +104,11 @@ MIT License, Copyright (c) _2944 (Матвій Овчинніков)
     }
 
     btn.dataset.uivState = state;
-    btn.setAttribute('aria-busy', state === 'loading' ? 'true' : 'false');
+    if (state === 'loading') {
+      btn.setAttribute('aria-busy', 'true');
+    } else {
+      btn.removeAttribute('aria-busy');
+    }
     btn.innerHTML =
       '<span class="rg-uiv-send-outline" aria-hidden="true"></span>' +
       '<span class="rg-uiv-send-wave" aria-hidden="true"></span>' +
@@ -125,8 +130,10 @@ MIT License, Copyright (c) _2944 (Матвій Овчинніков)
     if (btn.dataset.rgUivEnhanced !== '1') {
       if (nextState === 'loading') {
         btn.disabled = true;
+        btn.setAttribute('aria-busy', 'true');
       } else {
         btn.disabled = false;
+        btn.removeAttribute('aria-busy');
       }
       return;
     }
@@ -148,7 +155,7 @@ MIT License, Copyright (c) _2944 (Матвій Овчинніков)
       renderButtonInner(btn, 'error', customLabel);
     } else {
       btn.disabled = false;
-      renderButtonInner(btn, 'idle', btn.dataset.rgOrigLabel);
+      renderButtonInner(btn, 'idle', customLabel || btn.dataset.rgOrigLabel);
     }
   }
 

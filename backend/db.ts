@@ -135,10 +135,21 @@ export function isIdempotentReadSql(sql: string): boolean {
   return true;
 }
 
+export function isPoolExhaustionError(err: unknown): boolean {
+  const e = err as any;
+  const code = String(e?.code || '').trim().toUpperCase();
+  const msg = String(e?.message || err || '');
+  if (code === '53300') return true;
+  return /max_client_conn|too many clients|sorry, too many clients already|remaining connection slots|timeout exceeded when trying to connect/i.test(
+    msg
+  );
+}
+
 export function isTransientPgError(err: unknown): boolean {
   const e = err as any;
   const code = String(e?.code || '').trim().toUpperCase();
   const msg = String(e?.message || err || '');
+  if (isPoolExhaustionError(err)) return true;
   if (
     code === 'ECONNRESET' ||
     code === 'ETIMEDOUT' ||
@@ -151,12 +162,11 @@ export function isTransientPgError(err: unknown): boolean {
     code === '57P01' ||
     code === '57P02' ||
     code === '57P03' ||
-    code === '40001' ||
-    code === '53300'
+    code === '40001'
   ) {
     return true;
   }
-  return /max_client_conn|too many clients|Connection terminated unexpectedly|Client has encountered a connection error|timeout exceeded when trying to connect|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up/i.test(
+  return /Connection terminated unexpectedly|Client has encountered a connection error|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up/i.test(
     msg
   );
 }
@@ -968,6 +978,41 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
   };
 }
 
+const activeTxClients = new WeakSet<object>();
+const nonTxClients = new WeakSet<object>();
+
+export function markActiveTxClient(client: DbClient | null | undefined): void {
+  if (client && typeof client === 'object') {
+    activeTxClients.add(client);
+  }
+}
+
+export function unmarkActiveTxClient(client: DbClient | null | undefined): void {
+  if (client && typeof client === 'object') {
+    activeTxClients.delete(client);
+  }
+}
+
+export function isActiveTxClient(client: DbClient | null | undefined): boolean {
+  if (!client || typeof client !== 'object') return false;
+  return activeTxClients.has(client);
+}
+
+export function markNonTxClient(client: DbClient | DbExecutor | null | undefined): void {
+  if (client && typeof client === 'object') {
+    nonTxClients.add(client);
+  }
+}
+
+function isKnownNonTxClient(client: DbClient | null | undefined): boolean {
+  if (!client || typeof client !== 'object') return false;
+  if (activeTxClients.has(client)) return false;
+  if (nonTxClients.has(client)) return true;
+  if (typeof (client as any).withTransaction === 'function') return true;
+  if (typeof (client as any).connect === 'function') return true;
+  return false;
+}
+
 function isSavepointControlSql(text: string): boolean {
   return /^\s*(SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT|ROLLBACK|COMMIT)\b/i.test(String(text || ''));
 }
@@ -978,6 +1023,17 @@ export async function runWithSavepoint<T>(
   fn: () => Promise<T>,
   fallback?: T
 ): Promise<T> {
+  if (isKnownNonTxClient(client)) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (arguments.length >= 4) {
+        return fallback as T;
+      }
+      throw err;
+    }
+  }
+
   const safeSp = `sp_${String(label || 'step').replace(/[^a-zA-Z0-9_]/g, '_')}`;
   let hasSavepoint = false;
   try {
@@ -1034,7 +1090,8 @@ function createExecutorFromPoolResolver(
           if (telemetryState) {
             telemetryState.retriedQueriesCount += 1;
           }
-          const delayMs = 70 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 40);
+          const baseDelay = isPoolExhaustionError(err) ? 120 : 70;
+          const delayMs = baseDelay * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 50);
           await new Promise((r) => setTimeout(r, delayMs));
           continue;
         }
@@ -1043,7 +1100,7 @@ function createExecutorFromPoolResolver(
     }
   };
 
-  return {
+  const execObj: DbExecutor = {
     async query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
       const pool = resolvePool();
       const sem = telemetryState ? getPoolQuerySemaphore(telemetryState) : localSem!;
@@ -1096,20 +1153,42 @@ function createExecutorFromPoolResolver(
       }
       try {
         return await sem.run(async () => {
+          let activePool = pool;
           let client: pg.PoolClient;
-          try {
-            client = await pool.connect();
-          } catch (connErr: any) {
-            if (telemetryState) {
-              telemetryState.failedRequests += 1;
-              telemetryState.transactionFailures += 1;
-              recordPgPoolError(telemetryState, connErr, 'connect');
+          let connectAttempt = 0;
+          const maxConnectRetries = 2;
+          while (true) {
+            try {
+              client = await activePool.connect();
+              break;
+            } catch (connErr: any) {
               const code = String(connErr?.code || '').toUpperCase();
-              if (FATAL_PG_RECOVERY_CODES.has(code)) {
-                recycleStaleSingletonPool(telemetryState, pool);
+              const isFatal = FATAL_PG_RECOVERY_CODES.has(code);
+              const canRetryConnect = connectAttempt < maxConnectRetries && (isPoolExhaustionError(connErr) || isFatal);
+              if (telemetryState) {
+                recordPgPoolError(telemetryState, connErr, 'connect');
+                if (isFatal) {
+                  recycleStaleSingletonPool(telemetryState, activePool);
+                }
               }
+              if (canRetryConnect) {
+                connectAttempt += 1;
+                if (telemetryState) {
+                  telemetryState.retriedQueriesCount += 1;
+                }
+                const backoffMs = 110 * Math.pow(2, connectAttempt - 1) + Math.floor(Math.random() * 60);
+                await new Promise((r) => setTimeout(r, backoffMs));
+                if (isFatal) {
+                  try { activePool = resolvePool(); } catch {}
+                }
+                continue;
+              }
+              if (telemetryState) {
+                telemetryState.failedRequests += 1;
+                telemetryState.transactionFailures += 1;
+              }
+              throw connErr;
             }
-            throw connErr;
           }
           if (telemetryState) {
             telemetryState.activeTransactions += 1;
@@ -1160,13 +1239,18 @@ function createExecutorFromPoolResolver(
                 }
               }
             };
-            const out = await fn(txClient);
-            if (txAborted) {
-              throw new Error('TRANSACTION_ABORTED: المعاملة في حالة فشل ويجب التراجع عنها (ROLLBACK) بدلاً من الحفظ (COMMIT).');
+            markActiveTxClient(txClient);
+            try {
+              const out = await fn(txClient);
+              if (txAborted) {
+                throw new Error('TRANSACTION_ABORTED: المعاملة في حالة فشل ويجب التراجع عنها (ROLLBACK) بدلاً من الحفظ (COMMIT).');
+              }
+              await client.query('COMMIT');
+              inTx = false;
+              return out;
+            } finally {
+              unmarkActiveTxClient(txClient);
             }
-            await client.query('COMMIT');
-            inTx = false;
-            return out;
           } catch (err) {
             if (telemetryState) {
               telemetryState.transactionFailures += 1;
@@ -1196,6 +1280,8 @@ function createExecutorFromPoolResolver(
       }
     }
   };
+  markNonTxClient(execObj);
+  return execObj;
 }
 
 export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
@@ -1216,23 +1302,28 @@ export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
 
 export function ensureDbExecutor(executor: DbClient | DbExecutor | null | undefined): DbExecutor {
   if (executor && typeof (executor as DbExecutor).withTransaction === 'function') {
+    markNonTxClient(executor as DbExecutor);
     return executor as DbExecutor;
   }
   if (executor && typeof executor.query === 'function') {
     // Wrap a plain DbClient without .withTransaction cleanly so callers never crash with "is not a function"
     if (isDatabaseConfigured()) {
       const poolExec = createPgExecutor();
-      return {
+      const wrapped: DbExecutor = {
         query: executor.query.bind(executor),
         withTransaction: poolExec.withTransaction.bind(poolExec)
       };
+      markNonTxClient(wrapped);
+      return wrapped;
     }
-    return {
+    const wrapped: DbExecutor = {
       query: executor.query.bind(executor),
       async withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T> {
         return fn(executor);
       }
     };
+    markNonTxClient(wrapped);
+    return wrapped;
   }
   return createPgExecutor();
 }
@@ -1797,7 +1888,10 @@ const INCREMENTAL_EXISTING_DB_MIGRATIONS: string[] = [
   );`,
   `CREATE INDEX IF NOT EXISTS idx_api_request_logs_created ON api_request_logs (created_at DESC);`,
   `CREATE INDEX IF NOT EXISTS idx_api_request_logs_status_created ON api_request_logs (status_code, created_at DESC);`,
-  `CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC);`
+  `CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_reservations_last_sync_at ON reservations (last_sync_at DESC) WHERE deleted_at IS NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_reservations_number_active ON reservations (reservation_number) WHERE deleted_at IS NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_sync_checkpoints_updated ON sync_checkpoints (updated_at DESC);`
 ];
 
 export async function ensureNotificationsSchemaAndIndexes(executor: DbClient): Promise<{

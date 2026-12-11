@@ -462,18 +462,22 @@
       var activeRun = s.activeRun || null;
       var lastSync = s.lastSync || null;
       var syncRunId = s.currentRunId || (activeRun && activeRun.runId) || (lastSync && lastSync.runId) || '-';
+      var syncLifecycle = s.lifecycleStatus || ((s.worker && s.worker.lifecycleStatus) || '') || (s.isSyncing ? 'Running' : 'Idle');
+      var syncMode = s.syncMode || (activeRun && activeRun.mode) || 'hybrid';
+      var syncBatchInfo = 'B#' + Number(s.batchNumber || (activeRun && activeRun.batchNumber) || 0) + ' (' + Number(s.batchSize || (activeRun && activeRun.batchSize) || 500) + ')';
       return '<div class="rg-dev-cc-toolbar">' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
             '<button type="button" class="btn btn-sm btn-primary" id="dev-cc-sync-pull">' + (state.busyAction === 'syncRentalGate' ? (isEn ? 'Syncing...' : 'جاري السحب...') : (isEn ? 'Manual Sync Now' : 'تشغيل سحب يدوي الآن')) + '</button>' +
+            '<button type="button" class="btn btn-sm" id="dev-cc-sync-reconcile">' + (state.busyAction === 'reconcileSync' ? (isEn ? 'Reconciling...' : 'جارٍ المطابقة...') : (isEn ? 'Reconcile Now' : 'فحص ومطابقة')) + '</button>' +
             '<button type="button" class="btn btn-sm" id="dev-cc-sync-pause">' + (isEn ? 'Pause AutoSync' : 'إيقاف التلقائي مؤقتاً') + '</button>' +
             '<button type="button" class="btn btn-sm" id="dev-cc-sync-resume">' + (isEn ? 'Resume AutoSync' : 'استئناف التلقائي') + '</button>' +
             '<button type="button" class="btn btn-sm btn-danger" id="dev-cc-sync-stop">' + (isEn ? 'Stop Running Sync' : 'إيقاف السحب الحالي') + '</button>' +
           '</div>' +
-          '<span class="status-tag ' + statusTagClass(s.workerStatus) + '">' + (isEn ? 'Worker: ' : 'الحالة: ') + esc(String(s.workerStatus || 'stopped').toUpperCase()) + '</span>' +
+          '<span class="status-tag ' + statusTagClass(s.workerStatus) + '">' + (isEn ? 'State: ' : 'الحالة: ') + esc(syncLifecycle) + '</span>' +
         '</div>' +
         '<div class="rg-dev-cc-grid">' +
-          '<div class="rg-dev-cc-card"><span class="rg-dev-cc-k">' + (isEn ? 'Checkpoint State' : 'نقطة الاستئناف (Checkpoint)') + '</span><div class="rg-dev-cc-v">' + esc(String(cp.last_status || s.lastCheckpointStatus || 'idle').toUpperCase()) + '</div><span class="rg-dev-cc-sub">' + (isEn ? 'Run: ' : 'التشغيل: ') + esc(syncRunId) + ' · ' + esc(fmtDateTime(cp.last_success_at || s.lastSuccessAt, ctx)) + '</span></div>' +
-          '<div class="rg-dev-cc-card"><span class="rg-dev-cc-k">' + (isEn ? 'Last / Active Run' : 'آخر / تشغيل حالي') + '</span><div class="rg-dev-cc-v">' + esc((activeRun && activeRun.phase) || (lastSync && lastSync.status) || 'idle') + '</div><span class="rg-dev-cc-sub">' + (lastSync ? ('+' + Number(lastSync.importedCount || 0) + ' · ~' + Number(lastSync.updatedCount || 0) + ' · ' + (isEn ? 'Skipped: ' : 'متجاهل: ') + Number(s.skippedCount || 0) + ' · ' + (isEn ? 'Dup: ' : 'مكرر: ') + Number(s.duplicateSourceRowsSkipped || 0)) : '-') + '</span></div>' +
+          '<div class="rg-dev-cc-card"><span class="rg-dev-cc-k">' + (isEn ? 'Checkpoint & Mode' : 'نقطة الاستئناف والنمط') + '</span><div class="rg-dev-cc-v">' + esc(String(cp.last_status || s.lastCheckpointStatus || 'idle').toUpperCase()) + ' · ' + esc(syncMode) + '</div><span class="rg-dev-cc-sub">' + (isEn ? 'Run: ' : 'التشغيل: ') + esc(syncRunId) + ' · ' + esc(syncBatchInfo) + '</span></div>' +
+          '<div class="rg-dev-cc-card"><span class="rg-dev-cc-k">' + (isEn ? 'Last / Active Run' : 'آخر / تشغيل حالي') + '</span><div class="rg-dev-cc-v">' + esc((activeRun && activeRun.phase) || (lastSync && lastSync.status) || 'idle') + '</div><span class="rg-sync-sub rg-dev-cc-sub">' + (lastSync ? ('+' + Number(lastSync.importedCount || 0) + ' · ~' + Number(lastSync.updatedCount || 0) + ' · ' + (isEn ? 'Skipped: ' : 'متجاهل: ') + Number(s.skippedCount || 0) + ' · ' + (isEn ? 'Dup: ' : 'مكرر: ') + Number(s.duplicateSourceRowsSkipped || 0)) : '-') + '</span></div>' +
           '<div class="rg-dev-cc-card"><span class="rg-dev-cc-k">' + (isEn ? 'Sheets Outbox Queue' : 'طابور Google Sheets Outbox') + '</span><div class="rg-dev-cc-v tabular-nums">P:' + Number(ob.pending || 0) + ' R:' + Number(ob.retry || 0) + ' DL:' + Number(ob.deadLetter || 0) + '</div><span class="rg-dev-cc-sub">' + (isEn ? 'Completed: ' : 'مكتمل: ') + Number(ob.completed || 0) + ' · ' + (isEn ? 'Stale Locked: ' : 'أقفال عالقة: ') + Number(ob.staleLocked || 0) + '</span></div>' +
           '<div class="rg-dev-cc-card"><span class="rg-dev-cc-k">' + (isEn ? 'Consecutive Errors & Missing' : 'الأخطاء والمفقودات') + '</span><div class="rg-dev-cc-v tabular-nums">' + Number(s.consecutiveErrors || 0) + ' / ' + Number(s.missingLocalCount || 0) + '</div><span class="rg-dev-cc-sub">' + esc(redactDisplayText(s.lastError || (s.lockState && s.lockState.locked ? ('Locked by ' + s.lockState.holder) : (isEn ? 'No active lock' : 'لا يوجد قفل متعارض')))) + '</span></div>' +
         '</div>' +
@@ -699,6 +703,7 @@
       if (reqRefresh) reqRefresh.addEventListener('click', refreshRequestsOnly);
 
       var syncPullBtn = document.getElementById('dev-cc-sync-pull');
+      var syncReconcileBtn = document.getElementById('dev-cc-sync-reconcile');
       var syncPauseBtn = document.getElementById('dev-cc-sync-pause');
       var syncResumeBtn = document.getElementById('dev-cc-sync-resume');
       var syncStopBtn = document.getElementById('dev-cc-sync-stop');
@@ -708,6 +713,7 @@
         }
         syncPullBtn.addEventListener('click', function () { executeSyncControl('syncRentalGate'); });
       }
+      if (syncReconcileBtn) syncReconcileBtn.addEventListener('click', function () { executeSyncControl('reconcileSync'); });
       if (syncPauseBtn) syncPauseBtn.addEventListener('click', function () { executeSyncControl('pauseAutoSync'); });
       if (syncResumeBtn) syncResumeBtn.addEventListener('click', function () { executeSyncControl('resumeAutoSync'); });
       if (syncStopBtn) syncStopBtn.addEventListener('click', function () { executeSyncControl('stopCurrentSync'); });

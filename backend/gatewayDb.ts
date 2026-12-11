@@ -7,7 +7,15 @@ import {
   type GatewayRealtimeEventRecord,
   type GatewayTxBeginResponse
 } from './gatewayProtocol.js';
-import type { DbClient, DbExecutor, QueryResult, QueryResultRow } from './db.js';
+import {
+  markActiveTxClient,
+  markNonTxClient,
+  unmarkActiveTxClient,
+  type DbClient,
+  type DbExecutor,
+  type QueryResult,
+  type QueryResultRow
+} from './db.js';
 
 export interface GatewayConfig {
   url: string;
@@ -232,7 +240,7 @@ async function callGatewayJson<T = any>(
 }
 
 export function createGatewayExecutor(): DbExecutor & { __isGatewayExecutor: true } {
-  return {
+  const exec: DbExecutor & { __isGatewayExecutor: true } = {
     __isGatewayExecutor: true,
 
     async query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
@@ -297,6 +305,7 @@ export function createGatewayExecutor(): DbExecutor & { __isGatewayExecutor: tru
         }
       };
 
+      markActiveTxClient(txClient);
       try {
         const out = await fn(txClient);
         if (txAborted) {
@@ -311,9 +320,13 @@ export function createGatewayExecutor(): DbExecutor & { __isGatewayExecutor: tru
           inTx = false;
         }
         throw err;
+      } finally {
+        unmarkActiveTxClient(txClient);
       }
     }
   };
+  markNonTxClient(exec);
+  return exec;
 }
 
 export async function ensureGatewaySchema(): Promise<void> {

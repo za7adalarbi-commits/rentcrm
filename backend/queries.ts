@@ -45,9 +45,13 @@ import {
 } from './setupService.js';
 import {
   DEFAULT_AUTO_SYNC_SECONDS,
+  DEFAULT_SYNC_BATCH_SIZE,
+  DEFAULT_SYNC_OVERLAP_MINUTES,
+  DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES,
   computeNextScheduledRunAt,
   deriveWorkerStatus,
   normalizeAutoSyncConfig,
+  toCanonicalSyncLifecycleState,
   validateAutoSyncSettingsInput
 } from './autoSyncLogic.js';
 import {
@@ -67,7 +71,10 @@ import {
   mapReservationRowToClient,
   pullFromRentalGateDirect,
   readWorkerStateRow,
+  reconcileSyncWithSource,
+  requestPauseCurrentSync,
   requestStopCurrentSync,
+  resumeCurrentSync,
   retryFailedSyncRecords,
   sanitizeExcludedStatusesList,
   triggerGasIncrementalSyncAction,
@@ -438,60 +445,64 @@ export async function logActivity(
   const safeChanges = Array.isArray(changes) ? changes : [];
   const safeSource = str(operationSource || 'ui').slice(0, 48) || 'ui';
 
-  const primaryOk = await runWithSavepoint(
-    client,
-    'activity_log_primary',
-    async () => {
-      await client.query(
-        `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, changes, operation_source, log_date, log_time, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::timestamptz)`,
-        [
-          generateId('ACT'),
-          actor.id || 'SYSTEM',
-          actor.name || 'النظام',
-          actor.role || 'system',
-          actionType,
-          entityType,
-          entityId,
-          details,
-          JSON.stringify(safeChanges),
-          safeSource,
-          riyadhNow.date,
-          riyadhNow.time,
-          nowIso
-        ]
-      );
-      return true;
-    },
-    false
-  );
+  try {
+    const primaryOk = await runWithSavepoint(
+      client,
+      'activity_log_primary',
+      async () => {
+        await client.query(
+          `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, changes, operation_source, log_date, log_time, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::timestamptz)`,
+          [
+            generateId('ACT'),
+            actor.id || 'SYSTEM',
+            actor.name || 'النظام',
+            actor.role || 'system',
+            actionType,
+            entityType,
+            entityId,
+            details,
+            JSON.stringify(safeChanges),
+            safeSource,
+            riyadhNow.date,
+            riyadhNow.time,
+            nowIso
+          ]
+        );
+        return true;
+      },
+      false
+    );
 
-  if (primaryOk) return;
+    if (primaryOk) return;
 
-  await runWithSavepoint(
-    client,
-    'activity_log_fallback',
-    async () => {
-      await client.query(
-        `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, log_date, log_time, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::timestamptz)`,
-        [
-          generateId('ACT'),
-          actor.id || 'SYSTEM',
-          actor.name || 'النظام',
-          actor.role || 'system',
-          actionType,
-          entityType,
-          entityId,
-          details,
-          riyadhNow.date,
-          riyadhNow.time,
-          nowIso
-        ]
-      );
-    },
-    undefined
-  );
+    await runWithSavepoint(
+      client,
+      'activity_log_fallback',
+      async () => {
+        await client.query(
+          `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, log_date, log_time, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::timestamptz)`,
+          [
+            generateId('ACT'),
+            actor.id || 'SYSTEM',
+            actor.name || 'النظام',
+            actor.role || 'system',
+            actionType,
+            entityType,
+            entityId,
+            details,
+            riyadhNow.date,
+            riyadhNow.time,
+            nowIso
+          ]
+        );
+      },
+      undefined
+    );
+  } catch {
+    // Non-fatal: secondary audit logging must never fail or abort primary mutations
+  }
 }
 
 function buildNotificationEventKey(parts: unknown[]): string {
@@ -2619,10 +2630,10 @@ export async function moveFollowUpCard(
     const effectiveCardType = requestedCardType || str(resObj.cardType);
 
     const effectiveOrdered = orderedIds.length > 0 ? orderedIds : [resObj.id];
-    const reorderPositions = crmCore.computeReorderPositions
-      ? crmCore.computeReorderPositions(effectiveOrdered, 100)
-      : effectiveOrdered.map((id: string, i: number) => ({ reservationId: id, sortOrder: (i + 1) * 100 }));
-    const movedPosEntry = reorderPositions.find((p: any) => str(p.reservationId) === resObj.id);
+    const reorderPositions: Array<{ reservationId: string; sortOrder: number }> = effectiveOrdered.map(
+      (id: string, i: number) => ({ reservationId: id, sortOrder: (i + 1) * 100 })
+    );
+    const movedPosEntry = reorderPositions.find((p) => str(p.reservationId) === resObj.id);
     const nextKanbanPos = movedPosEntry ? Number(movedPosEntry.sortOrder) : Math.max(0, Number(payload.targetIndex || 0) * 100 + 100);
 
     let nextHistory = resObj.statusHistory || [];
@@ -2646,15 +2657,24 @@ export async function moveFollowUpCard(
         followUpTime: riyadh.time,
         createdAt: nowIso
       };
-      await tx.query(
-        `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, card_type, sort_order, follow_up_date, follow_up_time, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::timestamptz)`,
-        [
-          fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName,
-          fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes,
-          effectiveCardType, nextKanbanPos, fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt
-        ]
-      ).catch(async () => {
+      const fuPrimaryOk = await runWithSavepoint(
+        tx,
+        'move_fu_insert_primary',
+        async () => {
+          await tx.query(
+            `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, card_type, sort_order, follow_up_date, follow_up_time, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::timestamptz)`,
+            [
+              fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName,
+              fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes,
+              effectiveCardType, nextKanbanPos, fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt
+            ]
+          );
+          return true;
+        },
+        false
+      );
+      if (!fuPrimaryOk) {
         await tx.query(
           `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz)`,
@@ -2664,7 +2684,7 @@ export async function moveFollowUpCard(
             fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt
           ]
         );
-      });
+      }
       nextHistory = crmCore.appendStatusStageEntry(nextHistory, {
         source: 'kanban_drag',
         previousStatus: prevStatus,
@@ -2703,46 +2723,68 @@ export async function moveFollowUpCard(
 
     const effectiveBucket = bucketKey || (crmCore.resolveFollowUpKanbanBucketKey ? crmCore.resolveFollowUpKanbanBucketKey({ internalStatus: nextStatus }) : 'other');
     for (const pos of reorderPositions) {
-      await tx.query(
-        `INSERT INTO followup_card_orders (employee_id, reservation_id, bucket_key, sort_order, card_type, updated_at)
-         VALUES ($1, $2, $3, $4, $5, NOW())
-         ON CONFLICT (employee_id, reservation_id) DO UPDATE SET
-           bucket_key = EXCLUDED.bucket_key,
-           sort_order = EXCLUDED.sort_order,
-           card_type = CASE WHEN EXCLUDED.card_type <> '' THEN EXCLUDED.card_type ELSE followup_card_orders.card_type END,
-           updated_at = NOW()`,
-        [session.user.id, str(pos.reservationId), effectiveBucket, num(pos.sortOrder, 100), str(pos.reservationId) === resObj.id ? effectiveCardType : '']
-      ).catch(() => undefined);
-    }
-
-    if (didStatusChange) {
-      await logActivity(
+      const cardIdVal = str(pos.reservationId);
+      if (!cardIdVal) continue;
+      await runWithSavepoint(
         tx,
-        session.user,
-        'تحريك بطاقة متابعة',
-        'Reservation',
-        resObj.reservationNumber,
-        `${prevStatus} → ${nextStatus}${note ? ` (${note})` : ''}`,
-        [{ field: 'internalStatus', label: 'حالة المتابعة', before: prevStatus || '-', after: nextStatus }],
-        'ui_kanban'
-      );
-    } else {
-      await logActivity(
-        tx,
-        session.user,
-        'إعادة ترتيب بطاقة متابعة',
-        'Reservation',
-        resObj.reservationNumber,
-        `ترتيب بطاقة #${resObj.reservationNumber} داخل عمود "${effectiveBucket}" (#${nextKanbanPos})`,
-        [],
-        'ui_kanban'
+        'move_fu_card_order',
+        async () => {
+          await tx.query(
+            `INSERT INTO followup_card_orders (employee_id, card_id, status_bucket, sort_order, card_type, updated_at)
+             VALUES ($1, $2, $3, $4, $5, NOW())
+             ON CONFLICT (employee_id, card_id) DO UPDATE SET
+               status_bucket = EXCLUDED.status_bucket,
+               sort_order = EXCLUDED.sort_order,
+               card_type = CASE WHEN EXCLUDED.card_type <> '' THEN EXCLUDED.card_type ELSE followup_card_orders.card_type END,
+               updated_at = NOW()`,
+            [session.user.id, cardIdVal, effectiveBucket, num(pos.sortOrder, 100), cardIdVal === resObj.id ? effectiveCardType : '']
+          );
+        },
+        undefined
       );
     }
 
-    const openProbRes = await tx.query<{ cnt: number }>(
-      `SELECT COUNT(*)::int AS cnt FROM problems WHERE reservation_id = $1 AND deleted_at IS NULL AND status NOT IN ('تم الحل', 'مغلقة')`,
-      [resObj.id]
-    ).catch(() => ({ rows: [] as Array<{ cnt: number }> }));
+    await runWithSavepoint(
+      tx,
+      'move_fu_log_activity',
+      async () => {
+        if (didStatusChange) {
+          await logActivity(
+            tx,
+            session.user,
+            'تحريك بطاقة متابعة',
+            'Reservation',
+            resObj.reservationNumber,
+            `${prevStatus} → ${nextStatus}${note ? ` (${note})` : ''}`,
+            [{ field: 'internalStatus', label: 'حالة المتابعة', before: prevStatus || '-', after: nextStatus }],
+            'ui_kanban'
+          );
+        } else {
+          await logActivity(
+            tx,
+            session.user,
+            'إعادة ترتيب بطاقة متابعة',
+            'Reservation',
+            resObj.reservationNumber,
+            `ترتيب بطاقة #${resObj.reservationNumber} داخل عمود "${effectiveBucket}" (#${nextKanbanPos})`,
+            [],
+            'ui_kanban'
+          );
+        }
+      },
+      undefined
+    );
+
+    const openProbRes = await runWithSavepoint(
+      tx,
+      'move_fu_open_problems',
+      () =>
+        tx.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt FROM problems WHERE reservation_id = $1 AND deleted_at IS NULL AND status NOT IN ('تم الحل', 'مغلقة')`,
+          [resObj.id]
+        ),
+      { rows: [] as Array<{ cnt: number }>, rowCount: 0 }
+    );
     const hasOpenProblem = Boolean(openProbRes.rows?.[0]?.cnt && openProbRes.rows[0].cnt > 0);
 
     const updatedRes: Record<string, any> = {
@@ -3777,10 +3819,10 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
     ),
     () => executor.query(`SELECT id, name, username, role, status FROM employees`),
     () => getSettingsMap(executor),
-    () => executor.query<{ reservation_id: string; bucket_key: string; sort_order: number; card_type: string }>(
-      `SELECT reservation_id, bucket_key, sort_order, card_type FROM followup_card_orders WHERE employee_id = $1`,
+    () => executor.query<{ card_id: string; status_bucket: string; sort_order: number; card_type: string }>(
+      `SELECT card_id, status_bucket, sort_order, card_type FROM followup_card_orders WHERE employee_id = $1`,
       [session.user.id]
-    ).catch(() => ({ rows: [] as Array<{ reservation_id: string; bucket_key: string; sort_order: number; card_type: string }> })),
+    ).catch(() => ({ rows: [] as Array<{ card_id: string; status_bucket: string; sort_order: number; card_type: string }> })),
     () => executor.query<{ reservation_id: string }>(
       `SELECT DISTINCT reservation_id FROM problems WHERE deleted_at IS NULL AND status NOT IN ('تم الحل', 'مغلقة') AND reservation_id <> ''`
     ).catch(() => ({ rows: [] as Array<{ reservation_id: string }> }))
@@ -3803,11 +3845,11 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
 
   const orderMap: Record<string, { sortOrder: number; bucketKey: string; cardType: string }> = {};
   for (const ord of orderRows.rows || []) {
-    const rid = str(ord.reservation_id);
+    const rid = str(ord.card_id || (ord as any).reservation_id);
     if (!rid) continue;
     orderMap[rid] = {
       sortOrder: num(ord.sort_order, 0),
-      bucketKey: str(ord.bucket_key),
+      bucketKey: str(ord.status_bucket || (ord as any).bucket_key),
       cardType: str(ord.card_type)
     };
   }
@@ -4928,10 +4970,16 @@ export async function disableEmployee(executor: DbExecutor, session: AuthSession
         `UPDATE employees SET status = $2, updated_at = $3::timestamptz WHERE id = $1`,
         [empId, targetStatus, nowIso]
       );
-      await tx.query(
-        `UPDATE users SET status = $2, updated_at = $3::timestamptz WHERE id = $1`,
-        [empId, targetStatus, nowIso]
-      ).catch(() => undefined);
+      await runWithSavepoint(
+        tx,
+        'disable_emp_users_mirror',
+        () =>
+          tx.query(
+            `UPDATE users SET status = $2, updated_at = $3::timestamptz WHERE id = $1`,
+            [empId, targetStatus, nowIso]
+          ),
+        undefined
+      );
 
       if (targetStatus !== 'active') {
         await revokeEmployeeSessions(tx, empId);
@@ -5437,6 +5485,10 @@ export async function getSettings(executor: DbExecutor, session: AuthSession) {
     auto_sync_interval_unit: syncCfg.unit,
     auto_sync_interval_hours: syncInterval.hours,
     auto_sync_interval_minutes: syncInterval.minutes,
+    sync_batch_size: Math.max(25, Number(map.sync_batch_size || DEFAULT_SYNC_BATCH_SIZE) || DEFAULT_SYNC_BATCH_SIZE),
+    sync_overlap_minutes: Math.max(0, Number(map.sync_overlap_minutes ?? DEFAULT_SYNC_OVERLAP_MINUTES)),
+    sync_request_delay_ms: Math.max(0, Number(map.sync_request_delay_ms ?? 0)),
+    sync_reconcile_interval_minutes: Math.max(5, Number(map.sync_reconcile_interval_minutes ?? DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES) || DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES),
     syncWorkerState,
     hasRgToken: Boolean(serverCfg.rgToken || serverCfg.gasWebAppUrl),
     hasDirectToken: Boolean(serverCfg.rgToken),
@@ -5489,7 +5541,11 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
     payload.auto_sync_interval_value !== undefined ||
     payload.auto_sync_interval_unit !== undefined ||
     payload.auto_sync_interval_hours !== undefined ||
-    payload.auto_sync_interval_minutes !== undefined
+    payload.auto_sync_interval_minutes !== undefined ||
+    payload.sync_batch_size !== undefined ||
+    payload.sync_overlap_minutes !== undefined ||
+    payload.sync_request_delay_ms !== undefined ||
+    payload.sync_reconcile_interval_minutes !== undefined
   );
   if (payload.stats_control_config !== undefined && session.user.role !== 'developer') {
     throw new Error('FORBIDDEN: التحكم في ظهور الموظفين بالإحصائيات متاح للمبرمج فقط.');
@@ -5594,6 +5650,22 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
     updates.push(['auto_sync_interval_unit', String(valRes.unit)]);
     updates.push(['auto_sync_interval_hours', String(valRes.legacyHours)]);
     updates.push(['auto_sync_interval_minutes', String(valRes.legacyMinutes)]);
+  }
+  if (payload.sync_batch_size !== undefined) {
+    const bs = Math.max(25, Math.min(2000, Math.round(num(payload.sync_batch_size, DEFAULT_SYNC_BATCH_SIZE))));
+    updates.push(['sync_batch_size', String(bs)]);
+  }
+  if (payload.sync_overlap_minutes !== undefined) {
+    const om = Math.max(0, Math.min(1440, Math.round(num(payload.sync_overlap_minutes, DEFAULT_SYNC_OVERLAP_MINUTES))));
+    updates.push(['sync_overlap_minutes', String(om)]);
+  }
+  if (payload.sync_request_delay_ms !== undefined) {
+    const dm = Math.max(0, Math.min(5000, Math.round(num(payload.sync_request_delay_ms, 0))));
+    updates.push(['sync_request_delay_ms', String(dm)]);
+  }
+  if (payload.sync_reconcile_interval_minutes !== undefined) {
+    const rm = Math.max(5, Math.min(1440, Math.round(num(payload.sync_reconcile_interval_minutes, DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES))));
+    updates.push(['sync_reconcile_interval_minutes', String(rm)]);
   }
 
   const settingDiffs = updates
@@ -6108,8 +6180,23 @@ function buildWorkerTelemetrySummary(
         }))
     : null;
 
+  const lifecycleStatus = toCanonicalSyncLifecycleState({
+    phase: activeRun?.phase,
+    workerStatus: str(workerRow?.status || status),
+    isSyncing,
+    pauseRequested: activeRun?.pauseRequested,
+    cancelRequested: activeRun?.cancelRequested,
+    lastStatus: str(latestLog?.status || ''),
+    lastError
+  });
+
   return {
     status,
+    lifecycleStatus,
+    syncMode: activeRun?.syncMode || str((latestLog as any)?.syncMode || ''),
+    batchSize: activeRun?.batchSize || 0,
+    batchNumber: activeRun?.batchNumber || 0,
+    skippedCount: activeRun?.skippedCount || 0,
     isSyncing,
     autoSyncEnabled: syncCfg.enabled,
     intervalSeconds: syncCfg.intervalSeconds,
@@ -6208,6 +6295,11 @@ export async function getSyncStatus(executor: DbExecutor, session: AuthSession) 
     autoSyncIntervalHours: syncInterval.hours,
     autoSyncIntervalMinutes: syncInterval.minutes,
     workerStatus: worker.status,
+    lifecycleStatus: worker.lifecycleStatus,
+    syncMode: worker.syncMode,
+    batchSize: worker.batchSize,
+    batchNumber: worker.batchNumber,
+    skippedCount: worker.skippedCount,
     isSyncing: worker.isSyncing,
     currentRunId: worker.currentRunId,
     lastSuccessfulRunId: worker.lastSuccessfulRunId,
@@ -6394,7 +6486,7 @@ export async function getReports(executor: DbExecutor, session: AuthSession, pay
       }
 
       const resRows = await executor.query(
-        `SELECT * FROM reservations r ${where} ORDER BY r.source_order ASC NULLS LAST LIMIT 2000`,
+        `SELECT ${RESERVATION_CLIENT_COLUMNS} FROM reservations r ${where} ORDER BY r.source_order ASC NULLS LAST LIMIT 2000`,
         params
       );
       return {
@@ -6453,8 +6545,14 @@ export async function pullOrSyncReservations(
 
   const serverCfg = await resolveServerConfig(executor);
   if (serverCfg.rgToken) {
+    const syncOpts: Record<string, any> = {};
+    if (payload?.syncMode) syncOpts.syncMode = str(payload.syncMode);
+    if (payload?.batchSize !== undefined) syncOpts.batchSize = payload.batchSize;
+    if (payload?.overlapMinutes !== undefined) syncOpts.overlapMinutes = payload.overlapMinutes;
+    if (payload?.requestDelayMs !== undefined) syncOpts.requestDelayMs = payload.requestDelayMs;
     const result = await pullFromRentalGateDirect(executor, session.user, {
       ...rangePayload,
+      ...syncOpts,
       triggerType: 'manual'
     });
     return {
@@ -8173,11 +8271,17 @@ async function enrichCustomerNoteRows(
   try {
     const [attRes, statuses] = await runBoundedPromises([
       () => noteIds.length > 0
-        ? client.query(
-            `SELECT * FROM customer_note_attachments WHERE note_id = ANY($1::text[]) AND deleted_at IS NULL ORDER BY created_at ASC`,
-            [noteIds]
-          ).catch(() => ({ rows: [] as any[] }))
-        : Promise.resolve({ rows: [] as any[] }),
+        ? runWithSavepoint(
+            client,
+            'load_note_attachments',
+            () =>
+              client.query(
+                `SELECT * FROM customer_note_attachments WHERE note_id = ANY($1::text[]) AND deleted_at IS NULL ORDER BY created_at ASC`,
+                [noteIds]
+              ),
+            { rows: [] as any[], rowCount: 0 }
+          )
+        : Promise.resolve({ rows: [] as any[], rowCount: 0 }),
       () => loadCustomerNoteStatusesList(client, false)
     ], 2);
     for (const a of attRes.rows || []) {
@@ -8216,7 +8320,12 @@ async function loadCustomerNotesConfigNormalized(client: DbClient): Promise<Reco
   const settings = isDbExecutorObj(client)
     ? await getSettingsMap(client).catch(() => ({} as Record<string, any>))
     : await (async () => {
-        const res = await client.query<{ value: string }>(`SELECT value FROM settings WHERE key = 'customer_notes_config' LIMIT 1`).catch(() => ({ rows: [] as any[] }));
+        const res = await runWithSavepoint(
+          client,
+          'load_customer_notes_cfg',
+          () => client.query<{ value: string }>(`SELECT value FROM settings WHERE key = 'customer_notes_config' LIMIT 1`),
+          { rows: [] as Array<{ value: string }>, rowCount: 0 }
+        );
         return { customer_notes_config: res.rows[0]?.value };
       })();
   return typeof crmCore.normalizeCustomerNotesConfig === 'function'
@@ -10412,17 +10521,23 @@ export async function pauseAutoSync(
       [session.user.name]
     );
     await ensureWorkerStateRow(tx);
-    await tx.query(
-      `UPDATE sync_worker_state
-       SET status = 'stopped',
-           auto_sync_enabled = FALSE,
-           next_run_at = NULL,
-           paused_by = $1,
-           paused_at = $2::timestamptz,
-           updated_at = NOW()
-       WHERE id = 'primary'`,
-      [session.user.name, nowIso]
-    ).catch(() => undefined);
+    await runWithSavepoint(
+      tx,
+      'pause_auto_sync_worker',
+      () =>
+        tx.query(
+          `UPDATE sync_worker_state
+           SET status = 'stopped',
+               auto_sync_enabled = FALSE,
+               next_run_at = NULL,
+               paused_by = $1,
+               paused_at = $2::timestamptz,
+               updated_at = NOW()
+           WHERE id = 'primary'`,
+          [session.user.name, nowIso]
+        ),
+      undefined
+    );
     await logActivity(tx, session.user, 'إيقاف المزامنة التلقائية مؤقتاً', 'Settings', 'auto_sync', `تم إيقاف الجدولة بواسطة ${session.user.name}`);
   });
   notifyAutoSyncConfigChanged();
@@ -10460,29 +10575,41 @@ export async function resumeAutoSync(
       [session.user.name]
     );
     await ensureWorkerStateRow(tx);
-    await tx.query(
-      `UPDATE sync_worker_state
-       SET status = 'running',
-           auto_sync_enabled = TRUE,
-           interval_seconds = $1::int,
-           interval_value = $2::int,
-           interval_unit = $3::text,
-           next_run_at = $4::timestamptz,
-           consecutive_errors = 0,
-           paused_by = '',
-           paused_at = NULL,
-           updated_at = NOW()
-       WHERE id = 'primary'`,
-      [cfg.intervalSeconds, cfg.value, cfg.unit, nextRunAt]
-    ).catch(() => undefined);
-    await tx.query(
-      `UPDATE sync_checkpoints
-       SET last_status = CASE WHEN last_status = 'auth_error' THEN 'idle' ELSE last_status END,
-           last_error = CASE WHEN last_status = 'auth_error' THEN '' ELSE last_error END,
-           meta = COALESCE(meta, '{}'::jsonb) - 'authBlocked' - 'authBlockedTokenHash' - 'authBlockedStatus' - 'authBlockedAt' - 'authBlockedMessage' - 'lastBlockedAttemptAt',
-           updated_at = NOW()
-       WHERE source = 'rental_gate_direct'`
-    ).catch(() => undefined);
+    await runWithSavepoint(
+      tx,
+      'resume_auto_sync_worker',
+      () =>
+        tx.query(
+          `UPDATE sync_worker_state
+           SET status = 'running',
+               auto_sync_enabled = TRUE,
+               interval_seconds = $1::int,
+               interval_value = $2::int,
+               interval_unit = $3::text,
+               next_run_at = $4::timestamptz,
+               consecutive_errors = 0,
+               paused_by = '',
+               paused_at = NULL,
+               updated_at = NOW()
+           WHERE id = 'primary'`,
+          [cfg.intervalSeconds, cfg.value, cfg.unit, nextRunAt]
+        ),
+      undefined
+    );
+    await runWithSavepoint(
+      tx,
+      'resume_auto_sync_ckpt',
+      () =>
+        tx.query(
+          `UPDATE sync_checkpoints
+           SET last_status = CASE WHEN last_status = 'auth_error' THEN 'idle' ELSE last_status END,
+               last_error = CASE WHEN last_status = 'auth_error' THEN '' ELSE last_error END,
+               meta = COALESCE(meta, '{}'::jsonb) - 'authBlocked' - 'authBlockedTokenHash' - 'authBlockedStatus' - 'authBlockedAt' - 'authBlockedMessage' - 'lastBlockedAttemptAt',
+               updated_at = NOW()
+           WHERE source = 'rental_gate_direct'`
+        ),
+      undefined
+    );
     await logActivity(tx, session.user, 'استئناف المزامنة التلقائية', 'Settings', 'auto_sync', `تم استئناف الجدولة كل ${cfg.intervalSeconds} ثانية بواسطة ${session.user.name}`);
   });
   notifyAutoSyncConfigChanged();
@@ -10507,6 +10634,41 @@ export async function stopCurrentSync(
     ...stopRes,
     status: await getSyncStatus(executor, session)
   };
+}
+
+export async function pauseCurrentSync(
+  executor: DbExecutor,
+  session: AuthSession
+) {
+  assertSyncControlPermission(session);
+  const pauseRes = await requestPauseCurrentSync(executor, { id: session.user.id, name: session.user.name });
+  invalidateScopes(executor, ['settings', 'sync']);
+  return {
+    ...pauseRes,
+    status: await getSyncStatus(executor, session)
+  };
+}
+
+export async function resumeCurrentSyncAction(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  assertSyncControlPermission(session);
+  const res = await resumeCurrentSync(executor, { id: session.user.id, name: session.user.name, role: session.user.role }, payload);
+  invalidateScopes(executor, ['reservations', 'extensions', 'followups', 'stats', 'sync']);
+  return res;
+}
+
+export async function reconcileSyncAction(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  assertSyncControlPermission(session);
+  const res = await reconcileSyncWithSource(executor, { id: session.user.id, name: session.user.name, role: session.user.role }, payload);
+  invalidateScopes(executor, ['reservations', 'todayRadar', 'customers', 'dashboard', 'reports', 'activity', 'sync']);
+  return res;
 }
 
 export async function getDeveloperSyncDiagnostics(
