@@ -309,6 +309,19 @@ test('Pure Sync State Machine: 7 verified stages never mark future steps complet
   assert.equal(computePullButtonMode(collapsedActive), 'mini-car');
   assert.ok(getSyncStageSubtitle(collapsedActive, 'ar').includes('45 / 100'));
 
+  const finishingProg = computeSyncStagesProgress({
+    ...collapsedActive,
+    lifecycleState: 'VERIFYING',
+    stageOrder: 6,
+    totalExpected: 100,
+    fetchedCount: 100,
+    processedCount: 100
+  });
+  assert.equal(finishingProg.percent, 99);
+  assert.equal(finishingProg.isIndeterminate, true);
+  assert.equal(finishingProg.stages[5].status, 'done');
+  assert.equal(finishingProg.stages[6].status, 'active');
+
   const doneProg = computeSyncStagesProgress({
     ...collapsedActive,
     lifecycleState: 'COMPLETED',

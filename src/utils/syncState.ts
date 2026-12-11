@@ -235,6 +235,19 @@ export function computeSyncStagesProgress(
   }
 
   const effectiveOrder = rawOrder >= 0 ? rawOrder : 2;
+  // The finishing phase is backend finalization, not record transfer. Keep the
+  // bar animated and below 100% until the server confirms COMPLETED.
+  if (effectiveOrder === 6 && lifecycle === 'VERIFYING') {
+    return {
+      percent: 99,
+      isIndeterminate: true,
+      currentStageIndex: 6,
+      stages: SYNC_STAGES.map((s) => ({
+        ...s,
+        status: s.order < 6 ? 'done' as const : s.order === 6 ? 'active' as const : 'pending' as const
+      }))
+    };
+  }
   const total = Number(snapshot.totalExpected || 0);
   const cur = Math.max(Number(snapshot.fetchedCount || 0), Number(snapshot.processedCount || 0));
   const totalPages = Number(snapshot.totalPages || 0);
