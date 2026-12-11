@@ -3491,9 +3491,7 @@
       });
     }
 
-    var loginInFlight = false;
     async function performLoginSubmit() {
-      if (loginInFlight) return;
       var errEl = document.getElementById('login-error');
       var submitBtn = document.getElementById('login-submit-btn');
       var uEl = document.getElementById('login-username');
@@ -3515,51 +3513,35 @@
         return;
       }
 
-      loginInFlight = true;
-      var loginSucceeded = false;
       if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
         root.RGUiverse.setSendState(submitBtn, 'loading', isEn ? 'Signing in...' : 'جاري الدخول...');
       } else {
         submitBtn.disabled = true;
         submitBtn.textContent = isEn ? 'Signing in...' : 'جاري الدخول...';
       }
+      var dashRange = (state.dashboard && state.dashboard.range) || '30d';
+      var res = await root.RGAuth.login(u, p, { range: dashRange });
 
-      try {
-        var dashRange = (state.dashboard && state.dashboard.range) || '30d';
-        var res = await root.RGAuth.login(u, p, { range: dashRange });
-
-        if (!res || !res.success) {
-          var rawMsg = (res && res.message) || (isEn ? 'Unable to sign in. Please verify your credentials.' : 'تعذر تسجيل الدخول، يرجى التحقق من البيانات.');
-          if (isLive && rawMsg.indexOf('اسم المستخدم أو كلمة المرور غير صحيحة') !== -1) {
-            errEl.textContent = rawMsg + ' لا يوجد حساب مسجّل بهذه البيانات، يرجى التأكد من صحة بيانات الدخول أو التواصل مع المبرمج للتحقق من المشكلة.';
-          } else {
-            errEl.textContent = rawMsg;
-          }
-          errEl.classList.remove('hidden');
-          return;
-        }
-        loginSucceeded = true;
+      if (!res || !res.success) {
         if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
-          root.RGUiverse.setSendState(submitBtn, 'sent', isEn ? 'Signed In' : 'تم الدخول');
+          root.RGUiverse.setSendState(submitBtn, 'error', isEn ? 'Retry Sign In' : 'إعادة المحاولة');
+        } else {
+          submitBtn.disabled = false;
+          submitBtn.textContent = isEn ? 'Sign In to System' : 'دخول إلى النظام';
         }
-        await bootAuthenticatedApp();
-      } catch (_err) {
-        loginSucceeded = false;
-        errEl.textContent = isEn
-          ? 'Connection error while signing in. Please try again.'
-          : 'حدث خطأ أثناء الاتصال بالخادم عند تسجيل الدخول، يرجى المحاولة مرة أخرى.';
+        var rawMsg = (res && res.message) || (isEn ? 'Unable to sign in. Please verify your credentials.' : 'تعذر تسجيل الدخول، يرجى التحقق من البيانات.');
+        if (isLive && rawMsg.indexOf('اسم المستخدم أو كلمة المرور غير صحيحة') !== -1) {
+          errEl.textContent = rawMsg + ' لا يوجد حساب مسجّل بهذه البيانات، يرجى التأكد من صحة بيانات الدخول أو التواصل مع المبرمج للتحقق من المشكلة.';
+        } else {
+          errEl.textContent = rawMsg;
+        }
         errEl.classList.remove('hidden');
-      } finally {
-        loginInFlight = false;
-        if (!loginSucceeded && submitBtn && submitBtn.isConnected !== false) {
-          if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
-            root.RGUiverse.setSendState(submitBtn, 'error', isEn ? 'Retry Sign In' : 'إعادة المحاولة');
-          } else {
-            submitBtn.disabled = false;
-            submitBtn.textContent = isEn ? 'Sign In to System' : 'دخول إلى النظام';
-          }
-        }
+        return;
       }
+      if (root.RGUiverse && typeof root.RGUiverse.setSendState === 'function') {
+        root.RGUiverse.setSendState(submitBtn, 'sent', isEn ? 'Signed In' : 'تم الدخول');
+      }
+      await bootAuthenticatedApp();
     }
 
     document.querySelectorAll('.demo-fill-btn').forEach(function (btn) {

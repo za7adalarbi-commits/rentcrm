@@ -21,8 +21,6 @@ export interface RentalGateCarLoaderProps {
   wrapperTestId?: string;
   onCollapse: () => void;
   onRetry?: () => void;
-  onPause?: () => void;
-  onResume?: () => void;
   onStop?: () => void;
   onCloseFinished?: () => void;
 }
@@ -34,21 +32,16 @@ export function RentalGateCarLoader({
   wrapperTestId,
   onCollapse,
   onRetry,
-  onPause,
-  onResume,
   onStop,
   onCloseFinished,
 }: RentalGateCarLoaderProps) {
   const isEn = lang === 'en';
   const isRtl = !isEn;
   const active = snapshot.isSyncing || isSyncActiveLifecycle(snapshot.lifecycleState);
-  const isPaused = snapshot.lifecycleState === 'PAUSED';
-  const isStopping = snapshot.lifecycleState === 'STOPPING';
   const isFailed = snapshot.lifecycleState === 'FAILED';
   const isStopped = snapshot.lifecycleState === 'STOPPED';
   const isCompleted = snapshot.lifecycleState === 'COMPLETED';
   const progress = computeSyncStagesProgress(snapshot);
-  const showIndeterminate = Boolean(progress.isIndeterminate && active);
   const subtitle = getSyncStageSubtitle(snapshot, lang);
   const elapsed = snapshot.startedAtMs > 0
     ? (() => {
@@ -58,29 +51,21 @@ export function RentalGateCarLoader({
       })()
     : '';
 
-  const percentBadgeText = progress.isIndeterminate && (active || isPaused)
-    ? (isEn ? 'Loading...' : 'جاري التحميل...')
-    : `${progress.percent}%`;
-
   const titleText = isFailed
     ? isEn
       ? 'Bookings Sync Failed'
       : 'تعذر إكمال سحب الحجوزات'
-    : isPaused
+    : isStopped
       ? isEn
-        ? 'Bookings Sync Paused'
-        : 'تم إيقاف سحب الحجوزات مؤقتاً'
-      : isStopped
+        ? 'Bookings Sync Stopped'
+        : 'تم إيقاف سحب الحجوزات'
+      : isCompleted
         ? isEn
-          ? 'Bookings Sync Stopped'
-          : 'تم إيقاف سحب الحجوزات'
-        : isCompleted
-          ? isEn
-            ? 'Bookings Sync Complete'
-            : 'اكتمل سحب الحجوزات بنجاح'
-          : isEn
-            ? 'Pulling Bookings from Rental Gate'
-            : 'جاري سحب الحجوزات';
+          ? 'Bookings Sync Complete'
+          : 'اكتمل سحب الحجوزات بنجاح'
+        : isEn
+          ? 'Pulling Bookings from Rental Gate'
+          : 'جاري سحب الحجوزات';
 
   return (
     <div
@@ -121,7 +106,7 @@ export function RentalGateCarLoader({
               </span>
             ) : null}
             <span className={styles.chip} data-testid="car-loader-percent">
-              {percentBadgeText}
+              {progress.percent}%
             </span>
           </div>
         </div>
@@ -143,13 +128,13 @@ export function RentalGateCarLoader({
           >
             <defs>
               <linearGradient id="rgCarBodyGrad" x1="20" y1="18" x2="178" y2="60" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#18181B" />
+                <stop offset="0%" stopColor="#2563EB" />
                 <stop offset="52%" stopColor="#8E1736" />
-                <stop offset="100%" stopColor="#DC2626" />
+                <stop offset="100%" stopColor="#D91F2B" />
               </linearGradient>
               <linearGradient id="rgHeadBeamGrad" x1="176" y1="45" x2="200" y2="48" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.92" />
-                <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+                <stop offset="0%" stopColor="#FDE68A" stopOpacity="0.95" />
+                <stop offset="100%" stopColor="#FDE68A" stopOpacity="0" />
               </linearGradient>
             </defs>
 
@@ -161,43 +146,43 @@ export function RentalGateCarLoader({
             />
 
             {/* Car Shadow */}
-            <ellipse cx="100" cy="70" rx="68" ry="6" fill="rgba(0,0,0,0.55)" />
+            <ellipse cx="100" cy="70" rx="68" ry="6" fill="rgba(0,0,0,0.45)" />
 
             {/* Car Chassis */}
             <path
               d="M24 54 L28 38 L52 34 L72 19 C78 15 86 14 96 14 L126 14 C135 14 143 18 149 25 L162 35 L175 40 C179 42 181 46 180 52 L176 58 L24 58 Z"
               fill="url(#rgCarBodyGrad)"
-              stroke="rgba(255,255,255,0.45)"
+              stroke="rgba(255,255,255,0.28)"
               strokeWidth="1.5"
             />
 
             {/* Windows */}
             <path
               d="M75 21 L123 21 C130 21 136 24 142 32 L68 32 Z"
-              fill="#09090B"
-              stroke="rgba(255,255,255,0.55)"
+              fill="#0F172A"
+              stroke="#38BDF8"
               strokeWidth="1.2"
             />
-            <line x1="103" y1="21" x2="103" y2="32" stroke="rgba(255,255,255,0.35)" strokeWidth="1.4" />
+            <line x1="103" y1="21" x2="103" y2="32" stroke="rgba(255,255,255,0.28)" strokeWidth="1.4" />
 
             {/* Headlight & Taillight */}
-            <rect x="171" y="42" width="7" height="5" rx="2" fill="#FFFFFF" />
-            <rect x="24" y="42" width="6" height="6" rx="1.5" fill="#EF4444" />
+            <rect x="171" y="42" width="7" height="5" rx="2" fill="#FEF08A" />
+            <rect x="24" y="42" width="6" height="6" rx="1.5" fill="#F43F5E" />
 
             {/* Rear Wheel */}
             <g className={styles.wheelSpin}>
-              <circle cx="56" cy="59" r="13" fill="#09090B" stroke="#F8FAFC" strokeWidth="2.5" />
-              <circle cx="56" cy="59" r="6" fill="#DC2626" />
-              <line x1="56" y1="49" x2="56" y2="69" stroke="#FFFFFF" strokeWidth="1.5" />
-              <line x1="46" y1="59" x2="66" y2="59" stroke="#FFFFFF" strokeWidth="1.5" />
+              <circle cx="56" cy="59" r="13" fill="#0F172A" stroke="#CBD5E1" strokeWidth="2.5" />
+              <circle cx="56" cy="59" r="6" fill="#38BDF8" />
+              <line x1="56" y1="49" x2="56" y2="69" stroke="#F8FAFC" strokeWidth="1.5" />
+              <line x1="46" y1="59" x2="66" y2="59" stroke="#F8FAFC" strokeWidth="1.5" />
             </g>
 
             {/* Front Wheel */}
             <g className={styles.wheelSpin}>
-              <circle cx="146" cy="59" r="13" fill="#09090B" stroke="#F8FAFC" strokeWidth="2.5" />
-              <circle cx="146" cy="59" r="6" fill="#DC2626" />
-              <line x1="146" y1="49" x2="146" y2="69" stroke="#FFFFFF" strokeWidth="1.5" />
-              <line x1="136" y1="59" x2="156" y2="59" stroke="#FFFFFF" strokeWidth="1.5" />
+              <circle cx="146" cy="59" r="13" fill="#0F172A" stroke="#CBD5E1" strokeWidth="2.5" />
+              <circle cx="146" cy="59" r="6" fill="#FB7185" />
+              <line x1="146" y1="49" x2="146" y2="69" stroke="#F8FAFC" strokeWidth="1.5" />
+              <line x1="136" y1="59" x2="156" y2="59" stroke="#F8FAFC" strokeWidth="1.5" />
             </g>
           </svg>
 
@@ -223,23 +208,18 @@ export function RentalGateCarLoader({
               <strong data-testid="car-loader-pulled-count">
                 {snapshot.fetchedCount || snapshot.processedCount || 0}
               </strong>
-              {snapshot.totalExpected > 0 ? ` / ${snapshot.totalExpected}` : ''}
               {snapshot.savedCount > 0
                 ? isEn
                   ? ` · Saved ${snapshot.savedCount}`
                   : ` · المحفوظة ${snapshot.savedCount}`
                 : ''}
             </span>
-            <span>{percentBadgeText}</span>
+            <span>{progress.percent}%</span>
           </div>
           <div className={styles.progressTrack}>
             <div
-              className={[
-                styles.progressFill,
-                showIndeterminate ? styles.progressFillIndeterminate : '',
-                isFailed ? styles.progressFillError : '',
-              ].filter(Boolean).join(' ')}
-              style={showIndeterminate ? undefined : { width: `${progress.percent}%` }}
+              className={[styles.progressFill, isFailed ? styles.progressFillError : ''].filter(Boolean).join(' ')}
+              style={{ width: `${progress.percent}%` }}
             />
           </div>
         </div>
@@ -285,44 +265,21 @@ export function RentalGateCarLoader({
           </div>
 
           <div className={styles.actionsRow}>
-            {active && !isStopping && onPause ? (
-              <button
-                type="button"
-                className={styles.actionBtn}
-                onClick={onPause}
-                data-testid="car-loader-pause"
-              >
-                {isEn ? 'Pause Safely' : 'إيقاف مؤقت'}
-              </button>
-            ) : null}
-
-            {isPaused && onResume ? (
-              <button
-                type="button"
-                className={[styles.actionBtn, styles.actionBtnPrimary].join(' ')}
-                onClick={onResume}
-                data-testid="car-loader-resume"
-              >
-                {isEn ? 'Resume Sync' : 'استئناف المزامنة'}
-              </button>
-            ) : null}
-
-            {(active || isPaused) && onStop ? (
+            {active && onStop ? (
               <button
                 type="button"
                 className={styles.actionBtn}
                 onClick={onStop}
-                disabled={isStopping}
                 data-testid="car-loader-stop"
               >
                 {isEn ? 'Stop Safely' : 'إيقاف آمن'}
               </button>
             ) : null}
 
-            {active || isPaused ? (
+            {active ? (
               <button
                 type="button"
-                className={[styles.actionBtn, !isPaused ? styles.actionBtnPrimary : ''].filter(Boolean).join(' ')}
+                className={[styles.actionBtn, styles.actionBtnPrimary].join(' ')}
                 onClick={onCollapse}
                 data-testid="global-sync-dismiss"
               >

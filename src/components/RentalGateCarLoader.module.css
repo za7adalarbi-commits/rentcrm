@@ -23,12 +23,12 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   max-width: 560px;
   border-radius: 22px;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  background: linear-gradient(160deg, #0b0b0f 0%, #141418 55%, #1d0c12 100%);
+  background: linear-gradient(160deg, #10141f 0%, #161824 55%, #1c1018 100%);
   color: #f8fafc;
   padding: 22px 22px 18px;
   box-shadow:
-    0 28px 70px -12px rgba(0, 0, 0, 0.72),
-    0 0 0 1px rgba(220, 38, 38, 0.28),
+    0 28px 70px -12px rgba(0, 0, 0, 0.7),
+    0 0 0 1px rgba(142, 23, 54, 0.25),
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
   overflow: hidden;
   animation: rgLoaderPopIn var(--rg-dur-panel, 300ms) var(--rg-ease-spring, cubic-bezier(0.16, 1, 0.3, 1));
@@ -39,7 +39,7 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   inset-inline: 0;
   top: 0;
   height: 3px;
-  background: linear-gradient(90deg, #ffffff 0%, #dc2626 48%, #8e1736 100%);
+  background: linear-gradient(90deg, #38bdf8 0%, #8e1736 50%, #fb7185 100%);
 }
 
 .headerRow {
@@ -56,18 +56,18 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   gap: 6px;
   padding: 3px 10px;
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.09);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  color: #f8fafc;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #7dd3fc;
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.03em;
 }
 
 .badgeBrand {
-  background: rgba(220, 38, 38, 0.2);
-  border-color: rgba(248, 113, 113, 0.45);
-  color: #fecaca;
+  background: rgba(184, 29, 70, 0.22);
+  border-color: rgba(251, 113, 133, 0.4);
+  color: #fda4af;
 }
 
 .title {
@@ -108,8 +108,8 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   height: 108px;
   margin: 8px 0 14px;
   border-radius: 16px;
-  background: radial-gradient(circle at 50% 25%, rgba(255, 255, 255, 0.08) 0%, rgba(220, 38, 38, 0.14) 48%, rgba(9, 9, 11, 0.94) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: radial-gradient(circle at 50% 25%, rgba(56, 189, 248, 0.14) 0%, rgba(142, 23, 54, 0.12) 48%, rgba(8, 10, 16, 0.92) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -126,7 +126,7 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   position: absolute;
   height: 2px;
   border-radius: 999px;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.72), rgba(220, 38, 38, 0.88));
+  background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.8), rgba(251, 113, 133, 0.85));
   animation: rgSpeedStreak 0.9s linear infinite;
 }
 
@@ -220,18 +220,12 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
 .progressFill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #8e1736 0%, #dc2626 55%, #f8fafc 100%);
+  background: linear-gradient(90deg, #38bdf8 0%, #8e1736 55%, #fb7185 100%);
   transition: width 0.32s var(--rg-ease-out, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
-.progressFillIndeterminate {
-  width: 38%;
-  background: linear-gradient(90deg, #8e1736 0%, #ef4444 50%, #ffffff 100%);
-  animation: rgProgressIndeterminate 1.25s ease-in-out infinite;
-}
-
 .progressFillError {
-  background: linear-gradient(90deg, #991b1b, #ef4444);
+  background: linear-gradient(90deg, #b91c1c, #ef4444);
 }
 
 /* 7 Stages Checklist */
@@ -296,10 +290,10 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
 }
 
 .stageActive .stageDot {
-  background: rgba(220, 38, 38, 0.25);
-  border-color: #ef4444;
-  color: #fecaca;
-  box-shadow: 0 0 10px rgba(220, 38, 38, 0.45);
+  background: rgba(56, 189, 248, 0.25);
+  border-color: #38bdf8;
+  color: #7dd3fc;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.5);
 }
 
 .stageError .stageDot {
@@ -406,18 +400,12 @@ MIT License, Copyright (c) FazlahmadHotaki (Fazlahmad)
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-@keyframes rgProgressIndeterminate {
-  0% { transform: translateX(-110%); }
-  100% { transform: translateX(280%); }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .carRig,
   .wheelSpin,
   .roadStripes,
   .speedLine,
   .headlight,
-  .progressFillIndeterminate,
   .backdrop,
   .card {
     animation: none !important;

@@ -7,7 +7,6 @@ export type SyncLifecycleState =
   | 'PROCESSING'
   | 'SAVING'
   | 'VERIFYING'
-  | 'PAUSED'
   | 'COMPLETED'
   | 'FAILED'
   | 'STOPPING'
@@ -127,9 +126,6 @@ export function mapBackendPhaseToSyncState(
   if (phase === 'stopping' || phase === 'cancel_requested') {
     return { lifecycleState: 'STOPPING', stageOrder: 3 };
   }
-  if (phase === 'paused' || phase === 'pause_requested') {
-    return { lifecycleState: 'PAUSED', stageOrder: 2 };
-  }
   if (phase === 'cancelled' || phase === 'stopped') {
     return { lifecycleState: 'STOPPED', stageOrder: -1 };
   }
@@ -167,9 +163,6 @@ export function mapBackendPhaseToSyncState(
       if (isSyncing) {
         return { lifecycleState: 'FETCHING', stageOrder: 2 };
       }
-      if (lastStatus === 'paused') {
-        return { lifecycleState: 'PAUSED', stageOrder: 2 };
-      }
       if (lastStatus === 'error' || lastStatus === 'auth_error') {
         return { lifecycleState: 'FAILED', stageOrder: -1 };
       }
@@ -191,14 +184,13 @@ export function computeSyncStagesProgress(
     | 'currentPage'
     | 'totalPages'
   >
-): { percent: number; isIndeterminate: boolean; currentStageIndex: number; stages: SyncStageItem[] } {
+): { percent: number; currentStageIndex: number; stages: SyncStageItem[] } {
   const lifecycle = snapshot.lifecycleState;
   const rawOrder = Math.max(-1, Math.min(6, Number(snapshot.stageOrder ?? -1)));
 
   if (lifecycle === 'COMPLETED') {
     return {
       percent: 100,
-      isIndeterminate: false,
       currentStageIndex: 6,
       stages: SYNC_STAGES.map((s) => ({ ...s, status: 'done' as const }))
     };
@@ -206,16 +198,8 @@ export function computeSyncStagesProgress(
 
   if (lifecycle === 'FAILED' || lifecycle === 'STOPPED') {
     const errIdx = rawOrder >= 0 ? rawOrder : 2;
-    const total = Number(snapshot.totalExpected || 0);
-    const cur = Math.max(Number(snapshot.fetchedCount || 0), Number(snapshot.processedCount || 0));
-    const knownPct = total > 0
-      ? Math.max(1, Math.min(99, Math.round((cur / total) * 100)))
-      : (Number(snapshot.totalPages || 0) > 0 && Number(snapshot.currentPage || 0) > 0)
-        ? Math.max(1, Math.min(99, Math.round((Number(snapshot.currentPage) / Number(snapshot.totalPages)) * 100)))
-        : Math.max(1, Math.min(92, Math.round(((errIdx + 0.5) / SYNC_STAGES.length) * 100)));
     return {
-      percent: knownPct,
-      isIndeterminate: total <= 0 && Number(snapshot.totalPages || 0) <= 0,
+      percent: Math.max(8, Math.min(92, Math.round(((errIdx + 1) / SYNC_STAGES.length) * 85))),
       currentStageIndex: errIdx,
       stages: SYNC_STAGES.map((s) => ({
         ...s,
@@ -224,43 +208,35 @@ export function computeSyncStagesProgress(
     };
   }
 
-  if (lifecycle === 'IDLE' || (rawOrder < 0 && lifecycle !== 'PAUSED')) {
+  if (lifecycle === 'IDLE' || rawOrder < 0) {
     return {
       percent: 0,
-      isIndeterminate: false,
       currentStageIndex: -1,
       stages: SYNC_STAGES.map((s) => ({ ...s, status: 'pending' as const }))
     };
   }
 
-  const effectiveOrder = rawOrder >= 0 ? rawOrder : 2;
-  const total = Number(snapshot.totalExpected || 0);
-  const cur = Math.max(Number(snapshot.fetchedCount || 0), Number(snapshot.processedCount || 0));
-  const totalPages = Number(snapshot.totalPages || 0);
-  const currentPage = Number(snapshot.currentPage || 0);
+  const basePctByOrder = [10, 22, 38, 56, 74, 88, 96];
+  let pct = basePctByOrder[rawOrder] ?? 12;
 
-  let pct = 0;
-  let isIndeterminate = false;
-
-  if (total > 0) {
-    pct = Math.max(1, Math.min(99, Math.round((cur / total) * 100)));
-    isIndeterminate = false;
-  } else if (totalPages > 0 && currentPage > 0) {
-    pct = Math.max(1, Math.min(99, Math.round((currentPage / totalPages) * 100)));
-    isIndeterminate = false;
-  } else {
-    isIndeterminate = true;
-    // Honest proportional stage index fraction (never fake milestone lookup percentages)
-    pct = Math.max(1, Math.min(95, Math.round(((effectiveOrder + 0.5) / SYNC_STAGES.length) * 100)));
+  if (rawOrder === 2 || rawOrder === 3) {
+    const total = Number(snapshot.totalExpected || 0);
+    const cur = Math.max(Number(snapshot.fetchedCount || 0), Number(snapshot.processedCount || 0));
+    if (total > 0 && cur > 0) {
+      const ratio = Math.min(1, cur / total);
+      pct = Math.round(basePctByOrder[rawOrder] + ratio * 14);
+    } else if (Number(snapshot.totalPages || 0) > 0 && Number(snapshot.currentPage || 0) > 0) {
+      const pRatio = Math.min(1, Number(snapshot.currentPage) / Number(snapshot.totalPages));
+      pct = Math.round(basePctByOrder[rawOrder] + pRatio * 14);
+    }
   }
 
   return {
-    percent: pct,
-    isIndeterminate,
-    currentStageIndex: effectiveOrder,
+    percent: Math.max(5, Math.min(98, pct)),
+    currentStageIndex: rawOrder,
     stages: SYNC_STAGES.map((s) => ({
       ...s,
-      status: s.order < effectiveOrder ? 'done' : s.order === effectiveOrder ? 'active' : 'pending'
+      status: s.order < rawOrder ? 'done' : s.order === rawOrder ? 'active' : 'pending'
     }))
   };
 }
@@ -278,14 +254,6 @@ export function getSyncStageSubtitle(
   }
   if (snapshot.lifecycleState === 'STOPPING') {
     return isEn ? 'Stopping sync safely and releasing locks...' : 'جاري إيقاف المزامنة بأمان وتحرير الأقفال...';
-  }
-  if (snapshot.lifecycleState === 'PAUSED') {
-    const countLabel = snapshot.fetchedCount > 0
-      ? (isEn ? ` (${snapshot.fetchedCount} fetched so far)` : ` (${snapshot.fetchedCount} سجل مسحوب حتى الآن)`)
-      : '';
-    return isEn
-      ? `Sync paused safely with resume checkpoint saved.${countLabel}`
-      : `تم إيقاف المزامنة مؤقتاً بأمان مع حفظ نقطة الاستئناف.${countLabel}`;
   }
   if (snapshot.lifecycleState === 'COMPLETED') {
     return isEn ? snapshot.summaryTextEn || 'Sync verified and completed successfully.' : snapshot.summaryTextAr || 'اكتملت المزامنة وتم التحقق من سلامة البيانات.';
@@ -310,7 +278,7 @@ export function getSyncStageSubtitle(
 export type PullButtonMode = 'idle' | 'mini-car' | 'running-modal' | 'error';
 
 export function computePullButtonMode(snapshot: Pick<SyncRuntimeSnapshot, 'lifecycleState' | 'isSyncing' | 'isCollapsed'>): PullButtonMode {
-  const active = snapshot.isSyncing || isSyncActiveLifecycle(snapshot.lifecycleState) || snapshot.lifecycleState === 'PAUSED';
+  const active = snapshot.isSyncing || isSyncActiveLifecycle(snapshot.lifecycleState);
   if (active) {
     return snapshot.isCollapsed ? 'mini-car' : 'running-modal';
   }
