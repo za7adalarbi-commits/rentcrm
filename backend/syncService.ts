@@ -145,7 +145,6 @@ export interface SyncBatchPayload {
   dedupeCollapsedCount?: number;
   resNonProbeDuplicatesSkipped?: number;
   duplicateSourceRowsSkipped?: number;
-  onProgress?: (processedCount: number, totalCount: number) => void;
 }
 
 export interface SyncIngestResult {
@@ -1452,13 +1451,6 @@ export async function ingestIncrementalSyncBatch(
             mutatedReservations.push(clientRes);
           }
         }
-        if (typeof payload?.onProgress === 'function') {
-          try {
-            payload.onProgress(successfullyPersistedRes.size, reservationBatch.length);
-          } catch {
-            // Non-fatal UI telemetry callback
-          }
-        }
       };
 
       // Chunked UNNEST upserts for Reservations with SAVEPOINT + single-row fallback isolation + safe PK collision retry
@@ -2246,7 +2238,6 @@ export const OUTBOX_CANONICAL_STATUSES = ['pending', 'processing', 'retry', 'com
 export const OUTBOX_DEFAULT_BATCH_SIZE = 8;
 export const OUTBOX_MAX_BATCH_SIZE = 10;
 export const OUTBOX_DEFAULT_EXECUTION_BUDGET_MS = 26000;
-export const OUTBOX_RECEIPT_RESERVE_MS = 4000;
 const OUTBOX_HEAVY_PAYLOAD_BYTES_THRESHOLD = 48 * 1024;
 const OUTBOX_MAX_RETRY_SUBCHUNK_SIZE = 4;
 
@@ -2306,9 +2297,9 @@ export async function enqueueSheetsMirror(
   const idempotencyKey = buildOutboxIdempotencyKey(entityType, entityId, cleanAction, payload);
   const outboxId = generateId('MIR');
   const correlationId = str(payload?.correlationId);
-  const primaryInserted = await runWithSavepoint(
+  await runWithSavepoint(
     client,
-    'enqueue_sheets_mirror_full',
+    'enqueue_sheets_mirror',
     async () => {
       await client.query(
         `INSERT INTO sheets_mirror_outbox (
@@ -2320,16 +2311,7 @@ export async function enqueueSheetsMirror(
            correlation_id = COALESCE(NULLIF(EXCLUDED.correlation_id, ''), sheets_mirror_outbox.correlation_id),
            updated_at = NOW()`,
         [outboxId, entityType, entityId, cleanAction, JSON.stringify(payload || {}), idempotencyKey, correlationId]
-      );
-      return true;
-    },
-    false
-  );
-  if (!primaryInserted) {
-    await runWithSavepoint(
-      client,
-      'enqueue_sheets_mirror_legacy',
-      async () => {
+      ).catch(async () => {
         await client.query(
           `INSERT INTO sheets_mirror_outbox (
              id, entity_type, entity_id, action, payload, status, retry_count, next_retry_at, idempotency_key, created_at
@@ -2340,10 +2322,10 @@ export async function enqueueSheetsMirror(
              updated_at = NOW()`,
           [outboxId, entityType, entityId, cleanAction, JSON.stringify(payload || {}), idempotencyKey]
         );
-      },
-      undefined
-    );
-  }
+      });
+    },
+    undefined
+  );
   return { enqueued: true, outboxId };
 }
 
@@ -3379,14 +3361,12 @@ async function verifyOutboxReceiptInGas(
   try {
     const items = candidateRows.map((r: any) => {
       const payload = typeof r.payload === 'string' ? JSON.parse(r.payload) : (r.payload || {});
-      const reservationNumber = str(payload?.reservationNumber || payload?.reservation_number);
       return {
         id: str(r.id),
         idempotencyKey: str(r.idempotency_key) || buildOutboxIdempotencyKey(str(r.entity_type), str(r.entity_id), str(r.action), payload),
         entityType: str(r.entity_type),
         entityId: str(r.entity_id),
-        action: str(r.action),
-        ...(reservationNumber ? { reservationNumber } : {})
+        action: str(r.action)
       };
     });
     const idempotencyKeys = items.map((x) => x.idempotencyKey).filter(Boolean);
@@ -3767,47 +3747,18 @@ async function flushSheetsMirrorOutboxInternal(
     return cls;
   };
 
-  const releaseUnattemptedToPending = async (targetIds: string[]) => {
-    if (!targetIds.length) return;
-    await safeExec.query(
-      `UPDATE sheets_mirror_outbox
-       SET status = 'pending',
-           locked_at = NULL,
-           worker_id = '',
-           next_retry_at = NOW(),
-           updated_at = NOW()
-       WHERE id = ANY($1::text[])
-         AND status = 'processing'`,
-      [targetIds]
-    ).catch(async () => {
-      await safeExec.query(
-        `UPDATE sheets_mirror_outbox
-         SET status = 'pending',
-             locked_at = NULL,
-             worker_id = '',
-             next_retry_at = NOW(),
-             updated_at = NOW()
-         WHERE id = ANY($1::text[])`,
-        [targetIds]
-      ).catch(() => undefined);
-    });
-  };
-
-  const effectiveReceiptReserveMs = executionBudgetMs >= 10000 ? OUTBOX_RECEIPT_RESERVE_MS : 0;
-
   try {
     for (let batchIdx = 0; batchIdx < maxBatches; batchIdx++) {
       const elapsedMs = Date.now() - flushStartedMs;
-      const availableBudgetMs = executionBudgetMs - elapsedMs - effectiveReceiptReserveMs;
-      if (batchIdx > 0 && availableBudgetMs < 3000) {
+      if (batchIdx > 0 && elapsedMs >= executionBudgetMs) {
         stoppedByBudget = true;
         await upsertSyncCheckpointSafe(
           safeExec,
           'google_sheets_mirror',
           cumulativeFailed > 0 ? 'warning' : 'ok',
           cumulativeSent,
-          `TIME_BUDGET_PAUSE: توقف آمن بعد ${batchesCompleted} دفعة قبل انتهاء مهلة الخادم مع حجز وقت التحقق من الاستلام (${elapsedMs}ms).`,
-          { batchId: lastBatchId, correlationId, batchesCompleted, cumulativeSent, pausedByBudget: true, receiptReserveMs: effectiveReceiptReserveMs },
+          `TIME_BUDGET_PAUSE: توقف آمن بعد ${batchesCompleted} دفعة قبل انتهاء مهلة الخادم (${elapsedMs}ms).`,
+          { batchId: lastBatchId, correlationId, batchesCompleted, cumulativeSent, pausedByBudget: true },
           lastCursor
         );
         break;
@@ -3815,7 +3766,7 @@ async function flushSheetsMirrorOutboxInternal(
 
       const batchId = generateId('OBX_B');
       lastBatchId = batchId;
-      const remainingBudgetMs = Math.max(3000, availableBudgetMs);
+      const remainingBudgetMs = Math.max(3000, executionBudgetMs - elapsedMs);
       const mirrorTimeoutMs = Math.min(resolveGasMirrorTimeoutMs(opts.timeoutMs, 24000), remainingBudgetMs);
 
       const claimedRows = await safeExec.withTransaction(async (tx) => {
@@ -3828,11 +3779,11 @@ async function flushSheetsMirrorOutboxInternal(
         );
 
         if (batchIdx === 0) {
-          const releasedStale = await runWithSavepoint(
+          await runWithSavepoint(
             tx,
-            'obx_release_stale_locks_full',
-            async () => {
-              await tx.query(
+            'obx_release_stale_locks',
+            () =>
+              tx.query(
                 `UPDATE sheets_mirror_outbox
                  SET retry_count = COALESCE(retry_count, 0) + 1,
                      status = CASE
@@ -3871,17 +3822,8 @@ async function flushSheetsMirrorOutboxInternal(
                    AND locked_at IS NOT NULL
                    AND locked_at < NOW() - INTERVAL '5 minutes'`,
                 [correlationId]
-              );
-              return true;
-            },
-            false
-          );
-          if (!releasedStale) {
-            await runWithSavepoint(
-              tx,
-              'obx_release_stale_locks_legacy',
-              async () => {
-                await tx.query(
+              ).catch(() =>
+                tx.query(
                   `UPDATE sheets_mirror_outbox
                    SET retry_count = COALESCE(retry_count, 0) + 1,
                        status = CASE
@@ -3899,11 +3841,10 @@ async function flushSheetsMirrorOutboxInternal(
                    WHERE status = 'processing'
                      AND locked_at IS NOT NULL
                      AND locked_at < NOW() - INTERVAL '5 minutes'`
-                );
-              },
-              undefined
-            );
-          }
+                )
+              ),
+            undefined
+          );
         }
 
         const claimParams = opts.targetOutboxId
@@ -4134,15 +4075,7 @@ async function flushSheetsMirrorOutboxInternal(
       for (let chunkIdx = 0; chunkIdx < subChunks.length; chunkIdx++) {
         const chunk = subChunks[chunkIdx];
         const chunkBatchId = subChunks.length > 1 ? `${batchId}_C${chunkIdx + 1}` : batchId;
-        const chunkAvailableMs = executionBudgetMs - (Date.now() - flushStartedMs) - effectiveReceiptReserveMs;
-        if (chunkIdx > 0 && chunkAvailableMs < 3000) {
-          const deferredIds = subChunks.slice(chunkIdx).flatMap((c) => c.rows.map((r: any) => str(r.id)).filter(Boolean));
-          await releaseUnattemptedToPending(deferredIds);
-          stoppedByBudget = true;
-          chunkAborted = true;
-          break;
-        }
-        const chunkRemainingBudgetMs = Math.max(3000, chunkAvailableMs);
+        const chunkRemainingBudgetMs = Math.max(3000, executionBudgetMs - (Date.now() - flushStartedMs));
         const chunkTimeoutMs = Math.min(mirrorTimeoutMs, chunkRemainingBudgetMs);
         let lastHttpStatus = 0;
         let lastRawBody = '';
@@ -4457,19 +4390,16 @@ async function flushSheetsMirrorOutboxInternal(
           }
 
           const unattemptedRows = subChunks.slice(chunkIdx + 1).flatMap((c) => c.rows);
-          if (unattemptedRows.length > 0) {
-            const unattemptedIds = unattemptedRows.map((r: any) => str(r.id)).filter(Boolean);
-            await releaseUnattemptedToPending(unattemptedIds);
-          }
+          const allFailedForChunkAndRest = [...remainingFailedRows, ...unattemptedRows];
 
-          for (const row of remainingFailedRows) {
+          for (const row of allFailedForChunkAndRest) {
             const rowCls = await recordRowFailure(row, err, detail.httpStatus, chunkBatchId, detail.responseBody);
             cumulativeFailed++;
             if (rowCls.permanent) cumulativePermanentFailed++;
           }
 
-          if (remainingFailedRows.length > 0) {
-            await upsertSyncCheckpointSafe(safeExec, 'google_apps_script_sheets', 'error', remainingFailedRows.length, detail.formattedMessage, {
+          if (allFailedForChunkAndRest.length > 0) {
+            await upsertSyncCheckpointSafe(safeExec, 'google_apps_script_sheets', 'error', allFailedForChunkAndRest.length, detail.formattedMessage, {
               category: cls.category,
               permanent: cls.permanent,
               httpStatus: detail.httpStatus,
@@ -4478,15 +4408,14 @@ async function flushSheetsMirrorOutboxInternal(
               batchId: chunkBatchId,
               adaptiveSubChunkSize
             }, lastCursor);
-            await upsertSyncCheckpointSafe(safeExec, 'google_sheets_mirror', 'error', remainingFailedRows.length, detail.formattedMessage, {
+            await upsertSyncCheckpointSafe(safeExec, 'google_sheets_mirror', 'error', allFailedForChunkAndRest.length, detail.formattedMessage, {
               category: cls.category,
               correlationId,
               batchId: chunkBatchId,
               adaptiveSubChunkSize
             }, lastCursor);
             await logBackendError(safeExec, 'syncService', 'flushSheetsMirrorOutbox', err instanceof Error ? err : new Error(detail.formattedMessage), {
-              batchSize: remainingFailedRows.length,
-              unattemptedReleasedCount: unattemptedRows.length,
+              batchSize: allFailedForChunkAndRest.length,
               permanent: cls.permanent,
               category: cls.category,
               httpStatus: detail.httpStatus,
@@ -5715,15 +5644,11 @@ interface ActiveSyncRunState {
     | 'mirroring'
     | 'retrying_failed'
     | 'finishing'
-    | 'paused'
     | 'completed'
     | 'cancelled'
     | 'error';
   cancelRequested: boolean;
-  pauseRequested: boolean;
   stopRequestedAt: string;
-  pausedAt: string;
-  lastCursor: string;
   processedCount: number;
   remainingCount: number;
   failedCount: number;
@@ -5749,138 +5674,6 @@ export function getActiveSyncRunState(): Omit<ActiveSyncRunState, 'abortControll
   if (!activeSyncRunState) return null;
   const { abortController: _ac, authError: _ae, ...safeState } = activeSyncRunState;
   return { ...safeState };
-}
-
-export async function requestPauseCurrentSync(
-  executor: DbExecutor,
-  actor?: SyncActor | null
-): Promise<{
-  paused: boolean;
-  wasRunning: boolean;
-  runId: string;
-  phase: string;
-  lastCursor: string;
-  message: string;
-}> {
-  const safeExec = ensureDbExecutor(executor);
-  const nowIso = new Date().toISOString();
-  const stateSnap = activeSyncRunState;
-  let dbWasRunning = false;
-  let dbRunId = stateSnap?.runId || '';
-  try {
-    const rowRes = await safeExec.query<{ is_syncing: boolean; current_run_id: string }>(
-      `SELECT is_syncing, COALESCE(current_run_id, '') AS current_run_id FROM sync_worker_state WHERE id = 'primary' LIMIT 1`
-    );
-    dbWasRunning = Boolean(rowRes.rows?.[0]?.is_syncing);
-    if (!dbRunId && rowRes.rows?.[0]?.current_run_id) {
-      dbRunId = str(rowRes.rows[0].current_run_id);
-    }
-  } catch {
-    // Non-fatal
-  }
-
-  if (!stateSnap && !dbWasRunning) {
-    return {
-      paused: false,
-      wasRunning: false,
-      runId: '',
-      phase: 'idle',
-      lastCursor: '',
-      message: 'لا توجد عملية مزامنة جارية حالياً لإيقافها مؤقتاً.'
-    };
-  }
-
-  const savedCursor = stateSnap?.lastCursor || JSON.stringify({
-    page: stateSnap?.currentPage || 0,
-    fetchedCount: stateSnap?.fetchedCount || 0,
-    pausedAt: nowIso
-  });
-
-  if (stateSnap) {
-    stateSnap.pauseRequested = true;
-    stateSnap.pausedAt = nowIso;
-    stateSnap.phase = 'paused';
-    const pauseErr: any = new Error('SYNC_PAUSED: تم الإيقاف المؤقت للمزامنة بأمان مع حفظ نقطة الاستئناف.');
-    pauseErr.isSyncPaused = true;
-    try {
-      stateSnap.abortController?.abort(pauseErr);
-    } catch {
-      // ignore
-    }
-  }
-
-  await safeExec.query(
-    `UPDATE sync_worker_state
-     SET status = 'paused',
-         paused_by = $1::text,
-         paused_at = $2::timestamptz,
-         is_syncing = FALSE,
-         locked_by = '',
-         lock_expires_at = NULL,
-         updated_at = NOW()
-     WHERE id = 'primary'`,
-    [str(actor?.id || 'OPERATOR'), nowIso]
-  ).catch(() => undefined);
-
-  await upsertSyncCheckpointSafe(
-    safeExec,
-    'rental_gate_direct',
-    'paused',
-    stateSnap?.fetchedCount || 0,
-    '',
-    { pausedAt: nowIso, pausedBy: str(actor?.id || 'OPERATOR'), runId: dbRunId, pausedPage: stateSnap?.currentPage || 0 },
-    savedCursor
-  );
-
-  await emitSyncWorkerStatusRealtime(safeExec, 'syncWorkerPaused', actor?.id || 'OPERATOR').catch(() => undefined);
-  return {
-    paused: true,
-    wasRunning: true,
-    runId: dbRunId || 'ACTIVE',
-    phase: 'paused',
-    lastCursor: savedCursor,
-    message: 'تم الإيقاف المؤقت للمزامنة بأمان مع حفظ نقطة الاستئناف.'
-  };
-}
-
-export async function resumeCurrentSync(
-  executor: DbExecutor,
-  actor: SyncActor,
-  payload: Record<string, any> = {},
-  fetchFn: typeof fetch = fetch
-): Promise<SyncIngestResult> {
-  const safeExec = ensureDbExecutor(executor);
-  let resumeCursor: Record<string, any> = {};
-  try {
-    const ck = await safeExec.query<{ last_cursor: string; last_status: string }>(
-      `SELECT last_cursor, last_status FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
-    );
-    const rawCursor = str(ck.rows?.[0]?.last_cursor);
-    if (rawCursor && rawCursor.startsWith('{')) {
-      resumeCursor = JSON.parse(rawCursor);
-    }
-  } catch {
-    // Non-fatal
-  }
-  await safeExec.query(
-    `UPDATE sync_worker_state
-     SET paused_by = '',
-         paused_at = NULL,
-         status = 'running',
-         updated_at = NOW()
-     WHERE id = 'primary'`
-  ).catch(() => undefined);
-  await emitSyncWorkerStatusRealtime(safeExec, 'syncWorkerResumed', actor?.id || 'OPERATOR').catch(() => undefined);
-  return pullFromRentalGateDirect(
-    safeExec,
-    actor,
-    {
-      ...payload,
-      resumeRun: true,
-      resumedFromPage: Number(resumeCursor?.page || 0)
-    },
-    fetchFn
-  );
 }
 
 export async function requestStopCurrentSync(
@@ -6250,10 +6043,7 @@ export async function pullFromRentalGateDirect(
     startedMs: pullStartedMs,
     phase: 'connecting',
     cancelRequested: false,
-    pauseRequested: false,
     stopRequestedAt: '',
-    pausedAt: '',
-    lastCursor: '',
     processedCount: 0,
     remainingCount: 0,
     failedCount: 0,
@@ -6278,11 +6068,6 @@ export async function pullFromRentalGateDirect(
       const cancelErr: any = new Error('SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان.');
       cancelErr.isSyncCancelled = true;
       throw cancelErr;
-    }
-    if (activeSyncRunState?.runId === runId && activeSyncRunState.pauseRequested) {
-      const pauseErr: any = new Error('SYNC_PAUSED: تم إيقاف المزامنة مؤقتاً بأمان مع حفظ نقطة الاستئناف.');
-      pauseErr.isSyncPaused = true;
-      throw pauseErr;
     }
   };
   void emitSyncWorkerStatusRealtime(executor, 'syncWorkerStarted', actor?.id || 'SYSTEM_AUTO_SYNC').catch(() => undefined);
@@ -6509,12 +6294,6 @@ export async function pullFromRentalGateDirect(
           if (latestReportedTotalElements !== null) activeSyncRunState.totalExpected = latestReportedTotalElements;
           activeSyncRunState.fetchedCount = items.length;
           activeSyncRunState.duplicateCount = duplicateRowsSkipped;
-          activeSyncRunState.lastCursor = JSON.stringify({
-            endpoint,
-            page: pageParam,
-            fetchedCount: items.length,
-            totalExpected: latestReportedTotalElements ?? 0
-          });
           if (pages > 1) {
             activeSyncRunState.phase = 'processing_pages';
           }
@@ -7030,16 +6809,7 @@ export async function pullFromRentalGateDirect(
       runId,
       apiResponseMs,
       retryCount: activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
-      remainingCount: 0,
-      onProgress: (processedNow: number, totalBatchCount: number) => {
-        if (activeSyncRunState?.runId === runId) {
-          activeSyncRunState.processedCount = processedNow;
-          activeSyncRunState.savedCount = processedNow;
-          if (totalBatchCount > activeSyncRunState.totalExpected) {
-            activeSyncRunState.totalExpected = totalBatchCount;
-          }
-        }
-      }
+      remainingCount: 0
     } as any);
 
     if (activeSyncRunState?.runId === runId) {
@@ -7363,106 +7133,11 @@ export async function pullFromRentalGateDirect(
       !rootAuthErr &&
       ((activeSyncRunState?.runId === runId && activeSyncRunState.cancelRequested) || err?.isSyncCancelled)
     );
-    const isPaused = Boolean(
-      !rootAuthErr &&
-      !isCancelled &&
-      ((activeSyncRunState?.runId === runId && activeSyncRunState.pauseRequested) || err?.isSyncPaused)
-    );
-    const isAuthErr = !isCancelled && !isPaused && isRgAuthFailure(effectiveErr);
-    const errMsg = isPaused
-      ? 'SYNC_PAUSED: تم إيقاف المزامنة مؤقتاً بأمان مع حفظ نقطة الاستئناف.'
-      : isCancelled
-        ? 'SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان دون التأثير على البيانات المحفوظة.'
-        : String(effectiveErr?.message || 'فشلت عملية السحب من Rental Gate API.');
+    const isAuthErr = !isCancelled && isRgAuthFailure(effectiveErr);
+    const errMsg = isCancelled
+      ? 'SYNC_CANCELLED: تم إيقاف عملية المزامنة يدوياً بأمان دون التأثير على البيانات المحفوظة.'
+      : String(effectiveErr?.message || 'فشلت عملية السحب من Rental Gate API.');
     const durationMs = Math.max(1, Date.now() - pullStartedMs);
-
-    if (isPaused) {
-      const savedCursor = activeSyncRunState?.lastCursor || JSON.stringify({ page: activeSyncRunState?.currentPage || 0, fetchedCount: activeSyncRunState?.fetchedCount || 0 });
-      await upsertSyncCheckpointSafe(
-        executor,
-        'rental_gate_direct',
-        'paused',
-        activeSyncRunState?.fetchedCount || 0,
-        '',
-        { runId, pausedAt: errIso, pausedBy: actor?.id || 'OPERATOR', pausedPage: activeSyncRunState?.currentPage || 0 },
-        savedCursor
-      );
-      await executor.query(
-        `UPDATE sync_worker_state
-         SET status = 'paused',
-             is_syncing = FALSE,
-             locked_by = '',
-             lock_expires_at = NULL,
-             paused_by = $1::text,
-             paused_at = $2::timestamptz,
-             updated_at = NOW()
-         WHERE id = 'primary'`,
-        [str(actor?.id || 'OPERATOR'), errIso]
-      ).catch(() => undefined);
-      await emitSyncWorkerStatusRealtime(executor, 'syncWorkerPaused', actor?.id || 'OPERATOR').catch(() => undefined);
-      return {
-        syncId: runId,
-        runId,
-        status: 'partial',
-        syncComplete: false,
-        paused: true,
-        cancelled: false,
-        lastCursor: savedCursor,
-        importedCount: activeSyncRunState?.importedCount || 0,
-        updatedCount: activeSyncRunState?.updatedCount || 0,
-        extensionsCount: 0,
-        pagesFetched: activeSyncRunState?.currentPage || 0,
-        durationMs,
-        startedAt: pullStartedIso,
-        finishedAt: errIso,
-        checkpointAt: errIso,
-        changedReservations: [],
-        fetchedCount: activeSyncRunState?.fetchedCount || 0,
-        totalInSource: activeSyncRunState?.totalExpected || 0,
-        savedOrUpdatedCount: activeSyncRunState?.savedCount || 0,
-        dbTotalReservations: 0,
-        sourceEligibleCount: 0,
-        dbEligibleCount: 0,
-        eligibleCountGap: 0,
-        missingEligibleIds: [],
-        extraEligibleDbIds: [],
-        duplicateHandledCount: activeSyncRunState?.duplicateCount || 0,
-        failedCount: 0,
-        failedRecords: [],
-        missingLocalCount: 0,
-        missingSourceIds: [],
-        incompleteEndpoints: [],
-        backfillFailedIds: [],
-        unfetchedSourceGap: 0,
-        reconciliation: {
-          totalInSource: activeSyncRunState?.totalExpected || 0,
-          fetchedCount: activeSyncRunState?.fetchedCount || 0,
-          uniqueSourceCount: activeSyncRunState?.fetchedCount || 0,
-          savedOrUpdatedCount: activeSyncRunState?.savedCount || 0,
-          importedCount: activeSyncRunState?.importedCount || 0,
-          updatedCount: activeSyncRunState?.updatedCount || 0,
-          dbTotalReservations: 0,
-          sourceEligibleCount: 0,
-          dbEligibleCount: 0,
-          eligibleCountGap: 0,
-          missingEligibleIds: [],
-          extraEligibleDbIds: [],
-          duplicateHandledCount: activeSyncRunState?.duplicateCount || 0,
-          excludedFilteredCount: 0,
-          excludedSourceIds: [],
-          rangeFilteredCount: 0,
-          failedCount: 0,
-          failedRecords: [],
-          missingLocalCount: 0,
-          missingSourceIds: [],
-          incompleteEndpoints: [],
-          backfillFailedIds: [],
-          unfetchedSourceGap: 0,
-          syncComplete: false,
-          verifiedAt: errIso
-        }
-      } as SyncIngestResult;
-    }
 
     let alreadyBlockedSameToken = false;
     if (isAuthErr && resolvedRgTokenHash) {
@@ -7674,9 +7349,6 @@ export async function retryFailedSyncRecords(
     phase: 'retrying_failed',
     cancelRequested: false,
     stopRequestedAt: '',
-    pauseRequested: false,
-    pausedAt: '',
-    lastCursor: '',
     processedCount: 0,
     remainingCount: targetIds.length,
     failedCount: 0,

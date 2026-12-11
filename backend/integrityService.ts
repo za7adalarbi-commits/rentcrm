@@ -776,34 +776,10 @@ export async function resolveDataIntegrityIssue(
   const curNeonRaw = curNeonQ.rows[0] || null;
   const beforeSnapshot = curNeonRaw ? { ...curNeonRaw } : neonSnapStored;
 
-  const rgProjection: Record<string, any> = Object.keys(rgSnap).length ? crmCore.buildIntegrityRecordProjection(rgSnap, true) : {};
-  const neonProjection: Record<string, any> = curNeonRaw
+  const rgProjection = Object.keys(rgSnap).length ? crmCore.buildIntegrityRecordProjection(rgSnap, true) : {};
+  const neonProjection = curNeonRaw
     ? crmCore.buildIntegrityRecordProjection(mapReservationRowToClient(curNeonRaw, false), false)
     : neonSnapStored;
-
-  const previewFieldSpecs: Array<{ key: string; labelAr: string }> = [
-    { key: 'statusCode', labelAr: 'كود الحالة' },
-    { key: 'statusAr', labelAr: 'الحالة' },
-    { key: 'customerName', labelAr: 'اسم العميل' },
-    { key: 'customerPhone', labelAr: 'رقم الجوال' },
-    { key: 'startDate', labelAr: 'تاريخ الاستلام' },
-    { key: 'endDate', labelAr: 'تاريخ الإرجاع' },
-    { key: 'carName', labelAr: 'السيارة' },
-    { key: 'companyName', labelAr: 'الشركة' }
-  ];
-  const discrepantFields = previewFieldSpecs
-    .map((spec) => {
-      const rgVal = str(rgProjection?.[spec.key]);
-      const neonVal = str(neonProjection?.[spec.key]);
-      return {
-        field: spec.key,
-        labelAr: spec.labelAr,
-        rgValue: rgVal,
-        neonValue: neonVal,
-        differs: Boolean(rgVal && rgVal !== neonVal)
-      };
-    })
-    .filter((f) => f.differs);
 
   if (previewOnly) {
     return {
@@ -811,13 +787,12 @@ export async function resolveDataIntegrityIssue(
       issue: formatIssueRow(issueRow),
       rgProjection,
       neonProjection,
-      beforeSnapshot,
-      discrepantFields
+      beforeSnapshot
     };
   }
 
-  if (payload.approved !== true) {
-    throw new Error('VALIDATION_ERROR: يجب تأكيد الموافقة اليدوية الصريحة (approved=true) من المبرمج قبل تنفيذ أي تعديل.');
+  if (!payload.approved) {
+    throw new Error('VALIDATION_ERROR: يجب تأكيد الموافقة اليدوية من المبرمج قبل تنفيذ أي تعديل.');
   }
 
   const allowedActions = new Set(['sync_from_rg', 'update_fields', 'mark_resolved', 'ignore', 'dedupe_inspect']);
@@ -835,85 +810,15 @@ export async function resolveDataIntegrityIssue(
     }
     if (curNeonRaw) {
       rollbackSupported = true;
-      const requestedFields = Array.isArray(payload.fieldsToUpdate)
-        ? payload.fieldsToUpdate.map((f: any) => str(f)).filter(Boolean)
-        : [];
-      const discType = str(issueRow.discrepancy_type);
-      const surgicalFields = new Set<string>();
-      if (requestedFields.length > 0) {
-        for (const rf of requestedFields) surgicalFields.add(rf);
-      } else if (resolutionAction === 'update_fields') {
-        if (discType === 'dates_mismatch') {
-          surgicalFields.add('start_date');
-          surgicalFields.add('end_date');
-          surgicalFields.add('extended_until_date');
-        } else if (discType === 'status_mismatch') {
-          surgicalFields.add('original_status_code');
-          surgicalFields.add('internal_status');
-        } else if (discType === 'customer_mismatch') {
-          surgicalFields.add('customer_name');
-          surgicalFields.add('customer_phone');
-        } else if (discType === 'vehicle_company_mismatch') {
-          surgicalFields.add('car_name');
-          surgicalFields.add('company_name');
-        } else if (discType === 'rg_number_in_reservation_number') {
-          surgicalFields.add('reservation_number');
-          surgicalFields.add('reference_number');
-        } else if (discType === 'incomplete_fields') {
-          if (!str(curNeonRaw.customer_name)) surgicalFields.add('customer_name');
-          if (!str(curNeonRaw.customer_phone)) surgicalFields.add('customer_phone');
-          if (!str(curNeonRaw.start_date)) surgicalFields.add('start_date');
-          if (!str(curNeonRaw.end_date)) surgicalFields.add('end_date');
-          if (surgicalFields.size === 0) surgicalFields.add('all');
-        } else {
-          surgicalFields.add('all');
-        }
-      } else {
-        surgicalFields.add('all');
-      }
-
-      const updateAll = surgicalFields.has('all');
-      const wantsField = (snake: string, camel?: string) =>
-        updateAll || surgicalFields.has(snake) || (camel ? surgicalFields.has(camel) : false);
-
       await executor.withTransaction(async (tx) => {
-        const nextCode = wantsField('original_status_code', 'statusCode')
-          ? str(rgProjection.statusCode || curNeonRaw.original_status_code)
-          : str(curNeonRaw.original_status_code);
-        const nextStatus = wantsField('internal_status', 'statusAr')
-          ? str(rgProjection.statusAr || curNeonRaw.internal_status)
-          : str(curNeonRaw.internal_status);
-        const nextCustName = wantsField('customer_name', 'customerName')
-          ? str(rgProjection.customerName || curNeonRaw.customer_name)
-          : str(curNeonRaw.customer_name);
-        const nextCustPhone = wantsField('customer_phone', 'customerPhone')
-          ? str(rgProjection.customerPhone || curNeonRaw.customer_phone)
-          : str(curNeonRaw.customer_phone);
-        const nextStart = wantsField('start_date', 'startDate')
-          ? str(rgProjection.startDate || curNeonRaw.start_date)
-          : str(curNeonRaw.start_date);
-        const nextEnd = wantsField('end_date', 'endDate')
-          ? str(rgProjection.endDate || curNeonRaw.end_date)
-          : str(curNeonRaw.end_date);
-        const nextCar = wantsField('car_name', 'carName')
-          ? str(rgProjection.carName || curNeonRaw.car_name)
-          : str(curNeonRaw.car_name);
-        const nextComp = wantsField('company_name', 'companyName')
-          ? str(rgProjection.companyName || curNeonRaw.company_name)
-          : str(curNeonRaw.company_name);
-        const hasExt = num(curNeonRaw.extensions_count, 0) > 0 || Boolean(curNeonRaw.has_extensions) || num(rgProjection.extensionsCount, 0) > 0;
-        const nextExtendedUntil = (wantsField('extended_until_date', 'extendedUntilDate') || wantsField('end_date', 'endDate'))
-          ? (hasExt ? nextEnd : '')
-          : str(curNeonRaw.extended_until_date);
-        const nextOrigEnd = (wantsField('original_end_date', 'originalEndDate') || (wantsField('end_date', 'endDate') && !hasExt))
-          ? nextEnd
-          : str(curNeonRaw.original_end_date);
-        const nextResNum = wantsField('reservation_number', 'reservationNumber')
-          ? str(rgProjection.sourceReservationId || rgProjection.reservationNumber || curNeonRaw.reservation_number)
-          : str(curNeonRaw.reservation_number);
-        const nextRefNum = wantsField('reference_number', 'referenceNumber')
-          ? str(rgProjection.referenceNumber || curNeonRaw.reference_number)
-          : str(curNeonRaw.reference_number);
+        const nextStatus = str(rgProjection.statusAr || curNeonRaw.internal_status);
+        const nextCode = str(rgProjection.statusCode || curNeonRaw.original_status_code);
+        const nextCustName = str(rgProjection.customerName || curNeonRaw.customer_name);
+        const nextCustPhone = str(rgProjection.customerPhone || curNeonRaw.customer_phone);
+        const nextStart = str(rgProjection.startDate || curNeonRaw.start_date);
+        const nextEnd = str(rgProjection.endDate || curNeonRaw.end_date);
+        const nextCar = str(rgProjection.carName || curNeonRaw.car_name);
+        const nextComp = str(rgProjection.companyName || curNeonRaw.company_name);
 
         await tx.query(
           `UPDATE reservations
@@ -948,47 +853,8 @@ export async function resolveDataIntegrityIssue(
             nowIso
           ]
         );
-        const needsExtraColAlign =
-          discType === 'dates_mismatch' ||
-          discType === 'rg_number_in_reservation_number' ||
-          requestedFields.length > 0 ||
-          str(curNeonRaw.extended_until_date) !== nextExtendedUntil;
-        if (needsExtraColAlign) {
-          await runWithSavepoint(
-            tx,
-            'di_align_extra_res_cols',
-            () =>
-              tx.query(
-                `WITH target AS (SELECT $1::text AS id)
-                 UPDATE reservations r
-                 SET extended_until_date = $2::text,
-                     original_end_date = $3::text,
-                     reservation_number = $4::text,
-                     reference_number = $5::text
-                 FROM target
-                 WHERE r.id = target.id`,
-                [str(curNeonRaw.id), nextExtendedUntil, nextOrigEnd, nextResNum, nextRefNum]
-              ),
-            undefined
-          );
-        }
         const afterQ = await tx.query(`SELECT * FROM reservations WHERE id = $1 LIMIT 1`, [str(curNeonRaw.id)]);
-        afterSnapshot = afterQ.rows[0] || {
-          ...curNeonRaw,
-          original_status_code: nextCode,
-          internal_status: nextStatus,
-          customer_name: nextCustName,
-          customer_phone: nextCustPhone,
-          start_date: nextStart,
-          end_date: nextEnd,
-          extended_until_date: nextExtendedUntil,
-          original_end_date: nextOrigEnd,
-          reservation_number: nextResNum,
-          reference_number: nextRefNum,
-          car_name: nextCar,
-          company_name: nextComp,
-          last_updated_at: nowIso
-        };
+        afterSnapshot = afterQ.rows[0] || {};
       });
     } else if (resolutionAction === 'sync_from_rg') {
       await ingestIncrementalSyncBatch(executor, {
@@ -1115,35 +981,6 @@ export async function rollbackDataIntegrityAction(
         nowIso
       ]
     );
-    if (
-      beforeSnap.extended_until_date !== undefined ||
-      beforeSnap.original_end_date !== undefined ||
-      beforeSnap.reference_number !== undefined
-    ) {
-      await runWithSavepoint(
-        tx,
-        'di_rollback_extra_res_cols',
-        () =>
-          tx.query(
-            `WITH target AS (SELECT $1::text AS id)
-             UPDATE reservations r
-             SET extended_until_date = $2::text,
-                 original_end_date = $3::text,
-                 reservation_number = COALESCE(NULLIF($4::text, ''), r.reservation_number),
-                 reference_number = $5::text
-             FROM target
-             WHERE r.id = target.id`,
-            [
-              resId,
-              str(beforeSnap.extended_until_date),
-              str(beforeSnap.original_end_date),
-              str(beforeSnap.reservation_number),
-              str(beforeSnap.reference_number)
-            ]
-          ),
-        undefined
-      );
-    }
     await tx.query(
       `UPDATE data_integrity_actions
        SET rolled_back = TRUE, rolled_back_at = $2::timestamptz, rolled_back_by_id = $3, rolled_back_by_name = $4

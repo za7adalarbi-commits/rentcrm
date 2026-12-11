@@ -968,41 +968,6 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
   };
 }
 
-const activeTxClients = new WeakSet<object>();
-const nonTxClients = new WeakSet<object>();
-
-export function markActiveTxClient(client: DbClient | null | undefined): void {
-  if (client && typeof client === 'object') {
-    activeTxClients.add(client);
-  }
-}
-
-export function unmarkActiveTxClient(client: DbClient | null | undefined): void {
-  if (client && typeof client === 'object') {
-    activeTxClients.delete(client);
-  }
-}
-
-export function isActiveTxClient(client: DbClient | null | undefined): boolean {
-  if (!client || typeof client !== 'object') return false;
-  return activeTxClients.has(client);
-}
-
-export function markNonTxClient(client: DbClient | DbExecutor | null | undefined): void {
-  if (client && typeof client === 'object') {
-    nonTxClients.add(client);
-  }
-}
-
-function isKnownNonTxClient(client: DbClient | null | undefined): boolean {
-  if (!client || typeof client !== 'object') return false;
-  if (activeTxClients.has(client)) return false;
-  if (nonTxClients.has(client)) return true;
-  if (typeof (client as any).withTransaction === 'function') return true;
-  if (typeof (client as any).connect === 'function') return true;
-  return false;
-}
-
 function isSavepointControlSql(text: string): boolean {
   return /^\s*(SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT|ROLLBACK|COMMIT)\b/i.test(String(text || ''));
 }
@@ -1013,17 +978,6 @@ export async function runWithSavepoint<T>(
   fn: () => Promise<T>,
   fallback?: T
 ): Promise<T> {
-  if (isKnownNonTxClient(client)) {
-    try {
-      return await fn();
-    } catch (err) {
-      if (arguments.length >= 4) {
-        return fallback as T;
-      }
-      throw err;
-    }
-  }
-
   const safeSp = `sp_${String(label || 'step').replace(/[^a-zA-Z0-9_]/g, '_')}`;
   let hasSavepoint = false;
   try {
@@ -1089,7 +1043,7 @@ function createExecutorFromPoolResolver(
     }
   };
 
-  const execObj: DbExecutor = {
+  return {
     async query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>> {
       const pool = resolvePool();
       const sem = telemetryState ? getPoolQuerySemaphore(telemetryState) : localSem!;
@@ -1206,18 +1160,13 @@ function createExecutorFromPoolResolver(
                 }
               }
             };
-            markActiveTxClient(txClient);
-            try {
-              const out = await fn(txClient);
-              if (txAborted) {
-                throw new Error('TRANSACTION_ABORTED: المعاملة في حالة فشل ويجب التراجع عنها (ROLLBACK) بدلاً من الحفظ (COMMIT).');
-              }
-              await client.query('COMMIT');
-              inTx = false;
-              return out;
-            } finally {
-              unmarkActiveTxClient(txClient);
+            const out = await fn(txClient);
+            if (txAborted) {
+              throw new Error('TRANSACTION_ABORTED: المعاملة في حالة فشل ويجب التراجع عنها (ROLLBACK) بدلاً من الحفظ (COMMIT).');
             }
+            await client.query('COMMIT');
+            inTx = false;
+            return out;
           } catch (err) {
             if (telemetryState) {
               telemetryState.transactionFailures += 1;
@@ -1247,8 +1196,6 @@ function createExecutorFromPoolResolver(
       }
     }
   };
-  markNonTxClient(execObj);
-  return execObj;
 }
 
 export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
@@ -1269,28 +1216,23 @@ export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
 
 export function ensureDbExecutor(executor: DbClient | DbExecutor | null | undefined): DbExecutor {
   if (executor && typeof (executor as DbExecutor).withTransaction === 'function') {
-    markNonTxClient(executor as DbExecutor);
     return executor as DbExecutor;
   }
   if (executor && typeof executor.query === 'function') {
     // Wrap a plain DbClient without .withTransaction cleanly so callers never crash with "is not a function"
     if (isDatabaseConfigured()) {
       const poolExec = createPgExecutor();
-      const wrapped: DbExecutor = {
+      return {
         query: executor.query.bind(executor),
         withTransaction: poolExec.withTransaction.bind(poolExec)
       };
-      markNonTxClient(wrapped);
-      return wrapped;
     }
-    const wrapped: DbExecutor = {
+    return {
       query: executor.query.bind(executor),
       async withTransaction<T>(fn: (client: DbClient) => Promise<T>): Promise<T> {
         return fn(executor);
       }
     };
-    markNonTxClient(wrapped);
-    return wrapped;
   }
   return createPgExecutor();
 }

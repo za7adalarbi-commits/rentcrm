@@ -135,9 +135,7 @@ export const TABLE_CODE_REFERENCES: Record<string, string[]> = {
   kb_policies: ['backend/kbService.ts', 'backend/kbLogic.ts'],
   kb_faqs: ['backend/kbService.ts', 'backend/kbLogic.ts'],
   kb_quick_replies: ['backend/kbService.ts', 'backend/kbLogic.ts'],
-  kb_revisions: ['backend/kbService.ts'],
-  followup_card_orders: ['backend/queries.ts', 'backend/devControlCenter.ts'],
-  api_request_logs: ['backend/queries.ts', 'backend/devControlCenter.ts']
+  kb_revisions: ['backend/kbService.ts']
 };
 
 const KNOWN_NEON_SAMPLE_TABLES = new Set(['playing_with_neon']);

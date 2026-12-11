@@ -13,11 +13,6 @@
     return currentUser;
   }
 
-  function isAuthenticated() {
-    var hasToken = Boolean(root.RGApi && typeof root.RGApi.getToken === 'function' && root.RGApi.getToken());
-    return Boolean(currentUser && hasToken);
-  }
-
   function setUser(user) {
     currentUser = user;
   }
@@ -151,7 +146,6 @@
 
   root.RGAuth = {
     getUser: getUser,
-    isAuthenticated: isAuthenticated,
     setUser: setUser,
     updateCurrentUser: updateCurrentUser,
     restoreSession: restoreSession,
