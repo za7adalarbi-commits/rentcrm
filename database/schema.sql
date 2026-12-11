@@ -1079,4 +1079,6 @@ CREATE TABLE IF NOT EXISTS api_request_logs (
 CREATE INDEX IF NOT EXISTS idx_api_request_logs_created ON api_request_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_api_request_logs_status_created ON api_request_logs (status_code, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC);
-
+CREATE INDEX IF NOT EXISTS idx_reservations_last_sync_at ON reservations (last_sync_at DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_reservations_number_active ON reservations (reservation_number) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_checkpoints_updated ON sync_checkpoints (updated_at DESC);

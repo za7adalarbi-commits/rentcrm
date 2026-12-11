@@ -50,6 +50,7 @@ export const INITIAL_SYNC_OVERLAY_STATE: SyncOverlayState = {
 export const FOREGROUND_SYNC_ACTIONS: Readonly<Record<string, true>> = {
   syncRentalGate: true,
   pullReservations: true,
+  resumeCurrentSync: true,
   syncLocalCache: true,
   applyUnifiedConnectionSetup: true,
   importReservationsFromExcel: true,
@@ -66,6 +67,10 @@ const ACTION_COPY_AR: Readonly<Record<string, { title: string; subtitle: string 
   pullReservations: {
     title: 'جاري سحب وتحديث الحجوزات',
     subtitle: 'يتم مطابقة التعديلات الجديدة مع قاعدة البيانات والذاكرة المحلية...',
+  },
+  resumeCurrentSync: {
+    title: 'جاري استئناف سحب الحجوزات',
+    subtitle: 'تتم متابعة السحب من نقطة التوقف المؤقت المحفوظة...',
   },
   syncLocalCache: {
     title: 'جاري مزامنة الذاكرة المحلية',
@@ -101,6 +106,10 @@ const ACTION_COPY_EN: Readonly<Record<string, { title: string; subtitle: string 
   pullReservations: {
     title: 'Pulling Latest Reservations',
     subtitle: 'Matching updates with the server and refreshing local records...',
+  },
+  resumeCurrentSync: {
+    title: 'Resuming Reservations Sync',
+    subtitle: 'Continuing sync safely from the saved pause checkpoint...',
   },
   syncLocalCache: {
     title: 'Synchronizing Local Cache',
