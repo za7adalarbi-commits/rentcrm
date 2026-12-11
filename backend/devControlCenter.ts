@@ -19,6 +19,7 @@ import {
 import * as queries from './queries.js';
 import { queryApiRequestMetrics } from './requestMonitor.js';
 import { testRgApiConnectionSafe } from './rgApiClient.js';
+import { getChangeEventsTelemetry } from './changeTracker.js';
 import { resolveServerConfig } from './serverConfig.js';
 import { getActiveSyncRunState } from './syncService.js';
 import { readServerVersionManifest } from './versionManifest.js';
@@ -58,7 +59,8 @@ export async function getDeveloperControlCenter(
     auditLog,
     outboxStatsRes,
     dbPingRes,
-    serverCfg
+    serverCfg,
+    changeEventsTelemetry
   ] = await runBoundedPromises([
     () => queries.getSyncStatus(executor, session),
     () => queries.getDeveloperSyncDiagnostics(executor, session, payload),
@@ -99,7 +101,8 @@ export async function getDeveloperControlCenter(
         .then((r) => ({ ok: true, latencyMs: Math.max(1, Date.now() - t0), dbName: str(r.rows?.[0]?.db_name), error: '' }))
         .catch((e: any) => ({ ok: false, latencyMs: Math.max(1, Date.now() - t0), dbName: '', error: str(e?.message || e) }));
     },
-    () => resolveServerConfig(executor)
+    () => resolveServerConfig(executor),
+    () => getChangeEventsTelemetry(executor)
   ], 3);
 
   const poolMetrics = getPoolMetrics();
@@ -197,7 +200,8 @@ export async function getDeveloperControlCenter(
       slowQueriesCount: poolMetrics.slowQueriesCount + (syncDiag.slowQueries?.length || 0),
       outboxBacklogCount: outboxStats.pending + outboxStats.retry + outboxStats.deadLetter + outboxStats.failed,
       memory: runtimeMemory,
-      version: versionManifest
+      version: versionManifest,
+      changeEvents: changeEventsTelemetry
     },
     database: {
       connected: dbPingRes.ok,
@@ -217,12 +221,46 @@ export async function getDeveloperControlCenter(
       missingLocalCount: num((recMeta as any).missingLocalCount ?? (activeRunSnap as any)?.remainingCount, 0),
       checkpoint,
       outbox: outboxStats,
+      changeEvents: changeEventsTelemetry,
       failedLogs: (syncDiag.failedLogs || []).slice(0, 15),
       slowLogs: (syncDiag.slowLogs || []).slice(0, 15)
     },
     requestMonitor,
     errorCenter,
     auditLog
+  };
+}
+
+export async function getUpdateSyncTelemetry(
+  executor: DbExecutor,
+  session: AuthSession
+) {
+  assertDeveloperAccess(session);
+  const t0 = Date.now();
+  const [changeEvents, syncStatus, dbPingRes] = await Promise.all([
+    getChangeEventsTelemetry(executor),
+    queries.getSyncStatus(executor, session),
+    executor.query(`SELECT NOW() AS server_time, current_database() AS db_name`)
+      .then((r) => ({ ok: true, latencyMs: Math.max(1, Date.now() - t0), dbName: str(r.rows?.[0]?.db_name), error: '' }))
+      .catch((e: any) => ({ ok: false, latencyMs: Math.max(1, Date.now() - t0), dbName: '', error: str(e?.message || e) }))
+  ]);
+  return {
+    checkedAt: new Date().toISOString(),
+    version: readServerVersionManifest(),
+    changeEvents,
+    database: {
+      connected: dbPingRes.ok,
+      latencyMs: dbPingRes.latencyMs,
+      dbName: dbPingRes.dbName || 'postgres',
+      error: dbPingRes.error
+    },
+    syncWorker: {
+      status: str(syncStatus.workerStatus),
+      isSyncing: Boolean(syncStatus.isSyncing),
+      lastSuccessAt: str(syncStatus.lastSuccessAt),
+      lastRunAt: str(syncStatus.lastRunAt),
+      consecutiveErrors: num(syncStatus.consecutiveErrors, 0)
+    }
   };
 }
 

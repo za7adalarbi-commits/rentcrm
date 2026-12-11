@@ -11643,13 +11643,22 @@
 
   function normalizeVersionManifest(raw) {
     var obj = (raw && typeof raw === 'object') ? raw : {};
-    var ver = normalizeStr(obj.version || obj.buildId || obj.appVersion || obj.release);
+    var ver = normalizeStr(obj.version || obj.latestVersion || obj.buildId || obj.appVersion || obj.release);
     var buildId = normalizeStr(obj.buildId || ver);
-    var builtAt = normalizeStr(obj.builtAt || obj.timestamp || '');
+    var builtAt = normalizeStr(obj.builtAt || obj.releaseDate || obj.timestamp || '');
     return {
       version: ver,
+      currentVersion: normalizeStr(obj.currentVersion || ver),
+      latestVersion: normalizeStr(obj.latestVersion || ver),
+      minSupportedVersion: normalizeStr(obj.minSupportedVersion || ''),
       buildId: buildId,
-      builtAt: builtAt
+      builtAt: builtAt,
+      releaseDate: normalizeStr(obj.releaseDate || builtAt),
+      changelog: Array.isArray(obj.changelog) ? obj.changelog.map(normalizeStr).filter(Boolean) : [],
+      packageUrl: normalizeStr(obj.packageUrl || '/version.json'),
+      bundleSizeBytes: Math.max(0, Math.floor(toNum(obj.bundleSizeBytes, 0))),
+      integrityHash: normalizeStr(obj.integrityHash || '').toLowerCase(),
+      assets: (obj.assets && typeof obj.assets === 'object' && !Array.isArray(obj.assets)) ? obj.assets : {}
     };
   }
 
@@ -12756,6 +12765,332 @@
     return filtered;
   }
 
+  /* ============================================================================
+   * SILENT AUTO-UPDATE FSM, WORK RECOVERY, REALTIME SYNC FSM & CONFLICT MODEL
+   * ============================================================================ */
+
+  var UPDATE_FSM_STATES = {
+    IDLE: 'IDLE',
+    CHECKING: 'CHECKING',
+    DOWNLOADING: 'DOWNLOADING',
+    VERIFYING: 'VERIFYING',
+    READY: 'READY',
+    APPLYING: 'APPLYING',
+    COMPLETED: 'COMPLETED',
+    FAILED: 'FAILED',
+    ROLLBACK: 'ROLLBACK'
+  };
+
+  var UPDATE_FSM_TRANSITIONS = {
+    IDLE: ['IDLE', 'CHECKING', 'COMPLETED'],
+    CHECKING: ['CHECKING', 'IDLE', 'DOWNLOADING', 'READY', 'FAILED', 'COMPLETED'],
+    DOWNLOADING: ['DOWNLOADING', 'VERIFYING', 'READY', 'FAILED', 'ROLLBACK'],
+    VERIFYING: ['VERIFYING', 'READY', 'FAILED', 'ROLLBACK'],
+    READY: ['READY', 'APPLYING', 'CHECKING', 'FAILED', 'ROLLBACK', 'IDLE'],
+    APPLYING: ['APPLYING', 'COMPLETED', 'FAILED', 'ROLLBACK'],
+    COMPLETED: ['COMPLETED', 'IDLE', 'CHECKING'],
+    FAILED: ['FAILED', 'IDLE', 'CHECKING', 'ROLLBACK'],
+    ROLLBACK: ['ROLLBACK', 'IDLE', 'CHECKING', 'FAILED']
+  };
+
+  function isValidUpdateFsmTransition(fromState, toState) {
+    var fromKey = normalizeStr(fromState || UPDATE_FSM_STATES.IDLE).toUpperCase();
+    var toKey = normalizeStr(toState).toUpperCase();
+    if (!UPDATE_FSM_STATES[toKey]) return false;
+    var allowed = UPDATE_FSM_TRANSITIONS[fromKey];
+    return Array.isArray(allowed) && allowed.indexOf(toKey) !== -1;
+  }
+
+  function createUpdateFsmState(currentVersionOrOpts) {
+    var nowIso = new Date().toISOString();
+    var verStr = (currentVersionOrOpts && typeof currentVersionOrOpts === 'object')
+      ? normalizeStr(currentVersionOrOpts.currentVersion || 'dev')
+      : normalizeStr(currentVersionOrOpts || 'dev');
+    return {
+      state: UPDATE_FSM_STATES.IDLE,
+      currentVersion: verStr || 'dev',
+      targetVersion: '',
+      minSupportedVersion: '',
+      bundleSizeBytes: 0,
+      downloadPct: 0,
+      integrityHash: '',
+      verificationStatus: 'pending',
+      safeToApply: true,
+      deferredReasons: [],
+      rollbackVersion: '',
+      bootFailures: 0,
+      lastError: '',
+      lastCheckAt: '',
+      updatedAt: nowIso
+    };
+  }
+
+  function transitionUpdateFsm(prevState, nextState, patch) {
+    var cur = (prevState && typeof prevState === 'object') ? prevState : createUpdateFsmState('');
+    var target = normalizeStr(nextState).toUpperCase();
+    if (!isValidUpdateFsmTransition(cur.state, target)) {
+      return Object.assign({}, cur, {
+        state: UPDATE_FSM_STATES.FAILED,
+        lastError: 'INVALID_UPDATE_FSM_TRANSITION:' + String(cur.state) + '->' + target,
+        updatedAt: new Date().toISOString()
+      });
+    }
+    return Object.assign({}, cur, patch && typeof patch === 'object' ? patch : {}, {
+      state: target,
+      updatedAt: new Date().toISOString()
+    });
+  }
+
+  function verifySha256HexEqual(expectedHex, actualHex) {
+    var exp = normalizeStr(expectedHex).toLowerCase();
+    var act = normalizeStr(actualHex).toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(exp) || !/^[a-f0-9]{64}$/.test(act)) return false;
+    var diff = 0;
+    for (var i = 0; i < 64; i++) {
+      diff |= exp.charCodeAt(i) ^ act.charCodeAt(i);
+    }
+    return diff === 0;
+  }
+
+  function verifyManifestMetadata(manifest) {
+    var m = normalizeVersionManifest(manifest);
+    if (!m.version || !m.latestVersion) {
+      return { valid: false, reason: 'MISSING_VERSION' };
+    }
+    if (m.integrityHash && !/^[a-f0-9]{64}$/.test(m.integrityHash)) {
+      return { valid: false, reason: 'INVALID_INTEGRITY_HASH' };
+    }
+    return { valid: true, manifest: m };
+  }
+
+  function evaluateSafeUpdatePoint(ctx) {
+    var c = (ctx && typeof ctx === 'object') ? ctx : {};
+    var reasons = [];
+    if (c.hasInFlightMutations) reasons.push('inflight_mutations');
+    if (c.isSyncing) reasons.push('active_sync');
+    if (c.isPulling) reasons.push('active_rg_pull');
+    if (c.hasOpenModal) reasons.push('open_modal');
+    if (c.hasUnsavedChanges) reasons.push('unsaved_changes');
+    if (c.hasDirtyDrafts) reasons.push('dirty_form_drafts');
+    var hasBusyIo = c.hasInFlightMutations || c.isSyncing || c.isPulling;
+    return {
+      safe: reasons.length === 0,
+      reasons: reasons,
+      deferMs: reasons.length === 0 ? 0 : (hasBusyIo ? 800 : 2500)
+    };
+  }
+
+  function shouldTriggerRollback(ctx) {
+    var c = (ctx && typeof ctx === 'object') ? ctx : {};
+    if (c.verifyFailed) {
+      return { shouldRollback: true, reason: 'checksum_verification_failed' };
+    }
+    var bootFails = Math.max(0, Math.floor(toNum(c.bootFailures, 0)));
+    if (bootFails >= 2) {
+      return { shouldRollback: true, reason: 'boot_crash_loop_detected' };
+    }
+    return { shouldRollback: false, reason: '' };
+  }
+
+  function serializeWorkRecoveryState(snapshot) {
+    var s = (snapshot && typeof snapshot === 'object') ? snapshot : {};
+    var cleanDrafts = [];
+    if (Array.isArray(s.drafts)) {
+      for (var i = 0; i < Math.min(s.drafts.length, 40); i++) {
+        var d = s.drafts[i];
+        if (!d || typeof d !== 'object') continue;
+        cleanDrafts.push({
+          id: normalizeStr(d.id || ''),
+          name: normalizeStr(d.name || ''),
+          selector: normalizeStr(d.selector || ''),
+          tag: normalizeStr(d.tag || ''),
+          value: typeof d.value === 'string' ? d.value.slice(0, 8000) : String(d.value || ''),
+          checked: Boolean(d.checked)
+        });
+      }
+    }
+    return JSON.stringify({
+      v: 1,
+      userId: normalizeStr(s.userId || ''),
+      route: normalizeStr(s.route || ''),
+      filters: (s.filters && typeof s.filters === 'object') ? s.filters : {},
+      openReservationId: normalizeStr(s.openReservationId || ''),
+      openProblemId: normalizeStr(s.openProblemId || ''),
+      openCustomerId: normalizeStr(s.openCustomerId || ''),
+      scrollTop: Math.max(0, Math.floor(toNum(s.scrollTop, 0))),
+      pendingOfflineCount: Math.max(0, Math.floor(toNum(s.pendingOfflineCount, 0))),
+      fromVersion: normalizeStr(s.fromVersion || ''),
+      toVersion: normalizeStr(s.toVersion || ''),
+      drafts: cleanDrafts,
+      capturedAt: Math.floor(toNum(s.capturedAt, Date.now()))
+    });
+  }
+
+  function parseWorkRecoveryState(rawJson, currentUserId, maxAgeMs) {
+    if (!rawJson || typeof rawJson !== 'string') return null;
+    try {
+      var parsed = JSON.parse(rawJson);
+      if (!parsed || typeof parsed !== 'object' || parsed.v !== 1) return null;
+      var uid = normalizeStr(currentUserId || '');
+      if (parsed.userId && uid && parsed.userId !== uid) return null;
+      var ageLimit = Math.max(10000, Math.floor(toNum(maxAgeMs, 180000)));
+      if (parsed.capturedAt && (Date.now() - Number(parsed.capturedAt)) > ageLimit) {
+        return null;
+      }
+      return parsed;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  var REALTIME_SYNC_STATES = {
+    CONNECTED: 'CONNECTED',
+    RECONNECTING: 'RECONNECTING',
+    DISCONNECTED: 'DISCONNECTED',
+    SYNCING: 'SYNCING',
+    SYNCED: 'SYNCED',
+    ERROR: 'ERROR'
+  };
+
+  function createRealtimeSyncFsmState() {
+    return {
+      state: REALTIME_SYNC_STATES.DISCONNECTED,
+      transport: 'idle',
+      lastSeq: 0,
+      receivedEventsCount: 0,
+      pendingEventsCount: 0,
+      failedEventsCount: 0,
+      lastLatencyMs: 0,
+      avgLatencyMs: 0,
+      lastSyncedAt: '',
+      lastError: '',
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  function transitionRealtimeSyncState(prevState, nextState, patch) {
+    var cur = (prevState && typeof prevState === 'object') ? prevState : createRealtimeSyncFsmState();
+    var target = normalizeStr(nextState).toUpperCase();
+    if (!REALTIME_SYNC_STATES[target]) target = REALTIME_SYNC_STATES.ERROR;
+    return Object.assign({}, cur, patch && typeof patch === 'object' ? patch : {}, {
+      state: target,
+      updatedAt: new Date().toISOString()
+    });
+  }
+
+  function dedupeRealtimeEventWindow(seenMap, key, nowMs, ttlMs) {
+    var map = (seenMap && typeof seenMap === 'object') ? seenMap : {};
+    var k = normalizeStr(key);
+    if (!k) return { duplicate: false, seenMap: map };
+    var now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
+    var ttl = Math.max(5000, Math.floor(toNum(ttlMs, 120000)));
+    var prevTs = Number(map[k] || 0);
+    if (prevTs > 0 && (now - prevTs) < ttl) {
+      return { duplicate: true, seenMap: map };
+    }
+    map[k] = now;
+    var keys = Object.keys(map);
+    if (keys.length > 400) {
+      for (var i = 0; i < keys.length; i++) {
+        var ek = keys[i];
+        if ((now - Number(map[ek] || 0)) >= ttl || keys.length - i > 320) {
+          delete map[ek];
+        }
+      }
+    }
+    return { duplicate: false, seenMap: map };
+  }
+
+  var CONFLICT_FIELD_LABELS_AR = {
+    internalStatus: 'حالة الحجز',
+    status: 'الحالة',
+    priority: 'الأولوية',
+    pinnedNote: 'الملاحظة المثبتة',
+    lastUpdateText: 'آخر تحديث',
+    companyName: 'الشركة',
+    branchName: 'الفرع',
+    paymentStatus: 'حالة الدفع',
+    notes: 'الملاحظات',
+    content: 'محتوى الملاحظة',
+    title: 'العنوان',
+    action: 'الإجراء',
+    followUpDate: 'تاريخ المتابعة',
+    followUpTime: 'وقت المتابعة',
+    assignedEmployeeNames: 'الموظفون المسندون',
+    customerName: 'اسم العميل',
+    customerPhone: 'جوال العميل',
+    carName: 'السيارة',
+    plateNumber: 'رقم اللوحة',
+    fullName: 'الاسم الكامل',
+    phone: 'الجوال',
+    email: 'البريد الإلكتروني',
+    followUp: 'المتابعة',
+    details: 'التفاصيل',
+    problem: 'تفاصيل المشكلة'
+  };
+
+  function buildConflictResolutionModel(conflictDetail, localDraft) {
+    var d = (conflictDetail && typeof conflictDetail === 'object') ? conflictDetail : {};
+    var srv = (d.serverRecord && typeof d.serverRecord === 'object') ? d.serverRecord : {};
+    var draft = (localDraft && typeof localDraft === 'object') ? localDraft : {};
+    var conflictingSet = {};
+    if (Array.isArray(d.conflictingFields)) {
+      d.conflictingFields.forEach(function (cf) {
+        if (cf) conflictingSet[String(cf)] = true;
+      });
+    }
+    var ignoredKeys = {
+      _keepOptimisticCache: true,
+      _spamChecked: true,
+      _replayingOfflineQueue: true,
+      clientRequestId: true,
+      originTabId: true,
+      expectedUpdatedAt: true,
+      expectedRowVersion: true,
+      baseSnapshot: true,
+      reservationId: true,
+      problemId: true,
+      followUpId: true,
+      customerId: true,
+      employeeId: true,
+      noteId: true
+    };
+    var candidateKeys = [];
+    Object.keys(draft).forEach(function (k) {
+      if (!ignoredKeys[k] && candidateKeys.indexOf(k) === -1) candidateKeys.push(k);
+    });
+    Object.keys(conflictingSet).forEach(function (k) {
+      if (!ignoredKeys[k] && candidateKeys.indexOf(k) === -1) candidateKeys.push(k);
+    });
+    var fields = [];
+    for (var i = 0; i < candidateKeys.length; i++) {
+      var fk = candidateKeys[i];
+      var lVal = draft[fk];
+      var sVal = srv[fk];
+      if (lVal === undefined && !conflictingSet[fk]) continue;
+      fields.push({
+        field: fk,
+        labelAr: CONFLICT_FIELD_LABELS_AR[fk] || fk,
+        localValue: lVal === undefined ? '' : lVal,
+        serverValue: sVal === undefined ? '' : sVal,
+        isConflicting: Boolean(conflictingSet[fk]) || (lVal !== undefined && sVal !== undefined && String(lVal) !== String(sVal))
+      });
+    }
+    return {
+      action: normalizeStr(d.action),
+      entityType: normalizeStr(d.entityType || 'Record'),
+      entityId: normalizeStr(d.entityId || srv.id || ''),
+      message: normalizeStr(d.message).replace(/^CONFLICT_STALE_DATA:\s*/i, ''),
+      expectedRowVersion: d.expectedRowVersion != null ? Number(d.expectedRowVersion) : null,
+      serverRowVersion: d.serverRowVersion != null ? Number(d.serverRowVersion) : (srv.rowVersion != null ? Number(srv.rowVersion) : null),
+      expectedUpdatedAt: normalizeStr(d.expectedUpdatedAt),
+      serverUpdatedAt: normalizeStr(d.serverUpdatedAt || srv.updatedAt || srv.lastUpdatedAt),
+      serverRecord: srv,
+      localDraft: draft,
+      fields: fields
+    };
+  }
+
   return {
     ROLES: ROLES,
     ROLE_LABELS: ROLE_LABELS,
@@ -13092,6 +13427,21 @@
     FOLLOWUP_KANBAN_COLUMNS: FOLLOWUP_KANBAN_COLUMNS,
     resolveFollowUpKanbanBucketKey: resolveFollowUpKanbanBucketKey,
     sortKanbanCardsBySavedOrder: sortKanbanCardsBySavedOrder,
-    computeReorderPositions: computeReorderPositions
+    computeReorderPositions: computeReorderPositions,
+    UPDATE_FSM_STATES: UPDATE_FSM_STATES,
+    isValidUpdateFsmTransition: isValidUpdateFsmTransition,
+    createUpdateFsmState: createUpdateFsmState,
+    transitionUpdateFsm: transitionUpdateFsm,
+    verifySha256HexEqual: verifySha256HexEqual,
+    verifyManifestMetadata: verifyManifestMetadata,
+    evaluateSafeUpdatePoint: evaluateSafeUpdatePoint,
+    shouldTriggerRollback: shouldTriggerRollback,
+    serializeWorkRecoveryState: serializeWorkRecoveryState,
+    parseWorkRecoveryState: parseWorkRecoveryState,
+    REALTIME_SYNC_STATES: REALTIME_SYNC_STATES,
+    createRealtimeSyncFsmState: createRealtimeSyncFsmState,
+    transitionRealtimeSyncState: transitionRealtimeSyncState,
+    dedupeRealtimeEventWindow: dedupeRealtimeEventWindow,
+    buildConflictResolutionModel: buildConflictResolutionModel
   };
 }));

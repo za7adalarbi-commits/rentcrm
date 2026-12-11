@@ -275,7 +275,42 @@
   var localMetaByNs = {};
   var optimisticRollbackStack = [];
   var notifMutationStateByNs = {};
+  var deltaSeqByNs = {};
+  var lastDeltaSyncCountsByNs = {};
   var NOTIF_TOMBSTONE_SESSION_KEY = 'rg_crm_ntf_tombstones_v1';
+
+  function getDeltaCursor(nsOverride) {
+    var ns = String(nsOverride || getCacheNamespace() || 'default');
+    if (typeof deltaSeqByNs[ns] === 'number' && deltaSeqByNs[ns] > 0) {
+      return deltaSeqByNs[ns];
+    }
+    var stored = Number(safeStorageGet('rg_crm_delta_seq_' + ns) || 0);
+    if (isFinite(stored) && stored > 0) {
+      deltaSeqByNs[ns] = Math.floor(stored);
+      return deltaSeqByNs[ns];
+    }
+    return 0;
+  }
+
+  function setDeltaCursor(seq, nsOverride) {
+    var ns = String(nsOverride || getCacheNamespace() || 'default');
+    var numSeq = Math.floor(Number(seq || 0));
+    if (!isFinite(numSeq) || numSeq <= 0) {
+      deltaSeqByNs[ns] = 0;
+      safeStorageSet('rg_crm_delta_seq_' + ns, '');
+      return 0;
+    }
+    var prev = getDeltaCursor(ns);
+    var nextVal = Math.max(prev, numSeq);
+    deltaSeqByNs[ns] = nextVal;
+    safeStorageSet('rg_crm_delta_seq_' + ns, String(nextVal));
+    return nextVal;
+  }
+
+  function getLastDeltaSyncCounts(nsOverride) {
+    var ns = String(nsOverride || getCacheNamespace() || 'default');
+    return lastDeltaSyncCountsByNs[ns] ? Object.assign({}, lastDeltaSyncCountsByNs[ns]) : null;
+  }
 
   function cloneForRollback(val) {
     try { return JSON.parse(JSON.stringify(val)); } catch (_e) { return val; }
@@ -12162,6 +12197,98 @@
       });
     }
 
+    var chCust = Array.isArray(delta.changedCustomers) ? delta.changedCustomers : [];
+    if (chCust.length > 0) {
+      touchedScopes.customers = true;
+      customersDirtyByNs[ns] = true;
+      if (localCustomersByNs[ns] && core && core.mergeDeltaRecords) {
+        localCustomersByNs[ns].list = core.mergeDeltaRecords(localCustomersByNs[ns].list || [], chCust, 'id');
+      }
+      if (core && core.mergeDeltaRecords) {
+        patchCachedScopes(['customers'], function (data, actName) {
+          if (actName === 'getCustomers' && Array.isArray(data.items)) {
+            return Object.assign({}, data, { items: core.mergeDeltaRecords(data.items, chCust, 'id') });
+          }
+          if (actName === 'getCustomerDetails' && data.customer && data.customer.id) {
+            var matchedC = chCust.find(function (c) { return c && c.id === data.customer.id; });
+            if (matchedC) return Object.assign({}, data, { customer: Object.assign({}, data.customer, matchedC) });
+          }
+          return undefined;
+        });
+      }
+      extraInvalidates.push('customers');
+    }
+
+    var chCustNotes = Array.isArray(delta.changedCustomerNotes) ? delta.changedCustomerNotes : [];
+    if (chCustNotes.length > 0) {
+      touchedScopes.customers = true;
+      extraInvalidates.push('customers', 'reservations', 'problems');
+      if (core && core.mergeDeltaRecords) {
+        patchCachedScopes(['customers', 'reservations'], function (data, actName) {
+          if (actName === 'getCustomerDetails' && data.customer && data.customer.id) {
+            var notesForCust = chCustNotes.filter(function (n) { return n && n.customerId === data.customer.id; });
+            if (notesForCust.length > 0) {
+              return Object.assign({}, data, { notes: core.mergeDeltaRecords(data.notes || [], notesForCust, 'id') });
+            }
+          }
+          return undefined;
+        });
+      }
+    }
+
+    var chFuHist = Array.isArray(delta.changedFollowUpHistory) ? delta.changedFollowUpHistory : [];
+    if (chFuHist.length > 0) {
+      touchedScopes.followUps = true;
+      touchedScopes.reservations = true;
+      extraInvalidates.push('followUps', 'reservations');
+      if (localDetailsByNs[ns] && core && core.mergeDeltaRecords) {
+        chFuHist.forEach(function (fh) {
+          if (fh && fh.reservationId && localDetailsByNs[ns][fh.reservationId]) {
+            var det = localDetailsByNs[ns][fh.reservationId];
+            det.followUpHistory = core.mergeDeltaRecords(det.followUpHistory || [], [fh], 'id');
+          }
+        });
+      }
+    }
+
+    var chPrbUpd = Array.isArray(delta.changedProblemUpdates) ? delta.changedProblemUpdates : [];
+    if (chPrbUpd.length > 0) {
+      touchedScopes.problems = true;
+      extraInvalidates.push('problems', 'reservations');
+      if (core && core.mergeDeltaRecords) {
+        patchCachedScopes(['problems'], function (data, actName) {
+          if (actName === 'getProblemDetails' && data.problem && data.problem.id) {
+            var ups = chPrbUpd.filter(function (u) { return u && u.problemId === data.problem.id; });
+            if (ups.length > 0) {
+              return Object.assign({}, data, { updates: core.mergeDeltaRecords(data.updates || [], ups, 'id') });
+            }
+          }
+          return undefined;
+        });
+      }
+    }
+
+    var chExts = Array.isArray(delta.changedExtensions) ? delta.changedExtensions : [];
+    if (chExts.length > 0) {
+      touchedScopes.reservations = true;
+      touchedScopes.dashboard = true;
+      extraInvalidates.push('reservations', 'dashboard', 'reports');
+      if (localDetailsByNs[ns] && core && core.mergeDeltaRecords) {
+        chExts.forEach(function (ex) {
+          if (ex && ex.reservationId && localDetailsByNs[ns][ex.reservationId]) {
+            var det = localDetailsByNs[ns][ex.reservationId];
+            det.extensions = core.mergeDeltaRecords(det.extensions || [], [ex], 'id');
+          }
+        });
+      }
+    }
+
+    var chActivity = Array.isArray(delta.changedActivityLogs) ? delta.changedActivityLogs : [];
+    if (chActivity.length > 0) {
+      touchedScopes.activity = true;
+      extraInvalidates.push('activity');
+    }
+
     if (delta.hasMoreReservations) extraInvalidates.push('reservations', 'todayRadar');
     if (delta.hasMoreFollowUps) extraInvalidates.push('followUps');
     if (delta.hasMoreProblems) extraInvalidates.push('problems');
@@ -12181,6 +12308,25 @@
       }
     }
 
+    if (typeof delta.latestSeq === 'number' && delta.latestSeq > 0) {
+      setDeltaCursor(delta.latestSeq, ns);
+    }
+
+    lastDeltaSyncCountsByNs[ns] = {
+      reservations: chRes.length,
+      followUps: chFu.length,
+      problems: chPrb.length,
+      customers: chCust.length,
+      customerNotes: chCustNotes.length,
+      followUpHistory: chFuHist.length,
+      problemUpdates: chPrbUpd.length,
+      extensions: chExts.length,
+      activityLogs: chActivity.length,
+      events: Array.isArray(delta.events) ? delta.events.length : 0,
+      latestSeq: Number(delta.latestSeq || getDeltaCursor(ns) || 0),
+      at: Date.now()
+    };
+
     if (delta.syncVersion && root.RGIdbCache && typeof root.RGIdbCache.recordServerSyncState === 'function') {
       root.RGIdbCache.recordServerSyncState(ns, {
         syncEpoch: 'v' + String(delta.syncVersion),
@@ -12188,7 +12334,7 @@
       }).catch(function () {});
     }
 
-    return { changedScopes: Object.keys(touchedScopes) };
+    return { changedScopes: Object.keys(touchedScopes), latestSeq: getDeltaCursor(ns) };
   }
 
   var clientSpamStateByToken = {};
@@ -13085,8 +13231,9 @@
         }
         var conflictInfo = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : null;
         var conflictSrvRec = conflictInfo && conflictInfo.serverRecord && conflictInfo.serverRecord.id ? conflictInfo.serverRecord : null;
-        if (payload && payload._keepOptimisticCache) {
-          var rolledBack = restoreLatestOptimisticSnapshot(action);
+        var isStaleConflictErr = Boolean(parsed && parsed.error === 'CONFLICT_STALE_DATA');
+        if ((payload && payload._keepOptimisticCache) || isStaleConflictErr) {
+          var rolledBack = (payload && payload._keepOptimisticCache) ? restoreLatestOptimisticSnapshot(action) : null;
           if (conflictSrvRec) {
             if (conflictInfo.entityType === 'Problem') {
               patchCachedScopes(['problems'], function (data, actName, entryKey) {
@@ -13132,6 +13279,13 @@
                 detail: {
                   action: action,
                   rolledBack: rolledBack,
+                  localDraft: cloneForRollback(payload || {}),
+                  expectedRowVersion: (payload && payload.expectedRowVersion !== undefined) ? payload.expectedRowVersion : null,
+                  expectedUpdatedAt: (payload && payload.expectedUpdatedAt) || '',
+                  entityType: (conflictInfo && conflictInfo.entityType) || '',
+                  entityId: (conflictInfo && conflictInfo.entityId) || (conflictSrvRec && conflictSrvRec.id) || '',
+                  serverRowVersion: (conflictInfo && conflictInfo.serverRowVersion !== undefined) ? conflictInfo.serverRowVersion : (conflictSrvRec && conflictSrvRec.rowVersion !== undefined ? conflictSrvRec.rowVersion : null),
+                  serverUpdatedAt: (conflictInfo && conflictInfo.serverUpdatedAt) || (conflictSrvRec && conflictSrvRec.updatedAt) || '',
                   serverRecord: conflictSrvRec,
                   conflictingFields: (conflictInfo && Array.isArray(conflictInfo.conflictingFields)) ? conflictInfo.conflictingFields : [],
                   message: (parsed && parsed.message) || '',
@@ -13497,6 +13651,9 @@
     hydrationPromises = {};
     detectedServerSyncMeta = null;
     _cachedConnInfo = null;
+    deltaSeqByNs = {};
+    lastDeltaSyncCountsByNs = {};
+    safeStorageSet('rg_crm_delta_seq_' + getCacheNamespace(), '');
 
     var report = {
       indexedDb: false,
@@ -13685,6 +13842,9 @@
     getOfflineQueueStatus: getOfflineQueueStatus,
     syncOfflineQueue: syncOfflineQueue,
     applyDeltaSyncToCache: applyDeltaSyncToCache,
+    getDeltaCursor: getDeltaCursor,
+    setDeltaCursor: setDeltaCursor,
+    getLastDeltaSyncCounts: getLastDeltaSyncCounts,
     abortRequest: abortRequest,
     getMutationSeq: function () { return mutationOutcomeSeq; },
     getLastMutationOutcome: function (afterSeq) {

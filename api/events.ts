@@ -1,4 +1,5 @@
-import { requireAuth } from '../backend/auth.js';
+import { markChangeEventsDelivered, queryChangeEventsForSession } from '../backend/changeTracker.js';
+import { requireAuth, type AuthSession } from '../backend/auth.js';
 import {
   createPgExecutor,
   ensureSchemaInitialized,
@@ -46,13 +47,14 @@ export default async function handler(req: any, res: any) {
   }
 
   let userId = 'sandbox';
+  let authedSession: AuthSession | null = null;
   let sharedPgExec: ReturnType<typeof createPgExecutor> | null = null;
   if (isDatabaseConfigured()) {
     try {
       sharedPgExec = createPgExecutor();
       await ensureSchemaInitialized(sharedPgExec);
-      const session = await requireAuth(sharedPgExec, rawToken);
-      userId = session.user.id;
+      authedSession = await requireAuth(sharedPgExec, rawToken);
+      userId = authedSession.user.id;
     } catch (err: any) {
       res.status(401).json({
         success: false,
@@ -203,7 +205,41 @@ export default async function handler(req: any, res: any) {
     ensurePgRealtimeListener(getDatabaseUrl());
   }
 
-  if (transport === 'pg' && sharedPgExec) {
+  if (transport === 'pg' && sharedPgExec && authedSession) {
+    try {
+      const changeCatchup = await queryChangeEventsForSession(sharedPgExec, authedSession, {
+        afterSeq: sinceSeq,
+        limit: sinceSeq > 0 ? 50 : 1
+      });
+      if (sinceSeq > 0 && changeCatchup.events.length > 0) {
+        const deliveredIds: string[] = [];
+        for (const ce of changeCatchup.events) {
+          if (ce.seq > lastSeq) lastSeq = ce.seq;
+          deliveredIds.push(ce.eventId);
+          const evData = {
+            type: 'delta',
+            action: ce.operationType || 'delta',
+            entityType: ce.entityType,
+            entityIds: ce.entityId ? [ce.entityId] : [],
+            changedFields: ce.changedFields,
+            eventId: ce.eventId,
+            seq: ce.seq,
+            rowVersion: ce.rowVersion,
+            actorId: ce.employeeId,
+            at: ce.createdAt,
+            emittedAtMs: Date.now(),
+            version: ce.seq
+          };
+          writeSse(`id: ${ce.seq}\nevent: crm\ndata: ${JSON.stringify(evData)}\n\n`);
+        }
+        void markChangeEventsDelivered(sharedPgExec, deliveredIds);
+      } else if (changeCatchup.latestSeq > lastSeq) {
+        lastSeq = changeCatchup.latestSeq;
+      }
+    } catch {
+      // Fall through to legacy realtime_events catch-up
+    }
+
     try {
       if (sinceSeq > 0) {
         const missed = await sharedPgExec.query<{
@@ -216,7 +252,7 @@ export default async function handler(req: any, res: any) {
         }>(
           `SELECT seq, event_type, operation, actor_id, payload, created_at
            FROM realtime_events
-           WHERE seq > $1
+           WHERE seq > $1::bigint
            ORDER BY seq ASC
            LIMIT 20`,
           [sinceSeq]
@@ -229,8 +265,10 @@ export default async function handler(req: any, res: any) {
             type: (r.event_type || payloadObj.type || 'delta') as any,
             action: String(payloadObj.action || r.operation || 'delta'),
             at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || new Date().toISOString()),
+            emittedAtMs: Date.now(),
             actorId: String(r.actor_id || payloadObj.actorId || ''),
             scopes: Array.isArray(payloadObj.scopes) ? payloadObj.scopes : [],
+            seq: seqNum,
             version: seqNum
           };
           writeSse(`id: ${seqNum}\nevent: crm\ndata: ${JSON.stringify(evData)}\n\n`);
@@ -253,11 +291,20 @@ export default async function handler(req: any, res: any) {
 
   const unsubscribe = subscribeCrmEvents((ev) => {
     if (closed || res.writableEnded) return;
-    if (typeof ev.version === 'number' && ev.version > lastSeq) {
-      lastSeq = ev.version;
+    const seqVal = Number(ev.seq || ev.version || 0) || 0;
+    if (seqVal > lastSeq) {
+      lastSeq = seqVal;
     }
-    const frameId = ev.version ? `id: ${ev.version}\n` : '';
-    writeSse(`${frameId}event: crm\ndata: ${JSON.stringify(ev)}\n\n`);
+    const enriched = {
+      ...ev,
+      emittedAtMs: ev.emittedAtMs || Date.now()
+    };
+    const frameId = seqVal ? `id: ${seqVal}\n` : '';
+    writeSse(`${frameId}event: crm\ndata: ${JSON.stringify(enriched)}\n\n`);
+    if (sharedPgExec && ev.eventId) {
+      void markChangeEventsDelivered(sharedPgExec, [ev.eventId]);
+    }
   });
   cleanupFns.push(unsubscribe);
 }
+

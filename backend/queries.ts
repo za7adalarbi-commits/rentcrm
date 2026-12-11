@@ -86,6 +86,10 @@ import {
   formatCustomerSummaryRow,
   upsertCustomersFromReservationsTx
 } from './customerHelpers.js';
+import {
+  queryChangeEventsForSession,
+  recordChangeEvent
+} from './changeTracker.js';
 
 function str(v: unknown, fallback = ''): string {
   if (v === null || v === undefined) return fallback;
@@ -368,7 +372,8 @@ function formatProblemRow(row: any, updatesByProblemId?: Map<string, any[]>): Re
     priority: str(row.priority || 'متوسط'),
     status: str(row.status || 'جديدة'),
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : str(row.created_at),
-    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : str(row.updated_at)
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : str(row.updated_at),
+    rowVersion: Math.max(1, Math.floor(num(row.row_version ?? row.rowVersion, 1)))
   };
   if (updatesByProblemId) {
     return { ...obj, updates: updatesByProblemId.get(obj.id) || [] };
@@ -390,7 +395,8 @@ function formatFollowUpRow(row: any): Record<string, any> {
     followUpDate: str(row.follow_up_date),
     followUpTime: str(row.follow_up_time),
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : str(row.created_at),
-    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : str(row.updated_at || row.created_at)
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : str(row.updated_at || row.created_at),
+    rowVersion: Math.max(1, Math.floor(num(row.row_version ?? row.rowVersion, 1)))
   };
 }
 
@@ -717,13 +723,20 @@ async function recordOccConflictActivity(
   }
 }
 
-function isTimestampStale(existingUpdatedAt: string, expectedUpdatedAt: unknown): { stale: boolean; curMs: number; expMs: number; exp: string } {
+function isTimestampStale(
+  existingUpdatedAt: string,
+  expectedUpdatedAt: unknown,
+  existingRowVersion?: unknown,
+  expectedRowVersion?: unknown
+): { stale: boolean; curMs: number; expMs: number; exp: string; versionMismatch: boolean } {
   const exp = str(expectedUpdatedAt);
-  if (!exp) return { stale: false, curMs: NaN, expMs: NaN, exp: '' };
-  const expMs = Date.parse(exp);
+  const expMs = exp ? Date.parse(exp) : NaN;
   const curMs = Date.parse(str(existingUpdatedAt));
-  const stale = !isNaN(expMs) && !isNaN(curMs) && curMs - expMs > 1000;
-  return { stale, curMs, expMs, exp };
+  const tsStale = Boolean(exp && !isNaN(expMs) && !isNaN(curMs) && curMs - expMs > 1000);
+  const expVerNum = Number(expectedRowVersion || 0);
+  const curVerNum = Math.max(1, Math.floor(Number(existingRowVersion || 1) || 1));
+  const versionMismatch = Number.isFinite(expVerNum) && expVerNum > 0 && curVerNum !== Math.floor(expVerNum);
+  return { stale: tsStale || versionMismatch, curMs, expMs, exp, versionMismatch };
 }
 
 function assertOptimisticLock(
@@ -2286,7 +2299,8 @@ export async function claimReservation(executor: DbExecutor, session: AuthSessio
            last_updated_by_id = $5,
            last_updated_by_name = $6,
            last_updated_at = $7,
-           updated_at = $8::timestamptz
+           updated_at = $8::timestamptz,
+           row_version = COALESCE(row_version, 1) + 1
        WHERE id = $1`,
       [resId, JSON.stringify(ids), JSON.stringify(names), lastUpdateText, session.user.id, session.user.name, nowIso, nowIso]
     );
@@ -2295,6 +2309,7 @@ export async function claimReservation(executor: DbExecutor, session: AuthSessio
       await logActivity(tx, session.user, 'استلام حجز', 'Reservation', resObj.reservationNumber, `استلم ${session.user.name} متابعة الحجز`);
     }
 
+    const nextRowVersion = Math.max(1, Math.floor(num(resObj.rowVersion, 1))) + 1;
     const updated: Record<string, any> = {
       ...resObj,
       assignedEmployeeIds: ids,
@@ -2303,10 +2318,25 @@ export async function claimReservation(executor: DbExecutor, session: AuthSessio
       lastUpdatedById: session.user.id,
       lastUpdatedByName: session.user.name,
       lastUpdatedAt: nowIso,
-      updatedAt: nowIso
+      updatedAt: nowIso,
+      rowVersion: nextRowVersion
     };
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Reservation',
+      entityId: updated.id,
+      operationType: 'assign',
+      changedFields: ['assignedEmployeeIds', 'assignedEmployeeNames', 'lastUpdateText'],
+      payloadJson: { reservationId: updated.id, reservationNumber: updated.reservationNumber, assignedEmployeeIds: ids },
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
     await enqueueSheetsMirror(tx, 'Reservation', updated.id, 'upsertReservation', updated);
-    return { added, reservation: updated };
+    return {
+      added,
+      reservation: redactReservationForUser(updated, session.user),
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -2340,7 +2370,8 @@ export async function unclaimReservation(executor: DbExecutor, session: AuthSess
       `UPDATE reservations
        SET assigned_employee_ids = $2::jsonb,
            assigned_employee_names = $3::jsonb,
-           updated_at = $4::timestamptz
+           updated_at = $4::timestamptz,
+           row_version = COALESCE(row_version, 1) + 1
        WHERE id = $1`,
       [resId, JSON.stringify(ids), JSON.stringify(names), nowIso]
     );
@@ -2349,14 +2380,30 @@ export async function unclaimReservation(executor: DbExecutor, session: AuthSess
       await logActivity(tx, session.user, 'إلغاء استلام حجز', 'Reservation', resObj.reservationNumber, `أزال ${session.user.name} نفسه من الحجز`);
     }
 
+    const nextRowVersion = Math.max(1, Math.floor(num(resObj.rowVersion, 1))) + 1;
     const updated: Record<string, any> = {
       ...resObj,
       assignedEmployeeIds: ids,
       assignedEmployeeNames: names,
-      updatedAt: nowIso
+      updatedAt: nowIso,
+      rowVersion: nextRowVersion
     };
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Reservation',
+      entityId: updated.id,
+      operationType: 'assign',
+      changedFields: ['assignedEmployeeIds', 'assignedEmployeeNames'],
+      payloadJson: { reservationId: updated.id, reservationNumber: updated.reservationNumber, assignedEmployeeIds: ids },
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
     await enqueueSheetsMirror(tx, 'Reservation', updated.id, 'upsertReservation', updated);
-    return { removed: idx !== -1, reservation: updated };
+    return {
+      removed: idx !== -1,
+      reservation: redactReservationForUser(updated, session.user),
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -2388,10 +2435,11 @@ export async function quickUpdateReservationStatus(
     if (crmCore.isInactiveReservation(resObj)) {
       throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن تعديل حالة حجز مرفوض أو ملغى يدوياً؛ الحالة مقيدة بالموقع الخارجي.');
     }
-    const staleCheckQ = isTimestampStale(resObj.updatedAt, payload.expectedUpdatedAt);
+    const staleCheckQ = isTimestampStale(resObj.updatedAt, payload.expectedUpdatedAt, resObj.rowVersion, payload.expectedRowVersion);
     if (staleCheckQ.stale) {
       const baseSt = payload.baseStatus !== undefined ? str(payload.baseStatus) : '';
       const serverChangedStatus =
+        staleCheckQ.versionMismatch ||
         (baseSt !== '' && baseSt !== str(resObj.internalStatus)) ||
         (baseSt === '' && hasStatusChangedAfterMs(resObj, staleCheckQ.expMs));
       const sameTargetStatus = str(resObj.internalStatus) === newStatus;
@@ -2405,7 +2453,7 @@ export async function quickUpdateReservationStatus(
           resObj.id,
           resObj.reservationNumber,
           ['internalStatus'],
-          staleCheckQ.exp,
+          staleCheckQ.exp || `v${num(payload.expectedRowVersion, 1)}`,
           str(resObj.updatedAt)
         );
         throw new OptimisticConflictError(
@@ -2416,6 +2464,8 @@ export async function quickUpdateReservationStatus(
             reservationNumber: resObj.reservationNumber,
             expectedUpdatedAt: staleCheckQ.exp,
             serverUpdatedAt: str(resObj.updatedAt),
+            expectedRowVersion: payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined,
+            serverRowVersion: num(resObj.rowVersion, 1),
             conflictingFields: ['internalStatus'],
             serverRecord: redactedServer
           }
@@ -2487,7 +2537,8 @@ export async function quickUpdateReservationStatus(
            cancellation_reason = $13,
            cancelled_by_id = $14,
            cancelled_by_name = $15,
-           cancelled_at = $16
+           cancelled_at = $16,
+           row_version = COALESCE(row_version, 1) + 1
        WHERE id = $1`,
       [
         resId, newStatus, lastText, session.user.id, session.user.name, nowIso, nowIso, JSON.stringify(nextHistory),
@@ -2518,6 +2569,7 @@ export async function quickUpdateReservationStatus(
         : buildNotificationEventKey(['quick_status', resObj.id, prevStatus, newStatus, note])
     });
 
+    const nextRowVersion = Math.max(1, Math.floor(num(resObj.rowVersion, 1))) + 1;
     const updatedRes: Record<string, any> = {
       ...resObj,
       internalStatus: newStatus,
@@ -2526,6 +2578,7 @@ export async function quickUpdateReservationStatus(
       lastUpdatedByName: session.user.name,
       lastUpdatedAt: nowIso,
       updatedAt: nowIso,
+      rowVersion: nextRowVersion,
       statusHistory: nextHistory,
       rejectionReason: nextRejectionReason,
       rejectedById: nextRejectedById,
@@ -2537,9 +2590,32 @@ export async function quickUpdateReservationStatus(
       cancelledAt: nextCancelledAt,
       isFollowed: true
     };
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Reservation',
+      entityId: updatedRes.id,
+      operationType: 'status',
+      changedFields: ['internalStatus', 'lastUpdateText', 'statusHistory'],
+      payloadJson: { reservationId: updatedRes.id, reservationNumber: updatedRes.reservationNumber, internalStatus: newStatus, previousStatus: prevStatus },
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
+    await recordChangeEvent(tx, {
+      entityType: 'FollowUp',
+      entityId: fuObj.id,
+      operationType: 'create',
+      changedFields: ['status', 'action', 'notes'],
+      payloadJson: { followUpId: fuObj.id, reservationId: updatedRes.id, status: newStatus },
+      rowVersion: 1,
+      employeeId: session.user.id
+    });
     await enqueueSheetsMirror(tx, 'FollowUp', fuObj.id, 'appendFollowUp', fuObj);
     await enqueueSheetsMirror(tx, 'Reservation', updatedRes.id, 'upsertReservation', updatedRes);
-    return { reservation: redactReservationForUser(updatedRes, session.user), followUp: fuObj };
+    return {
+      reservation: redactReservationForUser(updatedRes, session.user),
+      followUp: fuObj,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -2704,7 +2780,8 @@ export async function moveFollowUpCard(
              updated_at = $7::timestamptz,
              status_history = $8::jsonb,
              card_type = CASE WHEN $9 <> '' THEN $9 ELSE card_type END,
-             kanban_position = $10
+             kanban_position = $10,
+             row_version = COALESCE(row_version, 1) + 1
          WHERE id = $1`,
         [
           resObj.id, nextStatus, lastText, session.user.id, session.user.name,
@@ -2715,7 +2792,8 @@ export async function moveFollowUpCard(
       await tx.query(
         `UPDATE reservations
          SET card_type = CASE WHEN $2 <> '' THEN $2 ELSE card_type END,
-             kanban_position = $3
+             kanban_position = $3,
+             row_version = COALESCE(row_version, 1) + 1
          WHERE id = $1`,
         [resObj.id, effectiveCardType, nextKanbanPos]
       );
@@ -2787,6 +2865,7 @@ export async function moveFollowUpCard(
     );
     const hasOpenProblem = Boolean(openProbRes.rows?.[0]?.cnt && openProbRes.rows[0].cnt > 0);
 
+    const nextRowVersion = Math.max(1, Math.floor(num(resObj.rowVersion, 1))) + 1;
     const updatedRes: Record<string, any> = {
       ...resObj,
       internalStatus: nextStatus,
@@ -2797,6 +2876,7 @@ export async function moveFollowUpCard(
       lastUpdatedByName: didStatusChange ? session.user.name : resObj.lastUpdatedByName,
       lastUpdatedAt: didStatusChange ? nowIso : resObj.lastUpdatedAt,
       updatedAt: didStatusChange ? nowIso : resObj.updatedAt,
+      rowVersion: nextRowVersion,
       statusHistory: nextHistory,
       isFollowed: didStatusChange ? true : resObj.isFollowed
     };
@@ -2809,12 +2889,24 @@ export async function moveFollowUpCard(
       await enqueueSheetsMirror(tx, 'Reservation', updatedRes.id, 'upsertReservation', updatedRes);
     }
 
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Reservation',
+      entityId: updatedRes.id,
+      operationType: didStatusChange ? 'status' : 'update',
+      changedFields: didStatusChange ? ['internalStatus', 'kanbanPosition', 'cardType'] : ['kanbanPosition', 'cardType'],
+      payloadJson: { reservationId: updatedRes.id, reservationNumber: updatedRes.reservationNumber, internalStatus: nextStatus, kanbanPosition: nextKanbanPos },
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
+
     return {
       reservation: redactReservationForUser(updatedRes, session.user),
       followUp: fuObj,
       orderedIds: effectiveOrdered,
       bucketKey: effectiveBucket,
-      cardCategory: updatedRes.cardCategory
+      cardCategory: updatedRes.cardCategory,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
     };
   });
 
@@ -2837,7 +2929,7 @@ export async function updateReservationDetails(
     const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
     if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
     const existing = mapReservationRowToClient(resQuery.rows[0], false);
-    const staleCheckDet = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt);
+    const staleCheckDet = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt, existing.rowVersion, payload.expectedRowVersion);
     let effectivePayload = payload;
     if (staleCheckDet.stale) {
       const baseSnap = payload.baseSnapshot && typeof payload.baseSnapshot === 'object' ? payload.baseSnapshot : null;
@@ -2852,8 +2944,11 @@ export async function updateReservationDetails(
       ];
       if (baseSnap) {
         const clientDirtyFields = trackFields.filter((f) => payload[f] !== undefined && !valuesEqualForOcc(payload[f], baseSnap[f]));
-        const overlapping = clientDirtyFields.filter((f) => !valuesEqualForOcc(existing[f], baseSnap[f]));
-        if (overlapping.length > 0) {
+        const overlapping = staleCheckDet.versionMismatch
+          ? (clientDirtyFields.filter((f) => !valuesEqualForOcc(existing[f], baseSnap[f])))
+          : clientDirtyFields.filter((f) => !valuesEqualForOcc(existing[f], baseSnap[f]));
+        if (overlapping.length > 0 || (staleCheckDet.versionMismatch && clientDirtyFields.length === 0)) {
+          const conflictFieldsList = overlapping.length > 0 ? overlapping : ['rowVersion'];
           const redactedServer = redactReservationForUser(existing, session.user);
           await recordOccConflictActivity(
             executor,
@@ -2861,19 +2956,21 @@ export async function updateReservationDetails(
             'Reservation',
             existing.id,
             existing.reservationNumber,
-            overlapping,
-            staleCheckDet.exp,
+            conflictFieldsList,
+            staleCheckDet.exp || `v${num(payload.expectedRowVersion, 1)}`,
             str(existing.updatedAt)
           );
           throw new OptimisticConflictError(
-            `CONFLICT_STALE_DATA: تعارض تعديل متزامن في الحقول (${overlapping.join('، ')}). تم تحديث البيانات من الخادم.`,
+            `CONFLICT_STALE_DATA: تعارض تعديل متزامن في الحقول (${conflictFieldsList.join('، ')}). تم تحديث البيانات من الخادم.`,
             {
               entityType: 'Reservation',
               entityId: existing.id,
               reservationNumber: existing.reservationNumber,
               expectedUpdatedAt: staleCheckDet.exp,
               serverUpdatedAt: str(existing.updatedAt),
-              conflictingFields: overlapping,
+              expectedRowVersion: payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined,
+              serverRowVersion: num(existing.rowVersion, 1),
+              conflictingFields: conflictFieldsList,
               serverRecord: redactedServer
             }
           );
@@ -2891,7 +2988,7 @@ export async function updateReservationDetails(
           existing.id,
           existing.reservationNumber,
           ['details'],
-          staleCheckDet.exp,
+          staleCheckDet.exp || `v${num(payload.expectedRowVersion, 1)}`,
           str(existing.updatedAt)
         );
         throw new OptimisticConflictError(
@@ -2902,6 +2999,8 @@ export async function updateReservationDetails(
             reservationNumber: existing.reservationNumber,
             expectedUpdatedAt: staleCheckDet.exp,
             serverUpdatedAt: str(existing.updatedAt),
+            expectedRowVersion: payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined,
+            serverRowVersion: num(existing.rowVersion, 1),
             conflictingFields: ['details'],
             serverRecord: redactedServer
           }
@@ -2949,6 +3048,7 @@ export async function updateReservationDetails(
     const isRejTarget = existingLifecycle === 'rejected';
     const isCanTarget = existingLifecycle === 'cancelled';
 
+    const nextRowVersion = Math.max(1, Math.floor(num(existing.rowVersion, 1))) + 1;
     const nextObj: Record<string, any> = {
       ...existing,
       customerName: effectivePayload.customerName !== undefined ? str(effectivePayload.customerName) : existing.customerName,
@@ -3000,6 +3100,7 @@ export async function updateReservationDetails(
       lastUpdatedByName: session.user.name,
       lastUpdatedAt: nowIso,
       updatedAt: nowIso,
+      rowVersion: nextRowVersion,
       statusHistory: nextHistory
     };
 
@@ -3019,7 +3120,8 @@ export async function updateReservationDetails(
            company_number = $38, new_company_name = $39, rejection_reason = $40,
            car_status_at_request = $41, refund_amount = $42,
            rejected_by_id = $43, rejected_by_name = $44, rejected_at = $45,
-           cancellation_reason = $46, cancelled_by_id = $47, cancelled_by_name = $48, cancelled_at = $49
+           cancellation_reason = $46, cancelled_by_id = $47, cancelled_by_name = $48, cancelled_at = $49,
+           row_version = COALESCE(row_version, 1) + 1
        WHERE id = $1`,
       [
         resId,
@@ -3092,8 +3194,22 @@ export async function updateReservationDetails(
     });
 
     await logActivity(tx, session.user, 'تعديل بيانات حجز', 'Reservation', existing.reservationNumber, 'تعديل تفاصيل الحجز بواسطة المشرف / الإدارة', diffs);
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Reservation',
+      entityId: nextObj.id,
+      operationType: 'update',
+      changedFields: diffs.map((d: any) => d.field),
+      payloadJson: { reservationId: nextObj.id, reservationNumber: nextObj.reservationNumber },
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
     await enqueueSheetsMirror(tx, 'Reservation', nextObj.id, 'upsertReservation', nextObj);
-    return redactReservationForUser(nextObj, session.user);
+    const redacted = redactReservationForUser(nextObj, session.user);
+    return {
+      ...redacted,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -3117,13 +3233,13 @@ export async function saveReservationPinnedNote(
     const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
     if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
     const existing = mapReservationRowToClient(resQuery.rows[0], false);
-    const stalePin = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt);
+    const stalePin = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt, existing.rowVersion, payload.expectedRowVersion);
     if (stalePin.stale) {
       const pinCurMs = Date.parse(str(existing.pinnedNoteUpdatedAt));
       const basePin = payload.basePinnedNote !== undefined ? str(payload.basePinnedNote) : null;
-      const pinConflicted = basePin !== null
+      const pinConflicted = stalePin.versionMismatch || (basePin !== null
         ? basePin !== str(existing.pinnedNote)
-        : (!isNaN(pinCurMs) && pinCurMs - stalePin.expMs > 1000 && str(existing.pinnedNote) !== note);
+        : (!isNaN(pinCurMs) && pinCurMs - stalePin.expMs > 1000 && str(existing.pinnedNote) !== note));
       if (pinConflicted) {
         const redactedServer = redactReservationForUser(existing, session.user);
         await recordOccConflictActivity(
@@ -3133,7 +3249,7 @@ export async function saveReservationPinnedNote(
           existing.id,
           existing.reservationNumber,
           ['pinnedNote'],
-          stalePin.exp,
+          stalePin.exp || `v${num(payload.expectedRowVersion, 1)}`,
           str(existing.updatedAt)
         );
         throw new OptimisticConflictError(
@@ -3144,6 +3260,8 @@ export async function saveReservationPinnedNote(
             reservationNumber: existing.reservationNumber,
             expectedUpdatedAt: stalePin.exp,
             serverUpdatedAt: str(existing.updatedAt),
+            expectedRowVersion: payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined,
+            serverRowVersion: num(existing.rowVersion, 1),
             conflictingFields: ['pinnedNote'],
             serverRecord: redactedServer
           }
@@ -3159,7 +3277,8 @@ export async function saveReservationPinnedNote(
     await tx.query(
       `UPDATE reservations
        SET pinned_note = $2, pinned_note_by_id = $3, pinned_note_by_name = $4,
-           pinned_note_updated_at = $5, updated_at = $6::timestamptz
+           pinned_note_updated_at = $5, updated_at = $6::timestamptz,
+           row_version = COALESCE(row_version, 1) + 1
        WHERE id = $1`,
       [resId, note, byId, byName, noteUpdatedAt, nowIso]
     );
@@ -3176,16 +3295,31 @@ export async function saveReservationPinnedNote(
         : []
     );
 
+    const nextRowVersion = Math.max(1, Math.floor(num(existing.rowVersion, 1))) + 1;
     const updatedRes: Record<string, any> = {
       ...existing,
       pinnedNote: note,
       pinnedNoteById: byId,
       pinnedNoteByName: byName,
       pinnedNoteUpdatedAt: noteUpdatedAt,
-      updatedAt: nowIso
+      updatedAt: nowIso,
+      rowVersion: nextRowVersion
     };
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Reservation',
+      entityId: updatedRes.id,
+      operationType: 'update',
+      changedFields: ['pinnedNote'],
+      payloadJson: { reservationId: updatedRes.id, reservationNumber: updatedRes.reservationNumber },
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
     await enqueueSheetsMirror(tx, 'Reservation', updatedRes.id, 'upsertReservation', updatedRes);
-    return { reservation: updatedRes };
+    return {
+      reservation: redactReservationForUser(updatedRes, session.user),
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -3249,7 +3383,8 @@ export async function recordNoAnswerFollowUp(
            last_updated_by_id = $4,
            last_updated_by_name = $5,
            last_updated_at = $6,
-           updated_at = $7::timestamptz
+           updated_at = $7::timestamptz,
+           row_version = COALESCE(row_version, 1) + 1
        WHERE id = $1`,
       [resId, nextCount, lastText, session.user.id, session.user.name, nowIso, nowIso]
     );
@@ -3266,6 +3401,7 @@ export async function recordNoAnswerFollowUp(
       });
     }
 
+    const nextRowVersion = Math.max(1, Math.floor(num(resObj.rowVersion, 1))) + 1;
     const updatedRes: Record<string, any> = {
       ...resObj,
       noAnswerCount: nextCount,
@@ -3274,11 +3410,27 @@ export async function recordNoAnswerFollowUp(
       lastUpdatedByName: session.user.name,
       lastUpdatedAt: nowIso,
       updatedAt: nowIso,
+      rowVersion: nextRowVersion,
       isFollowed: true
     };
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Reservation',
+      entityId: updatedRes.id,
+      operationType: 'update',
+      changedFields: ['noAnswerCount', 'lastUpdateText'],
+      payloadJson: { reservationId: updatedRes.id, noAnswerCount: nextCount },
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
     await enqueueSheetsMirror(tx, 'FollowUp', fuObj.id, 'appendFollowUp', fuObj);
     await enqueueSheetsMirror(tx, 'Reservation', updatedRes.id, 'upsertReservation', updatedRes);
-    return { reservation: updatedRes, followUp: fuObj, noAnswerCount: nextCount };
+    return {
+      reservation: redactReservationForUser(updatedRes, session.user),
+      followUp: fuObj,
+      noAnswerCount: nextCount,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -3423,7 +3575,7 @@ export async function addFollowUp(executor: DbExecutor, session: AuthSession, pa
         `UPDATE reservations
          SET internal_status = $2, last_update_text = $3, last_updated_by_id = $4,
              last_updated_by_name = $5, last_updated_at = $6, updated_at = $7::timestamptz,
-             status_history = $8::jsonb
+             status_history = $8::jsonb, row_version = COALESCE(row_version, 1) + 1
          WHERE id = $1`,
         [resId, effectiveNextInternalStatus, lastText, session.user.id, session.user.name, nowIso, nowIso, JSON.stringify(nextHistory)]
       );
@@ -3438,6 +3590,7 @@ export async function addFollowUp(executor: DbExecutor, session: AuthSession, pa
         sourceKey: str(payload.clientRequestId) ? `req:${str(payload.clientRequestId)}` : `fu:${fuObj.id}`
       });
 
+      const nextRowVersion = Math.max(1, Math.floor(num(resObj.rowVersion, 1))) + 1;
       const updatedRes: Record<string, any> = {
         ...resObj,
         internalStatus: effectiveNextInternalStatus,
@@ -3446,6 +3599,7 @@ export async function addFollowUp(executor: DbExecutor, session: AuthSession, pa
         lastUpdatedByName: session.user.name,
         lastUpdatedAt: nowIso,
         updatedAt: nowIso,
+        rowVersion: nextRowVersion,
         statusHistory: nextHistory,
         rejectionReason: nextRejectionReason,
         rejectedById: nextRejectedById,
@@ -3457,9 +3611,32 @@ export async function addFollowUp(executor: DbExecutor, session: AuthSession, pa
         cancelledAt: nextCancelledAt,
         isFollowed: true
       };
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'FollowUp',
+        entityId: fuObj.id,
+        operationType: 'create',
+        changedFields: ['status', 'action', 'notes'],
+        payloadJson: { followUpId: fuObj.id, reservationId: updatedRes.id, status: effectiveNextInternalStatus },
+        rowVersion: 1,
+        employeeId: session.user.id
+      });
+      await recordChangeEvent(tx, {
+        entityType: 'Reservation',
+        entityId: updatedRes.id,
+        operationType: 'update',
+        changedFields: ['internalStatus', 'lastUpdateText', 'isFollowed'],
+        payloadJson: { reservationId: updatedRes.id, internalStatus: effectiveNextInternalStatus },
+        rowVersion: nextRowVersion,
+        employeeId: session.user.id
+      });
       await enqueueSheetsMirror(tx, 'FollowUp', fuObj.id, 'appendFollowUp', fuObj);
       await enqueueSheetsMirror(tx, 'Reservation', updatedRes.id, 'upsertReservation', updatedRes);
-      return { followUp: fuObj, reservation: redactReservationForUser(updatedRes, session.user) };
+      return {
+        followUp: { ...fuObj, rowVersion: 1 },
+        reservation: redactReservationForUser(updatedRes, session.user),
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
     });
 
     void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -3495,7 +3672,7 @@ export async function updateFollowUp(executor: DbExecutor, session: AuthSession,
     const nowIso = new Date().toISOString();
 
     await tx.query(
-      `UPDATE follow_ups SET status = $2, action = $3, notes = $4, updated_at = $5::timestamptz WHERE id = $1`,
+      `UPDATE follow_ups SET status = $2, action = $3, notes = $4, updated_at = $5::timestamptz, row_version = COALESCE(row_version, 1) + 1 WHERE id = $1`,
       [followUpId, newStatus, newAction, newNotes, nowIso]
     );
 
@@ -3542,7 +3719,7 @@ export async function updateFollowUp(executor: DbExecutor, session: AuthSession,
         `UPDATE reservations
          SET internal_status = $2, last_update_text = $3, last_updated_by_id = $4,
              last_updated_by_name = $5, last_updated_at = $6, updated_at = $7::timestamptz,
-             status_history = $8::jsonb
+             status_history = $8::jsonb, row_version = COALESCE(row_version, 1) + 1
          WHERE id = $1`,
         [rObj.id, effectiveResStatus, lastText, session.user.id, session.user.name, nowIso, nowIso, JSON.stringify(nextHistory)]
       );
@@ -3557,7 +3734,22 @@ export async function updateFollowUp(executor: DbExecutor, session: AuthSession,
       label: existing.reservationNumber,
       sourceKey: str(payload.clientRequestId) ? `req:${str(payload.clientRequestId)}` : `fuh:${hist.id}`
     });
-    return { followUp: { ...existing, status: newStatus, action: newAction, notes: newNotes, updatedAt: nowIso }, history: hist };
+    const nextFuVer = Math.max(1, Math.floor(num(existing.rowVersion, 1))) + 1;
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'FollowUp',
+      entityId: followUpId,
+      operationType: 'update',
+      changedFields: ['status', 'action', 'notes'],
+      payloadJson: { followUpId, reservationId: existing.reservationId, status: newStatus },
+      rowVersion: nextFuVer,
+      employeeId: session.user.id
+    });
+    return {
+      followUp: { ...existing, status: newStatus, action: newAction, notes: newNotes, updatedAt: nowIso, rowVersion: nextFuVer },
+      history: hist,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   return out;
@@ -3627,6 +3819,15 @@ export async function deleteFollowUp(executor: DbExecutor, session: AuthSession,
         reservationId: existing.reservationId,
         reservationNumber: existing.reservationNumber
       });
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'FollowUp',
+        entityId: followUpId,
+        operationType: 'delete',
+        changedFields: ['deleted'],
+        payloadJson: { followUpId, reservationId: existing.reservationId },
+        rowVersion: Math.max(1, Math.floor(num(existing.rowVersion, 1))) + 1,
+        employeeId: session.user.id
+      });
 
       await logActivity(
         tx,
@@ -3650,7 +3851,9 @@ export async function deleteFollowUp(executor: DbExecutor, session: AuthSession,
         reservationNumber: existing.reservationNumber,
         remainingFollowUpsCount: remainingCount,
         latestFollowUp,
-        isFollowed: remainingCount > 0
+        isFollowed: remainingCount > 0,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
       };
     });
 
@@ -3729,13 +3932,15 @@ export async function assignEmployees(executor: DbExecutor, session: AuthSession
         `UPDATE reservations
          SET assigned_employee_ids = $2::jsonb, assigned_employee_names = $3::jsonb,
              last_update_text = $4, last_updated_by_id = $5, last_updated_by_name = $6,
-             last_updated_at = $7, updated_at = $8::timestamptz
+             last_updated_at = $7, updated_at = $8::timestamptz,
+             row_version = COALESCE(row_version, 1) + 1
          WHERE id = $1`,
         [resId, JSON.stringify(mergedIds), JSON.stringify(mergedNames), lastText, session.user.id, session.user.name, nowIso, nowIso]
       );
 
       await logActivity(tx, session.user, 'إسناد موظفين', 'Reservation', resObj.reservationNumber, lastText);
 
+      const nextRowVersion = Math.max(1, Math.floor(num(resObj.rowVersion, 1))) + 1;
       const updatedRes: Record<string, any> = {
         ...resObj,
         assignedEmployeeIds: mergedIds,
@@ -3744,10 +3949,24 @@ export async function assignEmployees(executor: DbExecutor, session: AuthSession
         lastUpdatedById: session.user.id,
         lastUpdatedByName: session.user.name,
         lastUpdatedAt: nowIso,
-        updatedAt: nowIso
+        updatedAt: nowIso,
+        rowVersion: nextRowVersion
       };
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'Reservation',
+        entityId: updatedRes.id,
+        operationType: 'assign',
+        changedFields: ['assignedEmployeeIds', 'assignedEmployeeNames'],
+        payloadJson: { reservationId: updatedRes.id, assignedEmployeeIds: mergedIds },
+        rowVersion: nextRowVersion,
+        employeeId: session.user.id
+      });
       await enqueueSheetsMirror(tx, 'Reservation', updatedRes.id, 'upsertReservation', updatedRes);
-      return updatedRes;
+      return {
+        ...redactReservationForUser(updatedRes, session.user),
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
     });
 
     void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -3777,11 +3996,29 @@ export async function removeAssignment(executor: DbExecutor, session: AuthSessio
       : resObj.assignedEmployeeNames;
 
     await tx.query(
-      `UPDATE reservations SET assigned_employee_ids = $2::jsonb, assigned_employee_names = $3::jsonb, updated_at = $4::timestamptz WHERE id = $1`,
+      `UPDATE reservations SET assigned_employee_ids = $2::jsonb, assigned_employee_names = $3::jsonb, updated_at = $4::timestamptz, row_version = COALESCE(row_version, 1) + 1 WHERE id = $1`,
       [resId, JSON.stringify(ids), JSON.stringify(names), nowIso]
     );
     await logActivity(tx, session.user, 'إلغاء إسناد', 'Reservation', resObj.reservationNumber, `إزالة إسناد الموظف ${employeeId}`);
-    return { ...resObj, assignedEmployeeIds: ids, assignedEmployeeNames: names, updatedAt: nowIso };
+    const nextRowVersion = Math.max(1, Math.floor(num(resObj.rowVersion, 1))) + 1;
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Reservation',
+      entityId: resObj.id,
+      operationType: 'assign',
+      changedFields: ['assignedEmployeeIds', 'assignedEmployeeNames'],
+      payloadJson: { reservationId: resObj.id, assignedEmployeeIds: ids },
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
+    return {
+      ...redactReservationForUser(resObj, session.user),
+      assignedEmployeeIds: ids,
+      assignedEmployeeNames: names,
+      updatedAt: nowIso,
+      rowVersion: nextRowVersion,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 }
 
@@ -4084,8 +4321,23 @@ export async function createProblem(executor: DbExecutor, session: AuthSession, 
       });
 
       await logActivity(tx, session.user, ticketType === 'شكوى' ? 'تسجيل شكوى عميل' : 'فتح مشكلة', 'Problem', prb.problemNumber, prb.description.slice(0, 120));
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'Problem',
+        entityId: prb.id,
+        operationType: 'create',
+        changedFields: ['status', 'priority', 'description', 'reservationId'],
+        payloadJson: { problemId: prb.id, problemNumber: prb.problemNumber, reservationId: prb.reservationId, status: prb.status },
+        rowVersion: 1,
+        employeeId: session.user.id
+      });
       await enqueueSheetsMirror(tx, 'Problem', prb.id, 'upsertProblem', prb);
-      return { ...prb, updates: [] };
+      return {
+        ...prb,
+        rowVersion: 1,
+        updates: [],
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
     });
 
     void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -4103,7 +4355,7 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
       const pRes = await tx.query(`SELECT * FROM problems WHERE id = $1 FOR UPDATE`, [problemId]);
       if (!pRes.rows[0]) throw new Error('NOT_FOUND: المشكلة غير موجودة.');
       const existing = formatProblemRow(pRes.rows[0]);
-      const stalePrb = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt);
+      const stalePrb = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt, existing.rowVersion, payload.expectedRowVersion);
       let effPrbPayload = payload;
       if (stalePrb.stale) {
         const basePrb = payload.baseSnapshot && typeof payload.baseSnapshot === 'object' ? payload.baseSnapshot : null;
@@ -4111,17 +4363,20 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
         if (basePrb) {
           const prbDirty = prbFields.filter((f) => payload[f] !== undefined && !valuesEqualForOcc(payload[f], basePrb[f]));
           const prbOverlap = prbDirty.filter((f) => !valuesEqualForOcc(existing[f], basePrb[f]));
-          if (prbOverlap.length > 0) {
-            await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, prbOverlap, stalePrb.exp, str(existing.updatedAt));
+          if (prbOverlap.length > 0 || (stalePrb.versionMismatch && prbDirty.length === 0)) {
+            const conflictFieldsList = prbOverlap.length > 0 ? prbOverlap : ['rowVersion'];
+            await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, conflictFieldsList, stalePrb.exp || `v${num(payload.expectedRowVersion, 1)}`, str(existing.updatedAt));
             throw new OptimisticConflictError(
-              `CONFLICT_STALE_DATA: تم تعديل التذكرة بواسطة مستخدم آخر في (${prbOverlap.join('، ')}).`,
+              `CONFLICT_STALE_DATA: تم تعديل التذكرة بواسطة مستخدم آخر في (${conflictFieldsList.join('، ')}).`,
               {
                 entityType: 'Problem',
                 entityId: problemId,
                 problemNumber: existing.problemNumber,
                 expectedUpdatedAt: stalePrb.exp,
                 serverUpdatedAt: str(existing.updatedAt),
-                conflictingFields: prbOverlap,
+                expectedRowVersion: payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined,
+                serverRowVersion: num(existing.rowVersion, 1),
+                conflictingFields: conflictFieldsList,
                 serverRecord: existing
               }
             );
@@ -4130,7 +4385,7 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
           for (const df of prbDirty) mergedPrb[df] = payload[df];
           effPrbPayload = mergedPrb;
         } else {
-          await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, ['status'], stalePrb.exp, str(existing.updatedAt));
+          await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, ['status'], stalePrb.exp || `v${num(payload.expectedRowVersion, 1)}`, str(existing.updatedAt));
           throw new OptimisticConflictError(
             'CONFLICT_STALE_DATA: تم تعديل هذه التذكرة بواسطة مستخدم آخر. تم تحديث البيانات، يرجى المراجعة وإعادة المحاولة.',
             {
@@ -4139,6 +4394,8 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
               problemNumber: existing.problemNumber,
               expectedUpdatedAt: stalePrb.exp,
               serverUpdatedAt: str(existing.updatedAt),
+              expectedRowVersion: payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined,
+              serverRowVersion: num(existing.rowVersion, 1),
               conflictingFields: ['status'],
               serverRecord: existing
             }
@@ -4165,7 +4422,8 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
         UPDATE %TABLE%
         SET status = $2, priority = $3, description = $4, customer_name = $5,
             assigned_employee_ids = $6::jsonb, assigned_employee_names = $7::jsonb,
-            updated_at = $8::timestamptz
+            updated_at = $8::timestamptz,
+            row_version = COALESCE(row_version, 1) + 1
         WHERE id = $1
       `;
       const updParams = [problemId, nextStatus, nextPrio, nextDesc, nextCust, JSON.stringify(nextEmpIds), JSON.stringify(nextEmpNames), nowIso];
@@ -4173,7 +4431,14 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
       await runTxOptional(
         tx,
         'upd_issues_tbl',
-        () => tx.query(updSql.replace('%TABLE%', 'issues'), updParams),
+        () => tx.query(
+          `UPDATE issues
+           SET status = $2, priority = $3, description = $4, customer_name = $5,
+               assigned_employee_ids = $6::jsonb, assigned_employee_names = $7::jsonb,
+               updated_at = $8::timestamptz
+           WHERE id = $1`,
+          updParams
+        ),
         undefined
       );
 
@@ -4257,6 +4522,7 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
       );
       await logActivity(tx, session.user, 'تحديث مشكلة', 'Problem', existing.problemNumber, `${existing.status} → ${nextStatus}`, prbDiffs);
 
+      const nextRowVersion = Math.max(1, Math.floor(num(existing.rowVersion, 1))) + 1;
       const updatedProblem: Record<string, any> = {
         ...existing,
         status: nextStatus,
@@ -4266,10 +4532,24 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
         assignedEmployeeIds: nextEmpIds,
         assignedEmployeeNames: nextEmpNames,
         updatedAt: nowIso,
+        rowVersion: nextRowVersion,
         updates: updatesRes.rows.map(formatProblemUpdateRow)
       };
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'Problem',
+        entityId: updatedProblem.id,
+        operationType: 'update',
+        changedFields: prbDiffs.map((d: any) => d.field),
+        payloadJson: { problemId: updatedProblem.id, problemNumber: updatedProblem.problemNumber, status: nextStatus },
+        rowVersion: nextRowVersion,
+        employeeId: session.user.id
+      });
       await enqueueSheetsMirror(tx, 'Problem', updatedProblem.id, 'upsertProblem', updatedProblem);
-      return updatedProblem;
+      return {
+        ...updatedProblem,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
     });
 
     void flushSheetsMirrorOutbox(executor).catch(() => undefined);
@@ -4290,9 +4570,9 @@ export async function deleteProblem(executor: DbExecutor, session: AuthSession, 
       const pRes = await tx.query(`SELECT * FROM problems WHERE id = $1 FOR UPDATE`, [problemId]);
       if (!pRes.rows[0]) throw new Error('NOT_FOUND: المشكلة غير موجودة.');
       const existing = formatProblemRow(pRes.rows[0]);
-      const staleDelPrb = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt);
+      const staleDelPrb = isTimestampStale(existing.updatedAt, payload.expectedUpdatedAt, existing.rowVersion, payload.expectedRowVersion);
       if (staleDelPrb.stale) {
-        await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, ['status', 'description'], staleDelPrb.exp, str(existing.updatedAt));
+        await recordOccConflictActivity(executor, session.user, 'Problem', problemId, existing.problemNumber, ['status', 'description'], staleDelPrb.exp || `v${num(payload.expectedRowVersion, 1)}`, str(existing.updatedAt));
         throw new OptimisticConflictError(
           'CONFLICT_STALE_DATA: تم تعديل هذه التذكرة بواسطة مستخدم آخر قبل الحذف. تم تحديث البيانات، يرجى المراجعة.',
           {
@@ -4301,6 +4581,8 @@ export async function deleteProblem(executor: DbExecutor, session: AuthSession, 
             problemNumber: existing.problemNumber,
             expectedUpdatedAt: staleDelPrb.exp,
             serverUpdatedAt: str(existing.updatedAt),
+            expectedRowVersion: payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined,
+            serverRowVersion: num(existing.rowVersion, 1),
             conflictingFields: ['status', 'description'],
             serverRecord: existing
           }
@@ -4357,6 +4639,15 @@ export async function deleteProblem(executor: DbExecutor, session: AuthSession, 
       await recordSyncTombstone(tx, 'problem', [problemId], {
         reservationId: existing.reservationId,
         problemNumber: existing.problemNumber
+      });
+      await recordChangeEvent(tx, {
+        entityType: 'Problem',
+        entityId: problemId,
+        operationType: 'delete',
+        changedFields: ['deleted'],
+        payloadJson: { problemId, problemNumber: existing.problemNumber },
+        rowVersion: Math.max(1, Math.floor(num(existing.rowVersion, 1))) + 1,
+        employeeId: session.user.id
       });
 
       await logActivity(
@@ -4750,10 +5041,23 @@ export async function createEmployee(executor: DbExecutor, session: AuthSession,
       const emp = mapEmployeeRow({
         id, name, username, phone, email,
         job_title: str(payload.jobTitle), role, permissions: effectivePerms, ui_overrides: uiOverrides,
-        status: 'active', last_activity: nowIso, created_at: nowIso, updated_at: nowIso
+        status: 'active', row_version: 1, last_activity: nowIso, created_at: nowIso, updated_at: nowIso
       });
       await enqueueSheetsMirror(tx, 'Employee', id, 'upsertEmployee', { ...emp, passwordHash: pHash, salt });
-      return emp;
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'Employee',
+        entityId: id,
+        operationType: 'create',
+        changedFields: ['name', 'username', 'role', 'status'],
+        payloadJson: emp,
+        rowVersion: 1,
+        employeeId: session.user.id
+      });
+      return {
+        ...emp,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
     });
 
     invalidateScopes(executor, ['employees', 'dashboard', 'reports']);
@@ -4766,6 +5070,8 @@ export async function updateEmployee(executor: DbExecutor, session: AuthSession,
   requirePermission(session, 'manage_employees');
   const empId = str(payload.employeeId);
   if (!empId) throw new Error('VALIDATION_ERROR: معرف الموظف مطلوب.');
+  const expectedUpdatedAt = str(payload.expectedUpdatedAt);
+  const expectedRowVersion = payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined;
 
   const out = await executor.withTransaction(async (tx) => {
     const res = await tx.query(`SELECT * FROM employees WHERE id = $1 FOR UPDATE`, [empId]);
@@ -4773,6 +5079,27 @@ export async function updateEmployee(executor: DbExecutor, session: AuthSession,
     const cur = res.rows[0];
     if (str(cur.role) === 'developer' && session.user.role !== 'developer') {
       throw new Error('FORBIDDEN: تعديل حساب المبرمج متاح للمبرمج فقط.');
+    }
+
+    const curUpdatedIso = cur.updated_at instanceof Date ? cur.updated_at.toISOString() : str(cur.updated_at);
+    const curRowVersion = Math.max(1, Math.floor(num(cur.row_version, 1)));
+    const empStale = isTimestampStale(curUpdatedIso, expectedUpdatedAt, curRowVersion, expectedRowVersion);
+    if (empStale.stale) {
+      const mappedCur = mapEmployeeRow(cur);
+      await recordOccConflictActivity(tx as any, session.user, 'Employee', empId, mappedCur.name || empId, ['employee'], empStale.exp || str(expectedRowVersion), curUpdatedIso);
+      throw new OptimisticConflictError(
+        'CONFLICT_STALE_DATA: تم تعديل بيانات الموظف بواسطة مستخدم آخر — تمت مزامنة أحدث نسخة.',
+        {
+          entityType: 'Employee',
+          entityId: empId,
+          expectedUpdatedAt: empStale.exp,
+          serverUpdatedAt: curUpdatedIso,
+          expectedRowVersion,
+          serverRowVersion: curRowVersion,
+          conflictingFields: ['employee'],
+          serverRecord: mappedCur
+        }
+      );
     }
 
     const nextRole = payload.role !== undefined ? str(payload.role) : str(cur.role);
@@ -4853,11 +5180,13 @@ export async function updateEmployee(executor: DbExecutor, session: AuthSession,
     }
 
     const nowIso = new Date().toISOString();
+    const nextRowVersion = curRowVersion + 1;
 
     await tx.query(
       `UPDATE employees
        SET name = $2, username = $3, phone = $4, email = $5, job_title = $6, role = $7,
-           permissions = $8::jsonb, ui_overrides = $9::jsonb, status = $10, password_hash = $11, salt = $12, updated_at = $13::timestamptz
+           permissions = $8::jsonb, ui_overrides = $9::jsonb, status = $10, password_hash = $11, salt = $12,
+           row_version = COALESCE(row_version, 1) + 1, updated_at = $13::timestamptz
        WHERE id = $1`,
       [empId, nextName, nextUsername, nextPhone, nextEmail, nextJob, nextRole, JSON.stringify(nextPerms), JSON.stringify(nextUiOverrides), nextStatus, nextHash, nextSalt, nowIso]
     );
@@ -4889,10 +5218,23 @@ export async function updateEmployee(executor: DbExecutor, session: AuthSession,
     const emp = mapEmployeeRow({
       ...cur,
       name: nextName, username: nextUsername, phone: nextPhone, email: nextEmail, job_title: nextJob,
-      role: nextRole, permissions: nextPerms, ui_overrides: nextUiOverrides, status: nextStatus, updated_at: nowIso
+      role: nextRole, permissions: nextPerms, ui_overrides: nextUiOverrides, status: nextStatus, row_version: nextRowVersion, updated_at: nowIso
     });
     await enqueueSheetsMirror(tx, 'Employee', empId, 'upsertEmployee', { ...emp, passwordHash: nextHash, salt: nextSalt });
-    return emp;
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Employee',
+      entityId: empId,
+      operationType: 'update',
+      changedFields: empDiffs.map((d: any) => d.field),
+      payloadJson: emp,
+      rowVersion: nextRowVersion,
+      employeeId: session.user.id
+    });
+    return {
+      ...emp,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   invalidateAuthSessionCache(executor, { employeeId: empId });
@@ -4909,6 +5251,7 @@ export async function disableEmployee(executor: DbExecutor, session: AuthSession
 
   const targetStatus = payload.status === 'active' ? 'active' : 'disabled';
   const expectedUpdatedAt = str(payload.expectedUpdatedAt);
+  const expectedRowVersion = payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined;
 
   const out = await executor.withTransaction(async (tx) => {
     const res = await tx.query(`SELECT * FROM employees WHERE id = $1 FOR UPDATE`, [empId]);
@@ -4919,32 +5262,33 @@ export async function disableEmployee(executor: DbExecutor, session: AuthSession
     }
 
     const curUpdatedIso = target.updated_at instanceof Date ? target.updated_at.toISOString() : str(target.updated_at);
-    if (expectedUpdatedAt && curUpdatedIso) {
-      const staleCheck = isTimestampStale(curUpdatedIso, expectedUpdatedAt);
-      if (staleCheck.stale) {
-        const mappedCurrent = mapEmployeeRow(target);
-        await recordOccConflictActivity(
-          tx as any,
-          session.user,
-          'Employee',
-          empId,
-          mappedCurrent.name || mappedCurrent.username || empId,
-          ['status'],
-          expectedUpdatedAt,
-          curUpdatedIso
-        );
-        throw new OptimisticConflictError(
-          'CONFLICT_STALE_DATA: تم تعديل حالة الموظف بواسطة مستخدم آخر — تمت مزامنة أحدث بيانات من الخادم.',
-          {
-            entityType: 'Employee',
-            entityId: empId,
-            serverRecord: mappedCurrent,
-            conflictingFields: ['status'],
-            expectedUpdatedAt,
-            serverUpdatedAt: curUpdatedIso
-          }
-        );
-      }
+    const curRowVersion = Math.max(1, Math.floor(num(target.row_version, 1)));
+    const staleCheck = isTimestampStale(curUpdatedIso, expectedUpdatedAt, curRowVersion, expectedRowVersion);
+    if (staleCheck.stale) {
+      const mappedCurrent = mapEmployeeRow(target);
+      await recordOccConflictActivity(
+        tx as any,
+        session.user,
+        'Employee',
+        empId,
+        mappedCurrent.name || mappedCurrent.username || empId,
+        ['status'],
+        staleCheck.exp || str(expectedRowVersion),
+        curUpdatedIso
+      );
+      throw new OptimisticConflictError(
+        'CONFLICT_STALE_DATA: تم تعديل حالة الموظف بواسطة مستخدم آخر — تمت مزامنة أحدث بيانات من الخادم.',
+        {
+          entityType: 'Employee',
+          entityId: empId,
+          serverRecord: mappedCurrent,
+          conflictingFields: ['status'],
+          expectedUpdatedAt: staleCheck.exp,
+          serverUpdatedAt: curUpdatedIso,
+          expectedRowVersion,
+          serverRowVersion: curRowVersion
+        }
+      );
     }
 
     const prevStatus = str(target.status || 'active') || 'active';
@@ -4965,9 +5309,11 @@ export async function disableEmployee(executor: DbExecutor, session: AuthSession
     }
 
     const nowIso = new Date().toISOString();
+    const nextRowVersion = prevStatus !== targetStatus ? curRowVersion + 1 : curRowVersion;
+    let chEv: any = null;
     if (prevStatus !== targetStatus) {
       await tx.query(
-        `UPDATE employees SET status = $2, updated_at = $3::timestamptz WHERE id = $1`,
+        `UPDATE employees SET status = $2, row_version = COALESCE(row_version, 1) + 1, updated_at = $3::timestamptz WHERE id = $1`,
         [empId, targetStatus, nowIso]
       );
       await runWithSavepoint(
@@ -4998,12 +5344,26 @@ export async function disableEmployee(executor: DbExecutor, session: AuthSession
     const updatedEmp = mapEmployeeRow({
       ...target,
       status: targetStatus,
+      row_version: nextRowVersion,
       updated_at: prevStatus !== targetStatus ? nowIso : curUpdatedIso || nowIso
     });
     if (prevStatus !== targetStatus) {
       await enqueueSheetsMirror(tx, 'Employee', empId, 'upsertEmployee', updatedEmp);
+      chEv = await recordChangeEvent(tx, {
+        entityType: 'Employee',
+        entityId: empId,
+        operationType: 'status',
+        changedFields: ['status'],
+        payloadJson: updatedEmp,
+        rowVersion: nextRowVersion,
+        employeeId: session.user.id
+      });
     }
-    return updatedEmp;
+    return {
+      ...updatedEmp,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   invalidateAuthSessionCache(executor, { employeeId: empId });
@@ -5115,12 +5475,23 @@ export async function deleteEmployee(executor: DbExecutor, session: AuthSession,
       username: str(cur.username),
       name: str(cur.name)
     });
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Employee',
+      entityId: empId,
+      operationType: 'delete',
+      changedFields: ['deleted'],
+      payloadJson: { id: empId, deleted: true, username: str(cur.username), name: str(cur.name) },
+      rowVersion: Math.max(1, Math.floor(num(cur.row_version, 1))) + 1,
+      employeeId: session.user.id
+    });
 
     return {
       id: empId,
       deleted: true,
       name: str(cur.name),
-      username: str(cur.username)
+      username: str(cur.username),
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
     };
   });
 
@@ -5680,17 +6051,29 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
   if (handoverChangedDiff) settingDiffs.push(handoverChangedDiff);
   if (shortcutsChangedDiff) settingDiffs.push(shortcutsChangedDiff);
 
+  const settingsEventRef: { current: { seq?: number; eventId?: string } | null } = { current: null };
   await executor.withTransaction(async (tx) => {
     for (const [key, value] of updates) {
       await tx.query(
-        `INSERT INTO settings (key, value, updated_by, updated_at)
-         VALUES ($1,$2,$3,NOW())
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+        `INSERT INTO settings (key, value, updated_by, row_version, updated_at)
+         VALUES ($1,$2,$3,1,NOW())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, row_version = COALESCE(settings.row_version, 1) + 1, updated_at = NOW()`,
         [key, value, session.user.name]
       );
       await enqueueSheetsMirror(tx, 'Settings', key, 'upsertSetting', { key, value, updatedBy: session.user.name });
     }
     await logActivity(tx, session.user, 'تحديث الإعدادات', 'Settings', 'system', 'تحديث إعدادات النظام في قاعدة البيانات', settingDiffs);
+    if (updates.length > 0) {
+      settingsEventRef.current = await recordChangeEvent(tx, {
+        entityType: 'Settings',
+        entityId: 'system',
+        operationType: 'update',
+        changedFields: updates.map(([k]) => k),
+        payloadJson: { updatedKeys: updates.map(([k]) => k) },
+        rowVersion: 1,
+        employeeId: session.user.id
+      });
+    }
   });
 
   if (typeof payload.auto_sync_enabled === 'boolean' || hasAutoSyncIntervalChange) {
@@ -5740,7 +6123,11 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
 
   invalidateScopes(executor, ['settings', 'dashboard', 'reports', 'sync']);
   void flushSheetsMirrorOutbox(executor).catch(() => undefined);
-  return getSettings(executor, session);
+  const settingsOut = await getSettings(executor, session);
+  const settingsEvent = settingsEventRef.current;
+  return settingsEvent?.seq
+    ? { ...settingsOut, _changeEventSeq: settingsEvent.seq, _changeEventId: settingsEvent.eventId }
+    : settingsOut;
 }
 
 export async function getUserLayoutPrefs(
@@ -6833,10 +7220,11 @@ export async function saveAnnouncement(executor: DbExecutor, session: AuthSessio
   const expiresAt = str(payload.expiresAt);
   const annId = str(payload.id) || generateId('ANN');
 
+  let annChEv: any = null;
   await executor.withTransaction(async (tx) => {
     await tx.query(
-      `INSERT INTO shift_announcements (id, title, message, tone, is_pinned, is_active, starts_at, expires_at, created_by_id, created_by_name, created_by_role, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW(),NOW())
+      `INSERT INTO shift_announcements (id, title, message, tone, is_pinned, is_active, starts_at, expires_at, created_by_id, created_by_name, created_by_role, row_version, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,NOW(),NOW())
        ON CONFLICT (id) DO UPDATE SET
          title = EXCLUDED.title,
          message = EXCLUDED.message,
@@ -6845,16 +7233,32 @@ export async function saveAnnouncement(executor: DbExecutor, session: AuthSessio
          is_active = EXCLUDED.is_active,
          starts_at = EXCLUDED.starts_at,
          expires_at = EXCLUDED.expires_at,
+         row_version = COALESCE(shift_announcements.row_version, 1) + 1,
          updated_at = NOW()`,
       [annId, title, message, tone, isPinned, isActive, startsAt, expiresAt, session.user.id, session.user.name, session.user.role]
     );
     await logActivity(tx, session.user, 'نشر تعميم وردية', 'Announcement', annId, `${title ? `${title}: ` : ''}${message.slice(0, 120)}`);
+    annChEv = await recordChangeEvent(tx, {
+      entityType: 'Announcement',
+      entityId: annId,
+      operationType: str(payload.id) ? 'update' : 'create',
+      changedFields: ['title', 'message', 'tone', 'isActive'],
+      payloadJson: { id: annId, title, tone, isActive },
+      rowVersion: 1,
+      employeeId: session.user.id
+    });
   });
 
   invalidateScopes(executor, ['announcements', 'dashboard']);
   const data = await getAnnouncements(executor, session);
   const saved = data.items.find((it) => it.id === annId) || null;
-  return { announcement: saved, items: data.items, activeItems: data.activeItems };
+  return {
+    announcement: saved,
+    items: data.items,
+    activeItems: data.activeItems,
+    _changeEventSeq: annChEv?.seq,
+    _changeEventId: annChEv?.eventId
+  };
 }
 
 export async function deleteAnnouncement(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
@@ -6864,12 +7268,30 @@ export async function deleteAnnouncement(executor: DbExecutor, session: AuthSess
   const annId = str(payload.id || payload.announcementId);
   if (!annId) throw new Error('VALIDATION_ERROR: معرف التعميم مطلوب.');
 
-  await executor.query(`DELETE FROM shift_announcements WHERE id = $1`, [annId]);
-  await recordSyncTombstone(executor, 'announcement', [annId]);
-  await logActivity(executor, session.user, 'حذف تعميم وردية', 'Announcement', annId, 'تم حذف تعميم الوردية');
+  let delAnnChEv: any = null;
+  await executor.withTransaction(async (tx) => {
+    await tx.query(`DELETE FROM shift_announcements WHERE id = $1`, [annId]);
+    await recordSyncTombstone(tx, 'announcement', [annId]);
+    await logActivity(tx, session.user, 'حذف تعميم وردية', 'Announcement', annId, 'تم حذف تعميم الوردية');
+    delAnnChEv = await recordChangeEvent(tx, {
+      entityType: 'Announcement',
+      entityId: annId,
+      operationType: 'delete',
+      changedFields: ['deleted'],
+      payloadJson: { id: annId, deleted: true },
+      rowVersion: 1,
+      employeeId: session.user.id
+    });
+  });
   invalidateScopes(executor, ['announcements', 'dashboard']);
   const data = await getAnnouncements(executor, session);
-  return { deleted: true, items: data.items, activeItems: data.activeItems };
+  return {
+    deleted: true,
+    items: data.items,
+    activeItems: data.activeItems,
+    _changeEventSeq: delAnnChEv?.seq,
+    _changeEventId: delAnnChEv?.eventId
+  };
 }
 
 // ---------- TEMPORARY SUPERVISOR DELEGATIONS ----------
@@ -6963,11 +7385,25 @@ export async function saveDelegation(executor: DbExecutor, session: AuthSession,
       );
 
       const rowRes = await tx.query(`SELECT * FROM employee_delegations WHERE id = $1 LIMIT 1`, [delId]);
-      return formatDelegationRow(rowRes.rows[0]);
+      const formatted = formatDelegationRow(rowRes.rows[0]);
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'Delegation',
+        entityId: delId,
+        operationType: 'create',
+        changedFields: ['delegateEmployeeId', 'expiresAt', 'status'],
+        payloadJson: formatted,
+        rowVersion: 1,
+        employeeId: session.user.id
+      });
+      return {
+        delegation: formatted,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
     });
 
     invalidateAuthSessionCache(executor, { employeeId: empId });
-    return { delegation: out };
+    return out;
   });
 }
 
@@ -6980,6 +7416,7 @@ export async function revokeDelegation(executor: DbExecutor, session: AuthSessio
 
   const nowIso = new Date().toISOString();
   let revokedEmpId = '';
+  let revokeChEv: any = null;
   await executor.withTransaction(async (tx) => {
     const curRes = await tx.query(`SELECT * FROM employee_delegations WHERE id = $1 LIMIT 1`, [delId]);
     if (!curRes.rows[0]) throw new Error('NOT_FOUND: سجل التفويض غير موجود.');
@@ -6987,7 +7424,8 @@ export async function revokeDelegation(executor: DbExecutor, session: AuthSessio
     revokedEmpId = str(cur.delegate_employee_id);
     await tx.query(
       `UPDATE employee_delegations
-       SET status = 'revoked', revoked_at = $2, revoked_by_id = $3, revoked_by_name = $4, updated_at = NOW()
+       SET status = 'revoked', revoked_at = $2, revoked_by_id = $3, revoked_by_name = $4,
+           row_version = COALESCE(row_version, 1) + 1, updated_at = NOW()
        WHERE id = $1`,
       [delId, nowIso, session.user.id, session.user.name]
     );
@@ -7000,6 +7438,15 @@ export async function revokeDelegation(executor: DbExecutor, session: AuthSessio
       `تم إلغاء التفويض المؤقت عن ${str(cur.delegate_employee_name)}`,
       [{ field: 'delegation', label: 'حالة التفويض', before: 'نشط', after: 'ملغى يدويًا' }]
     );
+    revokeChEv = await recordChangeEvent(tx, {
+      entityType: 'Delegation',
+      entityId: delId,
+      operationType: 'status',
+      changedFields: ['status', 'revokedAt'],
+      payloadJson: { id: delId, status: 'revoked', delegateEmployeeId: revokedEmpId, revokedAt: nowIso },
+      rowVersion: Math.max(1, Math.floor(num(cur.row_version, 1))) + 1,
+      employeeId: session.user.id
+    });
   });
 
   if (revokedEmpId) {
@@ -7007,7 +7454,11 @@ export async function revokeDelegation(executor: DbExecutor, session: AuthSessio
   } else {
     invalidateAuthSessionCache(executor, { all: true });
   }
-  return { revoked: true };
+  return {
+    revoked: true,
+    _changeEventSeq: revokeChEv?.seq,
+    _changeEventId: revokeChEv?.eventId
+  };
 }
 
 // ---------- COLLABORATIVE SOFT LOCKS ----------
@@ -7085,31 +7536,74 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
   const sinceDate = rawSince && !isNaN(Date.parse(rawSince))
     ? new Date(Date.parse(rawSince) - 2000).toISOString()
     : new Date(Date.now() - 120000).toISOString();
+  const afterSeq = Math.max(0, Math.floor(num(payload.afterSeq, 0)));
+  const resLimit = Math.max(20, Math.min(250, Math.floor(num(payload.limit, 200))));
+  const eventsLimit = Math.max(20, Math.min(250, Math.floor(num(payload.eventsLimit, 120))));
 
-  const [resRows, fuRows, prbRows, empRows, tombstoneRows, delNtfRows, dismissedNtfRows, settingsUpdRes, delUpdRes, rolesActRes, freshSyncVer, notifData, annData, locksData, todayRadarSummary, workerStateRes] = await runBoundedPromises([
+  const isPrivileged = crmCore.isPrivilegedRole(session.user.role) || str(session.user.role).toLowerCase() === 'supervisor';
+  const canViewEmployees = isPrivileged || crmCore.canUserPerform(session.user, 'manage_employees') || crmCore.canUserPerform(session.user, 'view_employees');
+  const canViewCustomers = isPrivileged || crmCore.canUserPerform(session.user, 'view_customers') || crmCore.canUserPerform(session.user, 'view_customer_notes');
+  const canViewAllNotes = isPrivileged || crmCore.canUserPerform(session.user, 'view_customer_notes');
+  const canViewActivity = isPrivileged || crmCore.canUserPerform(session.user, 'view_activity');
+
+  const [
+    resRows,
+    fuRows,
+    prbRows,
+    empRows,
+    tombstoneRows,
+    delNtfRows,
+    dismissedNtfRows,
+    settingsUpdRes,
+    delUpdRes,
+    rolesActRes,
+    freshSyncVer,
+    notifData,
+    annData,
+    locksData,
+    todayRadarSummary,
+    workerStateRes,
+    custRows,
+    cNoteRows,
+    fuhRows,
+    prbUpdRows,
+    extRows,
+    actRows,
+    changeEventsResult
+  ] = await runBoundedPromises([
     () => executor.query(
       `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
        WHERE r.updated_at > $1::timestamptz
        ORDER BY r.updated_at DESC
-       LIMIT 200`,
-      [sinceDate]
+       LIMIT $2::int`,
+      [sinceDate, resLimit]
     ),
     () => executor.query(
-      `SELECT * FROM follow_ups WHERE COALESCE(updated_at, created_at) > $1::timestamptz ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 200`,
-      [sinceDate]
+      `SELECT * FROM follow_ups WHERE COALESCE(updated_at, created_at) > $1::timestamptz ORDER BY COALESCE(updated_at, created_at) DESC LIMIT $2::int`,
+      [sinceDate, resLimit]
     ),
     () => executor.query(
       `SELECT * FROM problems WHERE updated_at > $1::timestamptz ORDER BY updated_at DESC LIMIT 100`,
       [sinceDate]
     ),
-    () => executor.query(
-      `SELECT id, name, username, phone, email, job_title, role, permissions, ui_overrides, status, last_activity, created_at, updated_at
-       FROM employees
-       WHERE updated_at > $1::timestamptz
-       ORDER BY updated_at DESC
-       LIMIT 50`,
-      [sinceDate]
+    () => (
+      canViewEmployees
+        ? executor.query(
+            `SELECT id, name, username, phone, email, job_title, role, permissions, ui_overrides, status, row_version, last_activity, created_at, updated_at
+             FROM employees
+             WHERE updated_at > $1::timestamptz
+             ORDER BY updated_at DESC
+             LIMIT 50`,
+            [sinceDate]
+          )
+        : executor.query(
+            `SELECT id, name, username, phone, email, job_title, role, permissions, ui_overrides, status, row_version, last_activity, created_at, updated_at
+             FROM employees
+             WHERE id = $2::text AND updated_at > $1::timestamptz
+             LIMIT 1`,
+            [sinceDate, str(session.user.id)]
+          )
     ).catch(() => ({ rows: [] as any[] })),
     () => executor.query<{ entity_type: string; entity_id: string; deleted_at: any }>(
       `SELECT entity_type, entity_id, deleted_at
@@ -7158,8 +7652,51 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
     () => getAnnouncements(executor, session).catch(() => ({ items: [], activeItems: [] })),
     () => getReservationLocks(executor, session).catch(() => ({ items: [] })),
     () => getTodayAndRadar(executor, session, { summaryOnly: true, todayDate: str(payload.todayDate) }).catch(() => ({ counts: null })),
-    () => executor.query(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] as any[] }))
-  ], 3);
+    () => executor.query(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] as any[] })),
+    () => canViewCustomers
+      ? executor.query(
+          `SELECT * FROM customers WHERE updated_at > $1::timestamptz ORDER BY updated_at DESC LIMIT 120`,
+          [sinceDate]
+        ).catch(() => ({ rows: [] as any[] }))
+      : Promise.resolve({ rows: [] as any[] }),
+    () => canViewCustomers
+      ? (canViewAllNotes
+          ? executor.query(
+              `SELECT * FROM customer_notes WHERE deleted_at IS NULL AND updated_at > $1::timestamptz ORDER BY updated_at DESC LIMIT 120`,
+              [sinceDate]
+            )
+          : executor.query(
+              `SELECT * FROM customer_notes
+               WHERE deleted_at IS NULL
+                 AND updated_at > $1::timestamptz
+                 AND is_internal = FALSE
+                 AND (created_by_id = $2::text OR assigned_employee_id = $2::text)
+               ORDER BY updated_at DESC
+               LIMIT 120`,
+              [sinceDate, str(session.user.id)]
+            )
+        ).catch(() => ({ rows: [] as any[] }))
+      : Promise.resolve({ rows: [] as any[] }),
+    () => executor.query(
+      `SELECT * FROM follow_up_history WHERE changed_at > $1::timestamptz ORDER BY changed_at DESC LIMIT 100`,
+      [sinceDate]
+    ).catch(() => ({ rows: [] as any[] })),
+    () => executor.query(
+      `SELECT * FROM problem_updates WHERE created_at > $1::timestamptz ORDER BY created_at DESC LIMIT 100`,
+      [sinceDate]
+    ).catch(() => ({ rows: [] as any[] })),
+    () => executor.query(
+      `SELECT * FROM extensions WHERE COALESCE(updated_at, synced_at) > $1::timestamptz ORDER BY COALESCE(updated_at, synced_at) DESC LIMIT 120`,
+      [sinceDate]
+    ).catch(() => ({ rows: [] as any[] })),
+    () => canViewActivity
+      ? executor.query(
+          `SELECT * FROM activity_log WHERE created_at > $1::timestamptz ORDER BY created_at DESC LIMIT 60`,
+          [sinceDate]
+        ).catch(() => ({ rows: [] as any[] }))
+      : Promise.resolve({ rows: [] as any[] }),
+    () => queryChangeEventsForSession(executor, session, { afterSeq, limit: eventsLimit })
+  ], 4);
 
   const deletedReservationIds: string[] = [];
   const deletedFollowUpIds: string[] = [];
@@ -7278,6 +7815,24 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
     };
   }
 
+  const changedActivityLogs = canViewActivity
+    ? (actRows.rows || []).map((l: any) => ({
+        id: str(l.id),
+        userId: str(l.user_id),
+        userName: str(l.user_name),
+        userRole: str(l.user_role),
+        actionType: str(l.action_type),
+        entityType: str(l.entity_type),
+        entityId: str(l.entity_id),
+        details: str(l.details),
+        changes: parseJsonArray(l.changes),
+        operationSource: str(l.operation_source || 'ui'),
+        logDate: str(l.log_date),
+        logTime: str(l.log_time),
+        createdAt: l.created_at instanceof Date ? l.created_at.toISOString() : str(l.created_at)
+      }))
+    : [];
+
   return {
     serverTime: new Date().toISOString(),
     syncVersion,
@@ -7285,6 +7840,12 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
     changedFollowUps: fuRows.rows.map(formatFollowUpRow),
     changedProblems: prbRows.rows.map((p) => formatProblemRow(p)),
     changedEmployees: empRows.rows.map((e) => mapEmployeeRow(e)),
+    changedCustomers: (custRows.rows || []).map((c: any) => formatCustomerSummaryRow(c, session.user)),
+    changedCustomerNotes: (cNoteRows.rows || []).map((n: any) => formatCustomerNoteRow(n)),
+    changedFollowUpHistory: (fuhRows.rows || []).map(formatFollowUpHistoryRow),
+    changedProblemUpdates: (prbUpdRows.rows || []).map(formatProblemUpdateRow),
+    changedExtensions: (extRows.rows || []).map(mapExtensionRowToClient),
+    changedActivityLogs,
     deletedReservationIds: Array.from(new Set(deletedReservationIds)),
     deletedFollowUpIds: Array.from(new Set(deletedFollowUpIds)),
     deletedEmployeeIds: Array.from(new Set(deletedEmployeeIds)),
@@ -7302,13 +7863,22 @@ export async function getDeltaSync(executor: DbExecutor, session: AuthSession, p
     changedRoles: Boolean(maxRoleUpdRaw),
     syncStatusChanged,
     ...(syncWorkerState ? { syncWorkerState } : {}),
-    hasMoreReservations: resRows.rows.length >= 200,
-    hasMoreFollowUps: fuRows.rows.length >= 200,
+    hasMoreReservations: resRows.rows.length >= resLimit,
+    hasMoreFollowUps: fuRows.rows.length >= resLimit,
     hasMoreProblems: prbRows.rows.length >= 100,
     todayRadarCounts: (todayRadarSummary as any)?.counts || null,
     notifications: notifData,
     announcements: annData.activeItems || [],
     locks: locksData.items || [],
+    events: changeEventsResult.events,
+    latestSeq: changeEventsResult.latestSeq,
+    hasMoreEvents: changeEventsResult.hasMoreEvents,
+    syncMeta: {
+      afterSeq,
+      latestSeq: changeEventsResult.latestSeq,
+      hasMoreEvents: changeEventsResult.hasMoreEvents,
+      moduleCount: 13
+    },
     user: session.user
   };
 }
@@ -7391,6 +7961,7 @@ export async function bulkReassignEmployeeReservations(
                last_updated_by_id = $5,
                last_updated_by_name = $6,
                last_updated_at = $7,
+               row_version = COALESCE(row_version, 1) + 1,
                updated_at = $8::timestamptz
            WHERE id = $1`,
           [
@@ -7415,6 +7986,15 @@ export async function bulkReassignEmployeeReservations(
            VALUES ($1,$2,$3,$4,$5,$6,$7,'shift_handover','active',$8::timestamptz,$8::timestamptz)`,
           [generateId('ASN'), mapped.id, mapped.reservationNumber, toEmp.id, toEmp.name, session.user.id, session.user.name, nowIso]
         );
+        await recordChangeEvent(tx, {
+          entityType: 'Reservation',
+          entityId: mapped.id,
+          operationType: 'assign',
+          changedFields: ['assignedEmployeeIds', 'assignedEmployeeNames'],
+          payloadJson: { id: mapped.id, assignedEmployeeIds: nextIds, assignedEmployeeNames: nextNames },
+          rowVersion: Math.max(1, num(rawRow.row_version, 1)) + 1,
+          employeeId: session.user.id
+        });
 
         transferredCount += 1;
         transferredNumbers.push(mapped.reservationNumber);
@@ -7541,6 +8121,7 @@ export async function bulkReassignSelectedReservations(
                last_updated_by_id = $5,
                last_updated_by_name = $6,
                last_updated_at = $7,
+               row_version = COALESCE(row_version, 1) + 1,
                updated_at = $8::timestamptz
            WHERE id = $1`,
           [
@@ -7568,6 +8149,7 @@ export async function bulkReassignSelectedReservations(
           [generateId('ASN'), mapped.id, mapped.reservationNumber, targetEmployeeId, targetName, session.user.id, session.user.name, nowIso]
         );
 
+        const nextRv = Math.max(1, num(rawRow.row_version, 1)) + 1;
         const nextObj: Record<string, any> = {
           ...mapped,
           assignedEmployeeIds: nextIds,
@@ -7576,11 +8158,21 @@ export async function bulkReassignSelectedReservations(
           lastUpdatedById: session.user.id,
           lastUpdatedByName: session.user.name,
           lastUpdatedAt: nowIso,
+          rowVersion: nextRv,
           updatedAt: nowIso
         };
         updatedReservations.push(nextObj);
         updatedNumbers.push(mapped.reservationNumber);
         await enqueueSheetsMirror(tx, 'Reservation', nextObj.id, 'upsertReservation', nextObj);
+        await recordChangeEvent(tx, {
+          entityType: 'Reservation',
+          entityId: nextObj.id,
+          operationType: 'assign',
+          changedFields: ['assignedEmployeeIds', 'assignedEmployeeNames'],
+          payloadJson: { id: nextObj.id, assignedEmployeeIds: nextIds, assignedEmployeeNames: nextNames },
+          rowVersion: nextRv,
+          employeeId: session.user.id
+        });
       }
 
       await createNotification(tx, {
@@ -8252,6 +8844,7 @@ function formatCustomerNoteRow(row: any, attachments: any[] = []): Record<string
     createdByName: str(row.created_by_name ?? row.createdByName),
     updatedById: str(row.updated_by_id ?? row.updatedById),
     updatedByName: str(row.updated_by_name ?? row.updatedByName),
+    rowVersion: Math.max(1, num(row.row_version ?? row.rowVersion, 1)),
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : str(row.created_at ?? row.createdAt),
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : str(row.updated_at ?? row.updatedAt),
     attachments
@@ -9213,7 +9806,21 @@ export async function createCustomer(
 
       await logActivity(tx, session.user, 'إضافة عميل', 'Customer', id, `${fullName} (${phone || email})`);
       const resQ = await tx.query(`SELECT * FROM customers WHERE id = $1 LIMIT 1`, [id]);
-      return formatCustomerSummaryRow(resQ.rows[0], session.user);
+      const customer = formatCustomerSummaryRow(resQ.rows[0], session.user);
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'Customer',
+        entityId: id,
+        operationType: 'create',
+        changedFields: ['fullName', 'phone', 'email', 'status'],
+        payloadJson: customer,
+        rowVersion: 1,
+        employeeId: session.user.id
+      });
+      return {
+        ...customer,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
     });
     return out;
   });
@@ -9239,6 +9846,28 @@ export async function updateCustomerProfile(
     const q = await tx.query(`SELECT * FROM customers WHERE id = $1 FOR UPDATE`, [customerId]);
     const cur = q.rows[0];
     if (!cur) throw new Error('NOT_FOUND: العميل غير موجود.');
+
+    const curUpdIso = cur.updated_at instanceof Date ? cur.updated_at.toISOString() : str(cur.updated_at);
+    const curRowVersion = Math.max(1, Math.floor(num(cur.row_version, 1)));
+    const expectedRowVersion = payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined;
+    const custStale = isTimestampStale(curUpdIso, payload.expectedUpdatedAt, curRowVersion, expectedRowVersion);
+    if (custStale.stale) {
+      const serverCust = formatCustomerSummaryRow(cur, session.user);
+      await recordOccConflictActivity(tx as any, session.user, 'Customer', customerId, serverCust.fullName || customerId, ['customer'], custStale.exp || str(expectedRowVersion), curUpdIso);
+      throw new OptimisticConflictError(
+        'CONFLICT_STALE_DATA: تم تعديل ملف العميل بواسطة مستخدم آخر — تمت مزامنة أحدث البيانات.',
+        {
+          entityType: 'Customer',
+          entityId: customerId,
+          expectedUpdatedAt: custStale.exp,
+          serverUpdatedAt: curUpdIso,
+          expectedRowVersion,
+          serverRowVersion: curRowVersion,
+          conflictingFields: ['fullName', 'phone', 'email', 'status', 'notes'],
+          serverRecord: serverCust
+        }
+      );
+    }
 
     const nextFullName = payload.fullName !== undefined ? (str(payload.fullName) || str(cur.full_name)) : str(cur.full_name);
     const nextPhone = payload.phone !== undefined ? str(payload.phone) : str(cur.phone);
@@ -9278,6 +9907,7 @@ export async function updateCustomerProfile(
        SET full_name = $2, phone = $3, country_code = $4, normalized_phone = $5,
            email = $6, id_number = $7, id_type = $8,
            status = $9, status_override = $10, notes = $11, tags = $12::jsonb,
+           row_version = COALESCE(row_version, 1) + 1,
            updated_at = $13::timestamptz
        WHERE id = $1`,
       [
@@ -9300,10 +9930,20 @@ export async function updateCustomerProfile(
     );
     await logActivity(tx, session.user, 'تحديث ملف عميل', 'Customer', customerId, `${nextFullName}`, diffs);
     const updatedQ = await tx.query(`SELECT * FROM customers WHERE id = $1 LIMIT 1`, [customerId]);
-    return formatCustomerSummaryRow(updatedQ.rows[0], session.user);
+    const customer = formatCustomerSummaryRow(updatedQ.rows[0], session.user);
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'Customer',
+      entityId: customerId,
+      operationType: 'update',
+      changedFields: diffs.map((d: any) => d.field),
+      payloadJson: customer,
+      rowVersion: curRowVersion + 1,
+      employeeId: session.user.id
+    });
+    return { customer, _changeEventSeq: chEv?.seq, _changeEventId: chEv?.eventId };
   });
 
-  return { customer: out };
+  return out;
 }
 
 // ---------- CUSTOMER NOTES SYSTEM, STATUSES, ATTACHMENTS & ADMIN SETTINGS ----------
@@ -9868,7 +10508,7 @@ export async function addCustomerNote(
         await logActivity(tx, session.user, `${val.noteType} للعميل`, 'Customer', customerId || id, `${val.content.slice(0, 140)}${srcTag}`);
       }
 
-      return formatCustomerNoteRow(
+      const noteObj = formatCustomerNoteRow(
         {
           id,
           customer_id: customerId,
@@ -9892,6 +10532,7 @@ export async function addCustomerNote(
           closed_by_id: isClosed ? session.user.id : '',
           closed_by_name: isClosed ? session.user.name : '',
           source_section: sourceSection,
+          row_version: 1,
           created_by_id: session.user.id,
           created_by_name: session.user.name,
           updated_by_id: session.user.id,
@@ -9901,6 +10542,20 @@ export async function addCustomerNote(
         },
         savedAttachments
       );
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'CustomerNote',
+        entityId: id,
+        operationType: 'create',
+        changedFields: ['title', 'content', 'statusId', 'noteType'],
+        payloadJson: noteObj,
+        rowVersion: 1,
+        employeeId: session.user.id
+      });
+      return ({
+        ...noteObj,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      } as Record<string, any>);
     });
 
     // Dispatch optional notifications strictly post-commit so notification failures never abort note creation
@@ -9976,8 +10631,10 @@ export async function updateCustomerNote(
     if (!cur) throw new Error('NOT_FOUND: الملاحظة غير موجودة.');
 
     const curUpdIso = cur.updated_at instanceof Date ? cur.updated_at.toISOString() : str(cur.updated_at);
+    const curRowVersion = Math.max(1, Math.floor(num(cur.row_version, 1)));
+    const expectedRowVersion = payload.expectedRowVersion !== undefined ? num(payload.expectedRowVersion, 0) : undefined;
     const existingObj = formatCustomerNoteRow(cur);
-    const staleNote = isTimestampStale(curUpdIso, payload.expectedUpdatedAt);
+    const staleNote = isTimestampStale(curUpdIso, payload.expectedUpdatedAt, curRowVersion, expectedRowVersion);
     let effNotePayload = payload;
     if (staleNote.stale) {
       const baseNote = payload.baseSnapshot && typeof payload.baseSnapshot === 'object' ? payload.baseSnapshot : null;
@@ -9986,7 +10643,7 @@ export async function updateCustomerNote(
         const noteDirty = noteFields.filter((f) => payload[f] !== undefined && !valuesEqualForOcc(payload[f], baseNote[f]));
         const noteOverlap = noteDirty.filter((f) => !valuesEqualForOcc(existingObj[f], baseNote[f]));
         if (noteOverlap.length > 0) {
-          await recordOccConflictActivity(executor, session.user, 'CustomerNote', noteId, existingObj.title || noteId, noteOverlap, staleNote.exp, curUpdIso);
+          await recordOccConflictActivity(executor, session.user, 'CustomerNote', noteId, existingObj.title || noteId, noteOverlap, staleNote.exp || str(expectedRowVersion), curUpdIso);
           throw new OptimisticConflictError(
             `CONFLICT_STALE_DATA: تم تعديل الملاحظة بواسطة مستخدم آخر في (${noteOverlap.join('، ')}).`,
             {
@@ -9994,6 +10651,8 @@ export async function updateCustomerNote(
               entityId: noteId,
               expectedUpdatedAt: staleNote.exp,
               serverUpdatedAt: curUpdIso,
+              expectedRowVersion,
+              serverRowVersion: curRowVersion,
               conflictingFields: noteOverlap,
               serverRecord: existingObj
             }
@@ -10003,7 +10662,7 @@ export async function updateCustomerNote(
         for (const df of noteDirty) mergedNote[df] = payload[df];
         effNotePayload = mergedNote;
       } else {
-        await recordOccConflictActivity(executor, session.user, 'CustomerNote', noteId, existingObj.title || noteId, ['content'], staleNote.exp, curUpdIso);
+        await recordOccConflictActivity(executor, session.user, 'CustomerNote', noteId, existingObj.title || noteId, ['content'], staleNote.exp || str(expectedRowVersion), curUpdIso);
         throw new OptimisticConflictError(
           'CONFLICT_STALE_DATA: تم تعديل الملاحظة بواسطة مستخدم آخر. تم تحديث البيانات، يرجى المراجعة وإعادة المحاولة.',
           {
@@ -10011,6 +10670,8 @@ export async function updateCustomerNote(
             entityId: noteId,
             expectedUpdatedAt: staleNote.exp,
             serverUpdatedAt: curUpdIso,
+            expectedRowVersion,
+            serverRowVersion: curRowVersion,
             conflictingFields: ['content'],
             serverRecord: existingObj
           }
@@ -10059,6 +10720,7 @@ export async function updateCustomerNote(
              WHEN $9::boolean THEN CASE WHEN COALESCE(closed_by_name, '') = '' THEN $11::text ELSE closed_by_name END
              ELSE ''::text
            END,
+           row_version = COALESCE(row_version, 1) + 1,
            updated_by_id = $10::text, updated_by_name = $11::text, updated_at = $12::timestamptz
        WHERE id = $1`,
       [noteId, val.title, val.noteType, val.content, str(stObj.id), str(stObj.name), str(stObj.color), val.isInternal, isClosed, session.user.id, session.user.name, nowIso, explicitClosedAt]
@@ -10092,7 +10754,23 @@ export async function updateCustomerNote(
 
     const refreshed = await tx.query(`SELECT * FROM customer_notes WHERE id = $1 LIMIT 1`, [noteId]);
     const list = await enrichCustomerNoteRows(tx, refreshed.rows, session.user);
-    return { note: list[0], nowIso, content: val.content, customerId: existingObj.customerId };
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'CustomerNote',
+      entityId: noteId,
+      operationType: 'update',
+      changedFields: diffs.map((d: any) => d.field),
+      payloadJson: list[0],
+      rowVersion: curRowVersion + 1,
+      employeeId: session.user.id
+    });
+    return {
+      note: list[0],
+      nowIso,
+      content: val.content,
+      customerId: existingObj.customerId,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   const notificationWarnings = await runOptionalNoteNotifications(
@@ -10110,7 +10788,9 @@ export async function updateCustomerNote(
       })
   );
 
-  return notificationWarnings.length > 0 ? { note: out.note, notificationWarnings } : { note: out.note };
+  return notificationWarnings.length > 0
+    ? { note: out.note, notificationWarnings, _changeEventSeq: out._changeEventSeq, _changeEventId: out._changeEventId }
+    : { note: out.note, _changeEventSeq: out._changeEventSeq, _changeEventId: out._changeEventId };
 }
 
 export async function changeCustomerNoteStatus(
@@ -10159,6 +10839,7 @@ export async function changeCustomerNoteStatus(
            closed_at = CASE WHEN $5::boolean THEN $8::timestamptz ELSE NULL::timestamptz END,
            closed_by_id = CASE WHEN $5::boolean THEN $6::text ELSE ''::text END,
            closed_by_name = CASE WHEN $5::boolean THEN $7::text ELSE ''::text END,
+           row_version = COALESCE(row_version, 1) + 1,
            updated_by_id = $6::text, updated_by_name = $7::text, updated_at = $8::timestamptz
        WHERE id = $1`,
       [noteId, str(targetStatus.id), str(targetStatus.name), str(targetStatus.color), isClosed, session.user.id, session.user.name, nowIso]
@@ -10191,12 +10872,23 @@ export async function changeCustomerNoteStatus(
 
     const refreshed = await tx.query(`SELECT * FROM customer_notes WHERE id = $1 LIMIT 1`, [noteId]);
     const list = await enrichCustomerNoteRows(tx, refreshed.rows, session.user);
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'CustomerNote',
+      entityId: noteId,
+      operationType: 'status',
+      changedFields: ['statusId', 'statusName', 'isClosed'],
+      payloadJson: list[0],
+      rowVersion: Math.max(1, num(cur.row_version, 1)) + 1,
+      employeeId: session.user.id
+    });
     return {
       note: list[0],
       nowIso,
       isClosed,
       customerId: existingObj.customerId,
-      oldStatusName: existingObj.statusName
+      oldStatusName: existingObj.statusName,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
     };
   });
 
@@ -10215,7 +10907,9 @@ export async function changeCustomerNoteStatus(
       })
   );
 
-  return notificationWarnings.length > 0 ? { note: out.note, notificationWarnings } : { note: out.note };
+  return notificationWarnings.length > 0
+    ? { note: out.note, notificationWarnings, _changeEventSeq: out._changeEventSeq, _changeEventId: out._changeEventId }
+    : { note: out.note, _changeEventSeq: out._changeEventSeq, _changeEventId: out._changeEventId };
 }
 
 export async function assignCustomerNoteEmployee(
@@ -10248,7 +10942,9 @@ export async function assignCustomerNoteEmployee(
     const nowIso = new Date().toISOString();
     await tx.query(
       `UPDATE customer_notes
-       SET assigned_employee_id = $2, assigned_employee_name = $3, updated_by_id = $4, updated_by_name = $5, updated_at = $6::timestamptz
+       SET assigned_employee_id = $2, assigned_employee_name = $3,
+           row_version = COALESCE(row_version, 1) + 1,
+           updated_by_id = $4, updated_by_name = $5, updated_at = $6::timestamptz
        WHERE id = $1`,
       [noteId, employeeId, empName, session.user.id, session.user.name, nowIso]
     );
@@ -10270,11 +10966,22 @@ export async function assignCustomerNoteEmployee(
 
     const refreshed = await tx.query(`SELECT * FROM customer_notes WHERE id = $1 LIMIT 1`, [noteId]);
     const list = await enrichCustomerNoteRows(tx, refreshed.rows, session.user);
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'CustomerNote',
+      entityId: noteId,
+      operationType: 'assign',
+      changedFields: ['assignedEmployeeId', 'assignedEmployeeName'],
+      payloadJson: list[0],
+      rowVersion: Math.max(1, num(cur.row_version, 1)) + 1,
+      employeeId: session.user.id
+    });
     return {
       note: list[0],
       nowIso,
       customerId: existingObj.customerId,
-      content: existingObj.content
+      content: existingObj.content,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
     };
   });
 
@@ -10296,7 +11003,9 @@ export async function assignCustomerNoteEmployee(
       )
     : [];
 
-  return notificationWarnings.length > 0 ? { note: out.note, notificationWarnings } : { note: out.note };
+  return notificationWarnings.length > 0
+    ? { note: out.note, notificationWarnings, _changeEventSeq: out._changeEventSeq, _changeEventId: out._changeEventId }
+    : { note: out.note, _changeEventSeq: out._changeEventSeq, _changeEventId: out._changeEventId };
 }
 
 export async function deleteCustomerNote(
@@ -10321,7 +11030,8 @@ export async function deleteCustomerNote(
     const nowIso = new Date().toISOString();
     await tx.query(
       `UPDATE customer_notes
-       SET deleted_at = $2::timestamptz, deleted_by_id = $3, deleted_by_name = $4, updated_at = $2::timestamptz
+       SET deleted_at = $2::timestamptz, deleted_by_id = $3, deleted_by_name = $4,
+           row_version = COALESCE(row_version, 1) + 1, updated_at = $2::timestamptz
        WHERE id = $1`,
       [noteId, nowIso, session.user.id, session.user.name]
     );
@@ -10341,7 +11051,23 @@ export async function deleteCustomerNote(
       await logActivity(tx, session.user, 'حذف ملاحظة عميل', 'Customer', existingObj.customerId || noteId, existingObj.content.slice(0, 120));
     }
 
-    return { deleted: true, id: noteId, customerId: existingObj.customerId };
+    const chEv = await recordChangeEvent(tx, {
+      entityType: 'CustomerNote',
+      entityId: noteId,
+      operationType: 'delete',
+      changedFields: ['deleted'],
+      payloadJson: { id: noteId, deleted: true, customerId: existingObj.customerId },
+      rowVersion: Math.max(1, num(cur.row_version, 1)) + 1,
+      employeeId: session.user.id
+    });
+
+    return {
+      deleted: true,
+      id: noteId,
+      customerId: existingObj.customerId,
+      _changeEventSeq: chEv?.seq,
+      _changeEventId: chEv?.eventId
+    };
   });
 
   return out;

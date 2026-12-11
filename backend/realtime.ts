@@ -12,6 +12,10 @@ export interface CrmRealtimeEvent {
   originTabId?: string;
   scopes?: string[];
   entityIds?: string[];
+  entityType?: string;
+  eventId?: string;
+  seq?: number;
+  emittedAtMs?: number;
   version?: number;
   instanceId?: string;
 }
@@ -104,15 +108,20 @@ export function subscribeCrmEvents(listener: (event: CrmRealtimeEvent) => void):
 export async function publishPgNotify(executor: DbExecutor | null | undefined, event: CrmRealtimeEvent): Promise<void> {
   if (!executor || typeof executor.query !== 'function') return;
   const state = getRealtimeState();
+  const emittedAtMs = typeof event.emittedAtMs === 'number' && event.emittedAtMs > 0 ? event.emittedAtMs : Date.now();
   try {
     const payloadStr = JSON.stringify({
       type: event.type,
       action: event.action,
       at: event.at,
+      emittedAtMs,
       actorId: event.actorId || '',
       originTabId: event.originTabId || '',
       scopes: Array.isArray(event.scopes) ? event.scopes : [],
       entityIds: Array.isArray(event.entityIds) ? event.entityIds : [],
+      entityType: event.entityType || '',
+      eventId: event.eventId || '',
+      seq: event.seq || 0,
       version: event.version || 0,
       instanceId: state.instanceId
     });
@@ -121,9 +130,13 @@ export async function publishPgNotify(executor: DbExecutor | null | undefined, e
         type: event.type,
         action: event.action,
         at: event.at,
+        emittedAtMs,
         actorId: event.actorId || '',
         originTabId: event.originTabId || '',
         scopes: Array.isArray(event.scopes) ? event.scopes : [],
+        entityType: event.entityType || '',
+        eventId: event.eventId || '',
+        seq: event.seq || 0,
         version: event.version || 0,
         instanceId: state.instanceId
       });

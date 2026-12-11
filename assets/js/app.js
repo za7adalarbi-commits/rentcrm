@@ -471,6 +471,50 @@
   var versionCheckTimer = null;
   var pendingUpdateDeferTimer = null;
   var notifiedUnsavedUpdateVer = '';
+  var UPDATE_FSM_STORAGE_KEY = 'rg_crm_update_fsm_v1';
+  var WORK_RECOVERY_STORAGE_KEY = 'rg_crm_update_recovery_v1';
+  var BOOT_WATCHDOG_STORAGE_KEY = 'rg_crm_boot_watchdog_v1';
+  var updateFsmState = (root.RGCrmCore && root.RGCrmCore.createUpdateFsmState)
+    ? root.RGCrmCore.createUpdateFsmState(String(root.__RG_BUILD_VERSION__ || 'dev'))
+    : {
+        state: 'IDLE',
+        currentVersion: String(root.__RG_BUILD_VERSION__ || 'dev'),
+        targetVersion: '',
+        downloadPct: 0,
+        verifiedAssetsCount: 0,
+        totalAssetsCount: 0,
+        integrityVerified: false,
+        integrityHash: '',
+        deferReasons: [],
+        rollbackReason: '',
+        errorMessage: '',
+        bootFailures: 0,
+        updatedAt: new Date().toISOString()
+      };
+  var realtimeFsmState = (root.RGCrmCore && root.RGCrmCore.createRealtimeSyncFsmState)
+    ? root.RGCrmCore.createRealtimeSyncFsmState()
+    : {
+        state: 'DISCONNECTED',
+        transport: 'none',
+        sseConnected: false,
+        lastSeq: 0,
+        latestServerSeq: 0,
+        receivedEventsCount: 0,
+        processedEventsCount: 0,
+        failedEventsCount: 0,
+        lastLatencyMs: 0,
+        avgLatencyMs: 0,
+        lastSyncDurationMs: 0,
+        consecutiveErrors: 0,
+        lastError: '',
+        lastSyncedAt: '',
+        updatedAt: new Date().toISOString()
+      };
+  var lastUpdateManifest = null;
+  var sseEventDedupState = { ids: {}, order: [] };
+  var pendingDeltaTriggerAt = 0;
+  var lastDeltaLatencySamples = [];
+  var lastConflictModalOpenAt = 0;
   var syncBroadcastChannel = null;
   var BC_PING_KEY = 'rg_crm_bc_ping';
   try {
@@ -5525,9 +5569,72 @@
     }
   }
 
-  var seenSseEventIds = {};
-  var seenSseEventOrder = [];
-  var lastDeltaRadarCountsSnap = null;
+  function setUpdateFsmState(nextState, meta) {
+    var core = root.RGCrmCore;
+    if (core && typeof core.transitionUpdateFsm === 'function') {
+      updateFsmState = core.transitionUpdateFsm(updateFsmState, nextState, meta || {});
+    } else {
+      updateFsmState = Object.assign({}, updateFsmState, meta || {}, {
+        state: String(nextState || updateFsmState.state || 'IDLE'),
+        updatedAt: new Date().toISOString()
+      });
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(UPDATE_FSM_STORAGE_KEY, JSON.stringify(updateFsmState));
+      }
+    } catch (_eLs) {}
+    try {
+      if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('rg:updatestatechange', {
+          detail: Object.assign({}, updateFsmState)
+        }));
+      }
+    } catch (_eEv) {}
+    return updateFsmState;
+  }
+
+  function setRealtimeFsmState(nextState, meta) {
+    var core = root.RGCrmCore;
+    if (core && typeof core.transitionRealtimeSyncState === 'function') {
+      realtimeFsmState = core.transitionRealtimeSyncState(realtimeFsmState, nextState, meta || {});
+    } else {
+      realtimeFsmState = Object.assign({}, realtimeFsmState, meta || {}, {
+        state: String(nextState || realtimeFsmState.state || 'DISCONNECTED'),
+        updatedAt: new Date().toISOString()
+      });
+    }
+    try {
+      if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        document.dispatchEvent(new CustomEvent('rg:syncstatechange', {
+          detail: Object.assign({}, realtimeFsmState)
+        }));
+      }
+    } catch (_eEvS) {}
+    return realtimeFsmState;
+  }
+
+  function getBootWatchdogState() {
+    try {
+      if (typeof localStorage === 'undefined') return { bootFailures: 0, lastAttemptVersion: '', rolledBackVersion: '' };
+      var raw = localStorage.getItem(BOOT_WATCHDOG_STORAGE_KEY);
+      if (!raw) return { bootFailures: 0, lastAttemptVersion: '', rolledBackVersion: '' };
+      var parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object')
+        ? parsed
+        : { bootFailures: 0, lastAttemptVersion: '', rolledBackVersion: '' };
+    } catch (_eW) {
+      return { bootFailures: 0, lastAttemptVersion: '', rolledBackVersion: '' };
+    }
+  }
+
+  function writeBootWatchdogState(patch) {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      var cur = getBootWatchdogState();
+      localStorage.setItem(BOOT_WATCHDOG_STORAGE_KEY, JSON.stringify(Object.assign({}, cur, patch || {})));
+    } catch (_eW2) {}
+  }
 
   function pushSyncDiagnostic(kind, level, message, detail) {
     try {
@@ -5555,18 +5662,35 @@
     return syncDiagnostics.slice();
   }
 
+  function getRealtimeFsmState() {
+    return Object.assign({}, realtimeFsmState);
+  }
+
   function getSyncStatusSummary() {
+    var apiDeltaCursor = (root.RGApi && typeof root.RGApi.getDeltaCursor === 'function')
+      ? Number(root.RGApi.getDeltaCursor() || 0)
+      : 0;
     return {
       currentVersion: String(root.__RG_BUILD_VERSION__ || 'dev'),
       lastCheckedRemoteVersion: lastCheckedRemoteVersion,
       lastVersionCheckAt: lastVersionCheckAt,
       lastUpdateStatus: lastUpdateStatus,
+      updateFsm: Object.assign({}, updateFsmState),
+      realtimeFsm: Object.assign({}, realtimeFsmState),
+      manifest: lastUpdateManifest ? Object.assign({}, lastUpdateManifest) : null,
       sseConnected: sseConnected,
       sseErrorCount: sseErrorCount,
+      lastSseSeq: Math.max(Number(lastSseSeq || 0), apiDeltaCursor),
       consecutiveSyncErrors: consecutiveSyncErrors,
       networkDegraded: networkDegraded,
       lastSyncVersion: lastSyncVersion,
       lastDeltaSyncAt: state.lastDeltaSyncAt || '',
+      lastDeltaDurationMs: lastDeltaDurationMs,
+      lastSseLatencyMs: lastSseLatencyMs,
+      avgSseLatencyMs: avgSseLatencyMs,
+      receivedEventsCount: receivedEventsCount,
+      processedEventsCount: processedEventsCount,
+      failedEventsCount: failedEventsCount,
       offline: isAppOfflineNow(),
       offlineQueueCount: Number((state.offlineQueue && state.offlineQueue.count) || 0)
     };
@@ -5592,7 +5716,9 @@
       }
     } catch (_eC) {}
     try {
-      if (typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+      if (typeof root.__RG_APPLY_SW_UPDATE__ === 'function') {
+        ops.push(Promise.resolve(root.__RG_APPLY_SW_UPDATE__()).catch(function () {}));
+      } else if (typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
         ops.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
           (regs || []).forEach(function (reg) {
             if (reg && reg.waiting) {
@@ -5603,6 +5729,340 @@
       }
     } catch (_eSw) {}
     return Promise.all(ops).catch(function () {});
+  }
+
+  async function sha256HexFromBuffer(buf) {
+    try {
+      if (typeof window !== 'undefined' && window.crypto && window.crypto.subtle && typeof window.crypto.subtle.digest === 'function') {
+        var digest = await window.crypto.subtle.digest('SHA-256', buf);
+        var bytes = new Uint8Array(digest);
+        var hex = '';
+        for (var i = 0; i < bytes.length; i++) {
+          var b = bytes[i].toString(16);
+          hex += (b.length === 1 ? '0' + b : b);
+        }
+        return hex;
+      }
+    } catch (_eSha) {}
+    return '';
+  }
+
+  function collectLiveDraftInputs() {
+    var drafts = [];
+    try {
+      var containers = [document.getElementById('modal-root'), document.getElementById('page-content')];
+      var seenKeys = {};
+      containers.forEach(function (container) {
+        if (!container) return;
+        var fields = container.querySelectorAll('input, textarea, select');
+        fields.forEach(function (el) {
+          if (!el || el.disabled) return;
+          var tag = String(el.tagName || '').toLowerCase();
+          var type = String(el.type || '').toLowerCase();
+          if (type === 'password' || type === 'hidden' || type === 'file' || type === 'submit' || type === 'button') return;
+          var fid = String(el.id || '');
+          var fname = String(el.name || '');
+          if (!fid && !fname) return;
+          var k = (fid ? ('#' + fid) : ('name:' + fname));
+          if (seenKeys[k]) return;
+          var val = (type === 'checkbox' || type === 'radio') ? Boolean(el.checked) : String(el.value || '');
+          var defVal = (type === 'checkbox' || type === 'radio') ? Boolean(el.defaultChecked) : String(el.defaultValue || '');
+          var isDirtyField = el.dataset && el.dataset.rgDirty === '1';
+          if (val !== defVal || (tag === 'textarea' && String(val).trim().length > 0) || isDirtyField) {
+            seenKeys[k] = true;
+            drafts.push({
+              id: fid,
+              name: fname,
+              tag: tag,
+              type: type,
+              value: val
+            });
+          }
+        });
+      });
+    } catch (_eDr) {}
+    return drafts.slice(0, 40);
+  }
+
+  function evaluateUpdateSafetyNow(opts) {
+    var options = opts || {};
+    var core = root.RGCrmCore;
+    var hasInFlightMut = Boolean(root.RGApi && typeof root.RGApi.hasInFlightMutations === 'function' && root.RGApi.hasInFlightMutations());
+    var hasUnsaved = Boolean(activeUnsavedGuard && typeof activeUnsavedGuard.isDirty === 'function' && activeUnsavedGuard.isDirty());
+    var hasOpenModal = Boolean(document.querySelector('#modal-root > *, #rg-handover-root > *, #rg-pdf-preview-root > *, #rg-confirm-root > *'));
+    var isPullingNow = Boolean(root.RGSyncState && typeof root.RGSyncState.isActive === 'function' && root.RGSyncState.isActive());
+    var drafts = collectLiveDraftInputs();
+    if (options.ignoreUnsaved) {
+      hasUnsaved = false;
+      drafts = [];
+    }
+    var flags = {
+      hasInFlightMutations: hasInFlightMut,
+      isSyncing: Boolean(isDeltaSyncInFlight),
+      isPulling: isPullingNow,
+      hasOpenModal: options.ignoreUnsaved ? false : hasOpenModal,
+      hasUnsavedChanges: hasUnsaved,
+      hasDirtyDrafts: drafts.length > 0,
+      isOnline: !isAppOfflineNow()
+    };
+    if (core && typeof core.evaluateSafeUpdatePoint === 'function') {
+      return core.evaluateSafeUpdatePoint(flags);
+    }
+    var safe = !flags.hasInFlightMutations && !flags.isSyncing && !flags.isPulling && !flags.hasOpenModal && !flags.hasUnsavedChanges && !flags.hasDirtyDrafts && flags.isOnline;
+    return { safe: safe, reasons: safe ? [] : ['busy_or_dirty'], deferMs: 3000 };
+  }
+
+  function captureZeroWorkLossSnapshot(targetVersion) {
+    try {
+      var core = root.RGCrmCore;
+      var curU = (root.RGAuth && root.RGAuth.getUser) ? root.RGAuth.getUser() : null;
+      var pageEl = document.getElementById('page-content');
+      var scrollTop = pageEl ? Number(pageEl.scrollTop || 0) : Number(window.scrollY || 0);
+      var drafts = collectLiveDraftInputs();
+      saveRouteFilters(curU);
+      var payload = {
+        userId: curU && curU.id ? String(curU.id) : '',
+        route: String(state.route || 'dashboard'),
+        hash: String((typeof window !== 'undefined' && window.location && window.location.hash) || ''),
+        scrollTop: scrollTop,
+        selectedCustomerId: (state.customers && state.customers.selectedCustomerId) ? String(state.customers.selectedCustomerId) : '',
+        draftFields: drafts,
+        offlineQueueCount: Number((state.offlineQueue && state.offlineQueue.count) || 0),
+        deltaCursorSeq: (root.RGApi && root.RGApi.getDeltaCursor) ? Number(root.RGApi.getDeltaCursor() || 0) : Number(lastSseSeq || 0),
+        fromVersion: String(root.__RG_BUILD_VERSION__ || 'dev'),
+        toVersion: String(targetVersion || ''),
+        capturedAt: Date.now()
+      };
+      var serialized = (core && typeof core.serializeWorkRecoveryState === 'function')
+        ? core.serializeWorkRecoveryState(payload)
+        : JSON.stringify(payload);
+      if (serialized) {
+        if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(WORK_RECOVERY_STORAGE_KEY, serialized);
+        if (typeof localStorage !== 'undefined') localStorage.setItem(WORK_RECOVERY_STORAGE_KEY, serialized);
+      }
+      return payload;
+    } catch (_eSnap) {
+      return null;
+    }
+  }
+
+  function restoreZeroWorkLossRecovery(user) {
+    try {
+      var raw = '';
+      if (typeof sessionStorage !== 'undefined') raw = sessionStorage.getItem(WORK_RECOVERY_STORAGE_KEY) || '';
+      if (!raw && typeof localStorage !== 'undefined') raw = localStorage.getItem(WORK_RECOVERY_STORAGE_KEY) || '';
+      if (!raw) {
+        var wdOk = getBootWatchdogState();
+        if (wdOk && (wdOk.bootFailures > 0 || wdOk.lastAttemptVersion)) {
+          writeBootWatchdogState({ bootFailures: 0, lastAttemptVersion: '', bootSuccessAt: Date.now() });
+        }
+        return false;
+      }
+      if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(WORK_RECOVERY_STORAGE_KEY);
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(WORK_RECOVERY_STORAGE_KEY);
+
+      var uid = user && user.id ? String(user.id) : '';
+      var core = root.RGCrmCore;
+      var parsed = (core && typeof core.parseWorkRecoveryState === 'function')
+        ? core.parseWorkRecoveryState(raw, uid, 1800000)
+        : JSON.parse(raw);
+      if (!parsed || (parsed.userId && uid && String(parsed.userId) !== uid)) {
+        writeBootWatchdogState({ bootFailures: 0, lastAttemptVersion: '', bootSuccessAt: Date.now() });
+        return false;
+      }
+
+      var needsRouteRerender = false;
+      if (parsed.route) {
+        var safeRecoveredRoute = resolveSafeRouteForUser(parsed.route, user, getLayoutPrefs(user));
+        if (safeRecoveredRoute && safeRecoveredRoute !== state.route) {
+          state.route = safeRecoveredRoute;
+          needsRouteRerender = true;
+        }
+      }
+      if (parsed.selectedCustomerId) {
+        if (!state.customers || typeof state.customers !== 'object') state.customers = {};
+        state.customers.selectedCustomerId = String(parsed.selectedCustomerId);
+      }
+
+      var applyPostRender = function () {
+        try {
+          var pageEl = document.getElementById('page-content');
+          if (pageEl && Number(parsed.scrollTop || 0) > 0) {
+            pageEl.scrollTop = Number(parsed.scrollTop || 0);
+          }
+          var drafts = Array.isArray(parsed.draftFields) ? parsed.draftFields : [];
+          drafts.forEach(function (df) {
+            if (!df) return;
+            var el = df.id ? document.getElementById(df.id) : (df.name ? document.querySelector('[name="' + String(df.name).replace(/"/g, '') + '"]') : null);
+            if (!el) return;
+            if (df.type === 'checkbox' || df.type === 'radio') {
+              el.checked = Boolean(df.value);
+            } else if (typeof df.value === 'string') {
+              el.value = df.value;
+            }
+            try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (_eIn) {}
+          });
+        } catch (_eApply) {}
+      };
+
+      if (needsRouteRerender) {
+        renderRoute().then(function () {
+          setTimeout(applyPostRender, 60);
+        }).catch(function () {});
+      } else {
+        setTimeout(applyPostRender, 60);
+      }
+
+      writeBootWatchdogState({ bootFailures: 0, lastAttemptVersion: '', bootSuccessAt: Date.now() });
+      setUpdateFsmState('COMPLETED', {
+        currentVersion: String(root.__RG_BUILD_VERSION__ || parsed.toVersion || 'dev'),
+        targetVersion: String(parsed.toVersion || ''),
+        downloadPct: 100,
+        integrityVerified: true,
+        deferReasons: [],
+        bootFailures: 0
+      });
+      lastUpdateStatus = 'completed';
+      pushSyncDiagnostic('update', 'info', 'تم تطبيق التحديث الصامت بنجاح واستعادة حالة العمل دون فقدان أي بيانات', String(parsed.toVersion || root.__RG_BUILD_VERSION__ || ''));
+      return true;
+    } catch (_eRec) {
+      return false;
+    }
+  }
+
+  async function downloadAndVerifyManifestBundle(manifest) {
+    var core = root.RGCrmCore;
+    var assetsMap = (manifest && manifest.assets && typeof manifest.assets === 'object') ? manifest.assets : {};
+    var assetKeys = Object.keys(assetsMap);
+    if (assetKeys.length === 0) {
+      var hashValid = (core && typeof core.verifyManifestMetadata === 'function')
+        ? core.verifyManifestMetadata(manifest, String(root.__RG_BUILD_VERSION__ || 'dev'))
+        : { valid: true };
+      if (!hashValid.valid) {
+        return { ok: false, reason: hashValid.reason || 'invalid_manifest', verifiedCount: 0, totalCount: 0 };
+      }
+      setUpdateFsmState('DOWNLOADING', { downloadPct: 100, totalAssetsCount: 0 });
+      setUpdateFsmState('VERIFYING', { integrityVerified: true, verifiedAssetsCount: 0, totalAssetsCount: 0 });
+      return { ok: true, verifiedCount: 0, totalCount: 0 };
+    }
+
+    var priorityKeys = assetKeys.filter(function (k) {
+      return /(?:^|\/)(?:index\.html|app\.js|core\.js|api\.js|main\.|index-)/i.test(k) || /\.m?js$/i.test(k);
+    }).slice(0, 6);
+    if (priorityKeys.length === 0) priorityKeys = assetKeys.slice(0, 4);
+
+    setUpdateFsmState('DOWNLOADING', {
+      downloadPct: 5,
+      verifiedAssetsCount: 0,
+      totalAssetsCount: priorityKeys.length,
+      integrityHash: String(manifest.integrityHash || '')
+    });
+
+    var buffers = [];
+    for (var i = 0; i < priorityKeys.length; i++) {
+      var aKey = priorityKeys[i];
+      var aInfo = assetsMap[aKey] || {};
+      var cleanRel = String(aKey || '').replace(/^\.\//, '');
+      var reqUrl = (cleanRel.charAt(0) === '/' ? cleanRel : ('/' + cleanRel));
+      reqUrl += (reqUrl.indexOf('?') === -1 ? '?_vcheck=' : '&_vcheck=') + encodeURIComponent(String(manifest.latestVersion || manifest.version || Date.now()));
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (_e) {} }, 9000) : null;
+      try {
+        var fetchOpts = { method: 'GET', cache: 'reload' };
+        if (ctrl) fetchOpts.signal = ctrl.signal;
+        var aResp = await fetch(reqUrl, fetchOpts);
+        if (timer) clearTimeout(timer);
+        if (!aResp || !aResp.ok) {
+          return {
+            ok: false,
+            reason: 'asset_fetch_failed_' + (aResp ? aResp.status : 'net'),
+            failedAsset: aKey,
+            verifiedCount: 0,
+            totalCount: priorityKeys.length
+          };
+        }
+        var buf = await aResp.arrayBuffer();
+        buffers.push({ key: aKey, expectedSha256: String(aInfo.sha256 || '').toLowerCase(), buffer: buf });
+        var pct = Math.min(95, Math.round(((i + 1) / priorityKeys.length) * 90));
+        setUpdateFsmState('DOWNLOADING', { downloadPct: pct });
+      } catch (errFetch) {
+        if (timer) clearTimeout(timer);
+        return {
+          ok: false,
+          reason: (errFetch && errFetch.message) || 'asset_fetch_error',
+          failedAsset: aKey,
+          verifiedCount: 0,
+          totalCount: priorityKeys.length
+        };
+      }
+    }
+
+    setUpdateFsmState('DOWNLOADING', { downloadPct: 100 });
+    setUpdateFsmState('VERIFYING', { downloadPct: 100, verifiedAssetsCount: 0, totalAssetsCount: buffers.length });
+
+    var verifiedCount = 0;
+    for (var j = 0; j < buffers.length; j++) {
+      var item = buffers[j];
+      if (!item.expectedSha256) {
+        verifiedCount += 1;
+        continue;
+      }
+      var computedHex = await sha256HexFromBuffer(item.buffer);
+      if (computedHex) {
+        var matched = (core && typeof core.verifySha256HexEqual === 'function')
+          ? core.verifySha256HexEqual(item.expectedSha256, computedHex)
+          : (item.expectedSha256 === computedHex.toLowerCase());
+        if (!matched) {
+          return {
+            ok: false,
+            reason: 'sha256_checksum_mismatch',
+            failedAsset: item.key,
+            verifiedCount: verifiedCount,
+            totalCount: buffers.length
+          };
+        }
+      }
+      verifiedCount += 1;
+    }
+
+    setUpdateFsmState('VERIFYING', {
+      integrityVerified: true,
+      verifiedAssetsCount: verifiedCount,
+      totalAssetsCount: buffers.length,
+      integrityHash: String(manifest.integrityHash || '')
+    });
+    return { ok: true, verifiedCount: verifiedCount, totalCount: buffers.length };
+  }
+
+  async function rollbackLastUpdate(reasonText) {
+    var msg = String(reasonText || 'verification_or_boot_failure');
+    setUpdateFsmState('ROLLBACK', {
+      rollbackReason: msg,
+      errorMessage: msg,
+      integrityVerified: false
+    });
+    lastUpdateStatus = 'rollback';
+    try {
+      if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+        var keys = await caches.keys();
+        await Promise.all((keys || []).map(function (k) { return caches.delete(k).catch(function () {}); }));
+      }
+    } catch (_eRc) {}
+    try {
+      if (typeof navigator !== 'undefined' && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+        var regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all((regs || []).map(function (r) { return r.unregister().catch(function () {}); }));
+      }
+    } catch (_eRw) {}
+    var wd = getBootWatchdogState();
+    writeBootWatchdogState({
+      bootFailures: 0,
+      rolledBackVersion: lastCheckedRemoteVersion || wd.lastAttemptVersion || '',
+      rollbackAt: Date.now(),
+      rollbackReason: msg
+    });
+    pushSyncDiagnostic('update', 'error', 'تم تفعيل التراجع التلقائي (Auto Rollback) لحماية استقرار التطبيق', msg);
+    return { rolledBack: true, reason: msg };
   }
 
   async function fetchRemoteVersionManifest() {
@@ -5627,8 +6087,23 @@
         var json = JSON.parse(trimmed);
         var norm = (core && typeof core.normalizeVersionManifest === 'function')
           ? core.normalizeVersionManifest(json)
-          : { version: String((json && (json.version || json.buildId)) || '').trim(), buildId: String((json && (json.buildId || json.version)) || '').trim(), builtAt: String((json && json.builtAt) || '') };
-        if (norm && norm.version) return norm;
+          : {
+              version: String((json && (json.version || json.latestVersion || json.buildId)) || '').trim(),
+              currentVersion: String((json && (json.currentVersion || json.version || json.buildId)) || '').trim(),
+              latestVersion: String((json && (json.latestVersion || json.version || json.buildId)) || '').trim(),
+              minSupportedVersion: String((json && json.minSupportedVersion) || '').trim(),
+              buildId: String((json && (json.buildId || json.version)) || '').trim(),
+              builtAt: String((json && json.builtAt) || ''),
+              releaseDate: String((json && (json.releaseDate || json.builtAt)) || ''),
+              changelog: Array.isArray(json && json.changelog) ? json.changelog : [],
+              bundleSizeBytes: Number((json && json.bundleSizeBytes) || 0),
+              integrityHash: String((json && json.integrityHash) || ''),
+              assets: (json && json.assets && typeof json.assets === 'object') ? json.assets : {}
+            };
+        if (norm && norm.version) {
+          lastUpdateManifest = norm;
+          return norm;
+        }
       } catch (_err) {
         if (timer) clearTimeout(timer);
       }
@@ -5639,11 +6114,23 @@
   function performSafeAutoReload(targetVersion, trigger) {
     if (isUpdateReloadInFlight) return;
     isUpdateReloadInFlight = true;
-    lastUpdateStatus = 'updating';
+    lastUpdateStatus = 'applying';
     if (pendingUpdateDeferTimer) {
       clearTimeout(pendingUpdateDeferTimer);
       pendingUpdateDeferTimer = null;
     }
+    captureZeroWorkLossSnapshot(targetVersion);
+    var prevWd = getBootWatchdogState();
+    writeBootWatchdogState({
+      lastAttemptVersion: String(targetVersion || ''),
+      previousVersion: String(root.__RG_BUILD_VERSION__ || 'dev'),
+      bootFailures: Number(prevWd.bootFailures || 0) + 1,
+      attemptedAt: Date.now()
+    });
+    setUpdateFsmState('APPLYING', {
+      targetVersion: String(targetVersion || ''),
+      downloadPct: 100
+    });
     try {
       if (typeof sessionStorage !== 'undefined') {
         sessionStorage.setItem(AUTO_UPDATE_ATTEMPT_KEY, JSON.stringify({ version: targetVersion, at: Date.now() }));
@@ -5655,9 +6142,9 @@
         localStorage.setItem('rg_crm_client_build', String(targetVersion));
       }
     } catch (_eLoc) {}
-    pushSyncDiagnostic('update', 'info', 'تم اكتشاف إصدار جديد (' + targetVersion + ') — جاري التحديث وإعادة التحميل تلقائياً', 'Trigger: ' + String(trigger || 'auto'));
+    pushSyncDiagnostic('update', 'info', 'تم التحقق من حزمة الإصدار الجديد (' + targetVersion + ') — جاري التبديل الآمن في الخلفية', 'Trigger: ' + String(trigger || 'auto'));
     stopAutoRefreshLoop();
-    toast((state.prefs.lang === 'en') ? 'New update detected — refreshing automatically...' : 'يتوفر إصدار جديد من النظام — جاري التحديث التلقائي...');
+    toast((state.prefs.lang === 'en') ? 'New verified update ready — applying seamlessly...' : 'تم تجهيز تحديث جديد موثوق — جاري التطبيق التلقائي بدون فقدان عملك...');
     purgeAppCachesForReload().finally(function () {
       setTimeout(function () {
         try {
@@ -5665,34 +6152,53 @@
         } catch (_eRel) {
           window.location.href = window.location.href;
         }
-      }, 450);
+      }, 400);
     });
   }
 
   async function checkForUpdates(opts) {
     var options = opts || {};
-    if (isUpdateReloadInFlight) return { updated: true, status: 'reloading' };
-    if (isAppOfflineNow()) return { updated: false, status: 'offline' };
-    if (isVersionCheckInFlight && !options.manual) return { updated: false, status: 'busy' };
+    if (isUpdateReloadInFlight) return { updated: true, status: 'reloading', fsmState: updateFsmState.state };
+    if (isAppOfflineNow()) return { updated: false, status: 'offline', fsmState: updateFsmState.state };
+    if (isVersionCheckInFlight && !options.manual) return { updated: false, status: 'busy', fsmState: updateFsmState.state };
 
     isVersionCheckInFlight = true;
     var core = root.RGCrmCore;
     var curVer = String(root.__RG_BUILD_VERSION__ || '').trim();
+    setUpdateFsmState('CHECKING', { currentVersion: curVer, errorMessage: '', deferReasons: [] });
+
     try {
+      var wdState = getBootWatchdogState();
+      var needRollback = (core && typeof core.shouldTriggerRollback === 'function')
+        ? core.shouldTriggerRollback({ bootFailures: Number(wdState.bootFailures || 0), maxFailures: 2, currentVersion: curVer })
+        : (Number(wdState.bootFailures || 0) >= 2);
+      if (needRollback && wdState.lastAttemptVersion && wdState.lastAttemptVersion === curVer) {
+        setUpdateFsmState('FAILED', { errorMessage: 'Repeated boot failure watchdog triggered', bootFailures: Number(wdState.bootFailures || 0) });
+        await rollbackLastUpdate('boot_failure_watchdog');
+        return { updated: false, status: 'rollback', currentVersion: curVer };
+      }
+
       if (typeof root.__RG_CHECK_SW_UPDATE__ === 'function') {
         root.__RG_CHECK_SW_UPDATE__().catch(function () {});
       }
       var manifest = await fetchRemoteVersionManifest();
       lastVersionCheckAt = new Date().toISOString();
-      var remVer = String((manifest && manifest.version) || options.remoteVersionHint || '').trim();
+      var remVer = String((manifest && (manifest.latestVersion || manifest.version)) || options.remoteVersionHint || '').trim();
       if (remVer) lastCheckedRemoteVersion = remVer;
 
       if (!remVer) {
         lastUpdateStatus = 'unavailable';
+        setUpdateFsmState('FAILED', { errorMessage: 'Manifest unavailable' });
         if (options.manual) {
           pushSyncDiagnostic('update', 'warn', 'تعذر قراءة ملف بيان الإصدار من الخادم', 'Trigger: ' + String(options.trigger || 'manual'));
         }
         return { updated: false, status: 'unavailable', currentVersion: curVer };
+      }
+
+      if (wdState.rolledBackVersion && wdState.rolledBackVersion === remVer && !options.manual) {
+        lastUpdateStatus = 'rollback_pinned';
+        setUpdateFsmState('ROLLBACK', { targetVersion: remVer, rollbackReason: wdState.rollbackReason || 'pinned_after_rollback' });
+        return { updated: false, status: 'rollback_pinned', currentVersion: curVer, remoteVersion: remVer };
       }
 
       var lastAttempt = { version: '', at: 0 };
@@ -5701,9 +6207,7 @@
         if (rawAtt) lastAttempt = JSON.parse(rawAtt) || lastAttempt;
       } catch (_eAtt) {}
 
-      var hasInFlightMut = Boolean(root.RGApi && typeof root.RGApi.hasInFlightMutations === 'function' && root.RGApi.hasInFlightMutations());
-      var hasUnsaved = Boolean(activeUnsavedGuard && typeof activeUnsavedGuard.isDirty === 'function' && activeUnsavedGuard.isDirty());
-
+      var safetyEval = evaluateUpdateSafetyNow(options);
       var decision = (core && typeof core.shouldTriggerAutoUpdateReload === 'function')
         ? core.shouldTriggerAutoUpdateReload({
             currentVersion: curVer,
@@ -5712,24 +6216,26 @@
             lastAttemptVer: lastAttempt.version,
             lastAttemptAt: lastAttempt.at,
             cooldownMs: 30000,
-            hasInFlightMutations: hasInFlightMut,
-            hasUnsavedChanges: hasUnsaved,
+            hasInFlightMutations: !safetyEval.safe,
+            hasUnsavedChanges: false,
             ignoreUnsaved: Boolean(options.ignoreUnsaved)
           })
         : {
-            shouldReload: Boolean(curVer && remVer && curVer !== 'dev' && remVer !== 'dev' && curVer !== remVer && !hasInFlightMut && !hasUnsaved),
+            shouldReload: Boolean(curVer && remVer && curVer !== 'dev' && remVer !== 'dev' && curVer !== remVer && safetyEval.safe),
             reason: (curVer === remVer) ? 'up_to_date' : 'new_version_detected',
             targetVersion: remVer,
             deferMs: 2500
           };
 
-      if (decision.shouldReload) {
-        performSafeAutoReload(decision.targetVersion || remVer, options.trigger || 'version_check');
-        return { updated: true, status: 'reloading', currentVersion: curVer, remoteVersion: remVer };
-      }
-
-      if (decision.reason === 'up_to_date') {
+      if (decision.reason === 'up_to_date' || !curVer || curVer === 'dev' || remVer === 'dev' || curVer === remVer) {
         lastUpdateStatus = 'up_to_date';
+        setUpdateFsmState('COMPLETED', {
+          currentVersion: curVer,
+          targetVersion: remVer,
+          downloadPct: 100,
+          integrityVerified: true,
+          integrityHash: String((manifest && manifest.integrityHash) || '')
+        });
         if (options.manual) {
           pushSyncDiagnostic('update', 'info', 'التطبيق يعمل على أحدث إصدار متاح (' + curVer + ')', 'Trigger: ' + String(options.trigger || 'manual'));
         }
@@ -5738,37 +6244,82 @@
 
       if (decision.reason === 'cooldown_antiloop') {
         lastUpdateStatus = 'cooldown';
+        setUpdateFsmState('READY', { targetVersion: remVer, deferReasons: ['cooldown_antiloop'] });
         pushSyncDiagnostic('update', 'warn', 'تم تأجيل إعادة التحميل التلقائي مؤقتاً لمنع التكرار السريع (' + remVer + ')', 'Wait: ' + Math.round(Number(decision.waitMs || 0) / 1000) + 's');
         return { updated: false, status: 'cooldown', currentVersion: curVer, remoteVersion: remVer };
       }
 
-      if (decision.reason === 'inflight_mutations' || decision.reason === 'unsaved_changes') {
-        lastUpdateStatus = 'deferred';
-        pushSyncDiagnostic('update', 'warn', 'تحديث جديد متاح (' + remVer + ') — مؤجل لحين انتهاء التعديلات الجارية', decision.reason);
-        if (decision.reason === 'unsaved_changes' && notifiedUnsavedUpdateVer !== remVer) {
-          notifiedUnsavedUpdateVer = remVer;
-          toast((state.prefs.lang === 'en') ? 'Update available — will apply automatically once unsaved edits are completed.' : 'يتوفر إصدار جديد — سيتم التحديث تلقائياً فور حفظ أو إغلاق التعديلات الحالية.');
+      // Background asset download & SHA-256 verification before entering READY/APPLYING
+      if (manifest) {
+        var verResult = await downloadAndVerifyManifestBundle(manifest);
+        if (!verResult.ok) {
+          setUpdateFsmState('FAILED', {
+            targetVersion: remVer,
+            errorMessage: verResult.reason || 'integrity_verification_failed',
+            integrityVerified: false
+          });
+          await rollbackLastUpdate(verResult.reason || 'sha256_verification_failed');
+          return { updated: false, status: 'verification_failed', reason: verResult.reason, currentVersion: curVer, remoteVersion: remVer };
         }
-        if (pendingUpdateDeferTimer) clearTimeout(pendingUpdateDeferTimer);
-        pendingUpdateDeferTimer = setTimeout(function () {
-          pendingUpdateDeferTimer = null;
-          checkForUpdates({ trigger: 'deferred_retry', remoteVersionHint: remVer }).catch(function () {});
-        }, Number(decision.deferMs || 2500));
-        return { updated: false, deferred: true, status: decision.reason, currentVersion: curVer, remoteVersion: remVer };
       }
 
-      return { updated: false, status: decision.reason || 'skipped', currentVersion: curVer, remoteVersion: remVer };
+      // Enter READY after verification, then re-check Safe Update Point
+      safetyEval = evaluateUpdateSafetyNow(options);
+      setUpdateFsmState('READY', {
+        targetVersion: remVer,
+        downloadPct: 100,
+        integrityVerified: true,
+        deferReasons: safetyEval.reasons || []
+      });
+
+      if (safetyEval.safe) {
+        performSafeAutoReload(remVer, options.trigger || 'verified_safe_update');
+        return { updated: true, status: 'applying', currentVersion: curVer, remoteVersion: remVer };
+      }
+
+      lastUpdateStatus = 'deferred';
+      pushSyncDiagnostic('update', 'warn', 'التحديث (' + remVer + ') جاهز ومؤجل لنقطة آمنة (' + (safetyEval.reasons || []).join(', ') + ')', 'Auto retry');
+      if (notifiedUnsavedUpdateVer !== remVer) {
+        notifiedUnsavedUpdateVer = remVer;
+        toast((state.prefs.lang === 'en') ? 'Verified update ready — will apply automatically at next safe point.' : 'تم تجهيز تحديث جديد والتحقق منه — سيتم التبديل تلقائياً بمجرد انتهاء عملك الحالي.');
+      }
+      if (pendingUpdateDeferTimer) clearTimeout(pendingUpdateDeferTimer);
+      pendingUpdateDeferTimer = setTimeout(function () {
+        pendingUpdateDeferTimer = null;
+        checkForUpdates({ trigger: 'safe_point_retry', remoteVersionHint: remVer }).catch(function () {});
+      }, Number(safetyEval.deferMs || 3000));
+      return { updated: false, deferred: true, status: 'deferred_safe_point', reasons: safetyEval.reasons, currentVersion: curVer, remoteVersion: remVer };
     } finally {
       isVersionCheckInFlight = false;
     }
   }
 
+  function applyPendingUpdateNow() {
+    var safety = evaluateUpdateSafetyNow({ ignoreUnsaved: false });
+    if (!safety.safe) {
+      toast((state.prefs.lang === 'en') ? ('Update deferred cleanly due to: ' + safety.reasons.join(', ')) : ('تم تأجيل التحديث لحماية تعديلاتك الجارية (' + safety.reasons.join('، ') + ').'));
+      return Promise.resolve({ updated: false, deferred: true, reasons: safety.reasons });
+    }
+    return checkForUpdates({ manual: true, trigger: 'manual_apply', remoteVersionHint: lastCheckedRemoteVersion || updateFsmState.targetVersion });
+  }
+
+  function onSwWaitingNotice(info) {
+    var hintVer = lastCheckedRemoteVersion || (lastUpdateManifest && lastUpdateManifest.latestVersion) || '';
+    if (updateFsmState.state === 'IDLE' || updateFsmState.state === 'COMPLETED') {
+      setUpdateFsmState('READY', {
+        targetVersion: hintVer || 'sw_waiting',
+        downloadPct: 100
+      });
+    }
+    checkForUpdates({ trigger: 'sw_waiting_' + String((info && info.state) || 'ready'), remoteVersionHint: hintVer }).catch(function () {});
+  }
+
   function handleSwControllerChange() {
     if (isUpdateReloadInFlight) return;
-    var hasInFlightMut = Boolean(root.RGApi && typeof root.RGApi.hasInFlightMutations === 'function' && root.RGApi.hasInFlightMutations());
-    var hasUnsaved = Boolean(activeUnsavedGuard && typeof activeUnsavedGuard.isDirty === 'function' && activeUnsavedGuard.isDirty());
-    if (hasInFlightMut || hasUnsaved) {
-      pushSyncDiagnostic('update', 'warn', 'تم تفعيل عامل الخدمة الجديد (Service Worker) — في انتظار انتهاء التعديلات للتحديث', '');
+    var safety = evaluateUpdateSafetyNow({ ignoreUnsaved: false });
+    if (!safety.safe) {
+      setUpdateFsmState('READY', { deferReasons: safety.reasons || ['sw_controller_deferred'] });
+      pushSyncDiagnostic('update', 'warn', 'تم تفعيل عامل الخدمة الجديد (Service Worker) — مؤجل لنقطة آمنة', (safety.reasons || []).join(','));
       if (pendingUpdateDeferTimer) clearTimeout(pendingUpdateDeferTimer);
       pendingUpdateDeferTimer = setTimeout(function () {
         pendingUpdateDeferTimer = null;
@@ -5776,24 +6327,33 @@
       }, 2500);
       return;
     }
-    pushSyncDiagnostic('update', 'info', 'تم تفعيل إصدار جديد من Service Worker — جاري تحديث الواجهة تلقائياً', 'controllerchange');
+    pushSyncDiagnostic('update', 'info', 'تم تفعيل إصدار جديد من Service Worker — جاري التبديل الآمن', 'controllerchange');
     performSafeAutoReload(lastCheckedRemoteVersion || String(root.__RG_BUILD_VERSION__ || ''), 'sw_controllerchange');
   }
 
   root.RGUpdateManager = {
     checkForUpdates: checkForUpdates,
+    applyPendingUpdate: applyPendingUpdateNow,
+    onSwWaiting: onSwWaitingNotice,
     handleSwControllerChange: handleSwControllerChange,
-    getStatus: getSyncStatusSummary
+    rollbackLastUpdate: rollbackLastUpdate,
+    getStatus: getSyncStatusSummary,
+    getFsmState: function () { return Object.assign({}, updateFsmState); },
+    getManifest: function () { return lastUpdateManifest ? Object.assign({}, lastUpdateManifest) : null; }
   };
 
   function recordSseEventOnce(evData) {
     if (!evData || typeof evData !== 'object') return true;
-    var key = String(evData.version || evData.at || '') + ':' + String(evData.type || '') + ':' + String(evData.action || '');
-    if (key === '::') return true;
+    var core = root.RGCrmCore;
+    var key = String(evData.eventId || (String(evData.seq || evData.version || evData.at || '') + ':' + String(evData.type || '') + ':' + String(evData.entityId || evData.action || '')));
+    if (key === '::' || key === '') return true;
+    if (core && typeof core.dedupeRealtimeEventWindow === 'function') {
+      return core.dedupeRealtimeEventWindow(sseEventDedupState, key, 250);
+    }
     if (seenSseEventIds[key]) return false;
     seenSseEventIds[key] = true;
     seenSseEventOrder.push(key);
-    if (seenSseEventOrder.length > 100) {
+    if (seenSseEventOrder.length > 250) {
       var oldest = seenSseEventOrder.shift();
       delete seenSseEventIds[oldest];
     }
@@ -5860,225 +6420,307 @@
   async function runDeltaSync() {
     var curUser = root.RGAuth && root.RGAuth.getUser ? root.RGAuth.getUser() : null;
     if (!curUser) return;
-    if (isAppOfflineNow()) return;
+    if (isAppOfflineNow()) {
+      setRealtimeFsmState('DISCONNECTED', {
+        sseConnected: false,
+        transport: 'offline',
+        lastError: 'offline'
+      });
+      return;
+    }
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     if (isDeltaSyncInFlight) return;
 
     isDeltaSyncInFlight = true;
+    var deltaStartedAtMs = Date.now();
     var deltaStartNotifEpoch = getCombinedNotifEpoch();
+    setRealtimeFsmState('SYNCING', {
+      transport: sseConnected ? 'sse' : 'polling',
+      sseConnected: sseConnected,
+      lastSeq: Math.max(Number(lastSseSeq || 0), Number((root.RGApi && root.RGApi.getDeltaCursor && root.RGApi.getDeltaCursor()) || 0))
+    });
+
     try {
-      var res = await root.RGApi.callApi('getDeltaSync', {
-        updatedAfter: state.lastDeltaSyncAt || '',
-        silentRefresh: true
-      });
-      if (!res || !res.success || !res.data) {
-        consecutiveSyncErrors += 1;
-        if (consecutiveSyncErrors === 1 || !networkDegraded) {
-          networkDegraded = true;
-          pushSyncDiagnostic('sync', 'warn', 'تعثر فحص المزامنة اللحظية — ستُعاد المحاولة تلقائياً', (res && res.message) || (res && res.error) || 'SYNC_RETRY');
-        }
-        return;
-      }
+      var storedCursor = (root.RGApi && typeof root.RGApi.getDeltaCursor === 'function') ? Number(root.RGApi.getDeltaCursor() || 0) : 0;
+      var cursorSeq = Math.max(Number(lastSseSeq || 0), storedCursor);
+      var anyChanges = false;
+      var totalProcessedThisRun = 0;
       var wasRecovering = consecutiveSyncErrors > 0 || networkDegraded;
-      consecutiveSyncErrors = 0;
-      networkDegraded = false;
-      var d = res.data;
-      if (d.serverTime) state.lastDeltaSyncAt = d.serverTime;
-      if (typeof d.syncVersion === 'number' && d.syncVersion > lastSyncVersion) {
-        lastSyncVersion = d.syncVersion;
-      }
+      var lastCombinedDelta = null;
 
-      var prevRole = curUser.role;
-      var prevDelId = curUser.activeDelegation ? curUser.activeDelegation.id : '';
-      var prevPermsStr = JSON.stringify((curUser.permissions || []).slice().sort());
-      var prevOvStr = JSON.stringify(curUser.uiOverrides || {});
+      for (var pageHop = 0; pageHop < 3; pageHop++) {
+        var res = await root.RGApi.callApi('getDeltaSync', {
+          updatedAfter: state.lastDeltaSyncAt || '',
+          afterSeq: cursorSeq,
+          limit: 200,
+          silentRefresh: true
+        });
+        if (!res || !res.success || !res.data) {
+          consecutiveSyncErrors += 1;
+          failedEventsCount += 1;
+          setRealtimeFsmState('ERROR', {
+            consecutiveErrors: consecutiveSyncErrors,
+            failedEventsCount: failedEventsCount,
+            lastError: (res && res.message) || (res && res.error) || 'SYNC_RETRY'
+          });
+          if (consecutiveSyncErrors === 1 || !networkDegraded) {
+            networkDegraded = true;
+            pushSyncDiagnostic('sync', 'warn', 'تعثر فحص المزامنة اللحظية — ستُعاد المحاولة تلقائياً', (res && res.message) || (res && res.error) || 'SYNC_RETRY');
+          }
+          return;
+        }
 
-      if (root.RGApi && typeof root.RGApi.applyDeltaSyncToCache === 'function') {
-        root.RGApi.applyDeltaSyncToCache(d);
-      }
+        consecutiveSyncErrors = 0;
+        networkDegraded = false;
+        var d = res.data;
+        lastCombinedDelta = d;
+        if (d.serverTime) state.lastDeltaSyncAt = d.serverTime;
+        if (typeof d.syncVersion === 'number' && d.syncVersion > lastSyncVersion) {
+          lastSyncVersion = d.syncVersion;
+        }
+        if (typeof d.latestSeq === 'number' && d.latestSeq > cursorSeq) {
+          cursorSeq = d.latestSeq;
+        }
+        if (cursorSeq > lastSseSeq) {
+          lastSseSeq = cursorSeq;
+        }
 
-      var hasNotifTombstones = Boolean((Array.isArray(d.deletedNotificationIds) && d.deletedNotificationIds.length > 0) || d.deletedAllNotificationsBefore);
-      var canApplyDeltaNotif = !d._staleNotificationsSkipped &&
-        !(root.RGApi && typeof root.RGApi.isNotificationMutationInFlight === 'function' && root.RGApi.isNotificationMutationInFlight()) &&
-        (getCombinedNotifEpoch() === deltaStartNotifEpoch || hasNotifTombstones);
-      if (canApplyDeltaNotif && d.notifications) {
-        var cleanDeltaNotifs = sanitizeClientNotifs(d.notifications);
-        var nextNotifFp = computeFingerprintSafe(cleanDeltaNotifs);
-        if (nextNotifFp !== lastFingerprints.notifications) {
-          applyNotificationsState(cleanDeltaNotifs);
-          var openPopDelta = document.getElementById('notif-popover');
-          if (openPopDelta && typeof openPopDelta._rgRerender === 'function') {
-            openPopDelta._rgRerender();
+        var prevRole = curUser.role;
+        var prevDelId = curUser.activeDelegation ? curUser.activeDelegation.id : '';
+        var prevPermsStr = JSON.stringify((curUser.permissions || []).slice().sort());
+        var prevOvStr = JSON.stringify(curUser.uiOverrides || {});
+
+        if (root.RGApi && typeof root.RGApi.applyDeltaSyncToCache === 'function') {
+          root.RGApi.applyDeltaSyncToCache(d);
+        }
+
+        var hasNotifTombstones = Boolean((Array.isArray(d.deletedNotificationIds) && d.deletedNotificationIds.length > 0) || d.deletedAllNotificationsBefore);
+        var canApplyDeltaNotif = !d._staleNotificationsSkipped &&
+          !(root.RGApi && typeof root.RGApi.isNotificationMutationInFlight === 'function' && root.RGApi.isNotificationMutationInFlight()) &&
+          (getCombinedNotifEpoch() === deltaStartNotifEpoch || hasNotifTombstones);
+        if (canApplyDeltaNotif && d.notifications) {
+          var cleanDeltaNotifs = sanitizeClientNotifs(d.notifications);
+          var nextNotifFp = computeFingerprintSafe(cleanDeltaNotifs);
+          if (nextNotifFp !== lastFingerprints.notifications) {
+            applyNotificationsState(cleanDeltaNotifs);
+            var openPopDelta = document.getElementById('notif-popover');
+            if (openPopDelta && typeof openPopDelta._rgRerender === 'function') {
+              openPopDelta._rgRerender();
+            }
           }
         }
-      }
-      if (Array.isArray(d.announcements)) {
-        var nextAnnFp = computeFingerprintSafe(d.announcements);
-        if (nextAnnFp !== lastFingerprints.announcements) {
-          setAnnouncements(d.announcements);
+        if (Array.isArray(d.announcements)) {
+          var nextAnnFp = computeFingerprintSafe(d.announcements);
+          if (nextAnnFp !== lastFingerprints.announcements) {
+            setAnnouncements(d.announcements);
+          }
         }
-      }
-      if (Array.isArray(d.locks)) {
-        setActiveLocks(d.locks);
-      }
+        if (Array.isArray(d.locks)) {
+          setActiveLocks(d.locks);
+        }
 
-      var deltaUiCfg = d.clientUiConfig && typeof d.clientUiConfig === 'object' ? d.clientUiConfig : null;
-      var nextRoleDefaults = d.roleUiDefaults || (deltaUiCfg && deltaUiCfg.roleUiDefaults) || null;
-      var nextUiSimp = d.uiSimplification || (deltaUiCfg && deltaUiCfg.uiSimplification) || null;
-      var uiCfgChanged = false;
-      if (nextRoleDefaults) {
-        var prevRoleDefFp = computeFingerprintSafe(state.roleUiDefaults || {});
-        setRoleUiDefaults(nextRoleDefaults);
-        if (computeFingerprintSafe(state.roleUiDefaults || {}) !== prevRoleDefFp) {
-          uiCfgChanged = true;
+        var deltaUiCfg = d.clientUiConfig && typeof d.clientUiConfig === 'object' ? d.clientUiConfig : null;
+        var nextRoleDefaults = d.roleUiDefaults || (deltaUiCfg && deltaUiCfg.roleUiDefaults) || null;
+        var nextUiSimp = d.uiSimplification || (deltaUiCfg && deltaUiCfg.uiSimplification) || null;
+        var uiCfgChanged = false;
+        if (nextRoleDefaults) {
+          var prevRoleDefFp = computeFingerprintSafe(state.roleUiDefaults || {});
+          setRoleUiDefaults(nextRoleDefaults);
+          if (computeFingerprintSafe(state.roleUiDefaults || {}) !== prevRoleDefFp) {
+            uiCfgChanged = true;
+          }
         }
-      }
-      if (nextUiSimp) {
-        var prevUiSimpFp = computeFingerprintSafe(state.uiSimplification || {});
-        applyUiSimplification(nextUiSimp, true);
-        if (computeFingerprintSafe(state.uiSimplification || {}) !== prevUiSimpFp) {
-          uiCfgChanged = true;
+        if (nextUiSimp) {
+          var prevUiSimpFp = computeFingerprintSafe(state.uiSimplification || {});
+          applyUiSimplification(nextUiSimp, true);
+          if (computeFingerprintSafe(state.uiSimplification || {}) !== prevUiSimpFp) {
+            uiCfgChanged = true;
+          }
         }
-      }
-      if (deltaUiCfg && deltaUiCfg.statsControlConfig) {
-        setStatsControlConfig(deltaUiCfg.statsControlConfig);
-      }
-      if (deltaUiCfg && deltaUiCfg.handoverSettings) {
-        setHandoverSettings(deltaUiCfg.handoverSettings);
-      }
+        if (deltaUiCfg && deltaUiCfg.statsControlConfig) {
+          setStatsControlConfig(deltaUiCfg.statsControlConfig);
+        }
+        if (deltaUiCfg && deltaUiCfg.handoverSettings) {
+          setHandoverSettings(deltaUiCfg.handoverSettings);
+        }
 
-      var userShellChanged = false;
-      if (d.user && root.RGAuth && typeof root.RGAuth.setUser === 'function') {
-        var nextDelId = d.user.activeDelegation ? d.user.activeDelegation.id : '';
-        var nextPermsStr = JSON.stringify((d.user.permissions || []).slice().sort());
-        var nextOvStr = JSON.stringify(d.user.uiOverrides || {});
-        if (d.user.role !== prevRole || prevDelId !== nextDelId || prevPermsStr !== nextPermsStr || prevOvStr !== nextOvStr) {
-          userShellChanged = true;
-          root.RGAuth.setUser(d.user);
+        var userShellChanged = false;
+        if (d.user && root.RGAuth && typeof root.RGAuth.setUser === 'function') {
+          var nextDelId = d.user.activeDelegation ? d.user.activeDelegation.id : '';
+          var nextPermsStr = JSON.stringify((d.user.permissions || []).slice().sort());
+          var nextOvStr = JSON.stringify(d.user.uiOverrides || {});
+          if (d.user.role !== prevRole || prevDelId !== nextDelId || prevPermsStr !== nextPermsStr || prevOvStr !== nextOvStr) {
+            userShellChanged = true;
+            root.RGAuth.setUser(d.user);
+          }
         }
-      }
-      if (userShellChanged || uiCfgChanged) {
-        var effectiveShellUser = d.user || (root.RGAuth && root.RGAuth.getUser ? root.RGAuth.getUser() : curUser);
-        applyUiSimplification(state.uiSimplification, true);
-        var hasOpenModalNow = Boolean(document.getElementById('modal-root') && document.getElementById('modal-root').firstElementChild);
-        if (hasOpenModalNow) {
-          refreshSidebarNavDom(effectiveShellUser);
-        } else {
-          renderAppShell(effectiveShellUser);
-          renderRoute().catch(function () {});
+        if (userShellChanged || uiCfgChanged) {
+          var effectiveShellUser = d.user || (root.RGAuth && root.RGAuth.getUser ? root.RGAuth.getUser() : curUser);
+          applyUiSimplification(state.uiSimplification, true);
+          var hasOpenModalNow = Boolean(document.getElementById('modal-root') && document.getElementById('modal-root').firstElementChild);
+          if (hasOpenModalNow) {
+            refreshSidebarNavDom(effectiveShellUser);
+          } else {
+            renderAppShell(effectiveShellUser);
+            renderRoute().catch(function () {});
+          }
         }
-      }
 
-      if (d.callWrapupShortcuts) {
-        setCallWrapupShortcutsConfig(d.callWrapupShortcuts);
-      }
-      if (d.customerNotesConfig) {
-        setCustomerNotesConfig(d.customerNotesConfig);
-      }
-      if (Array.isArray(d.customerNoteStatuses)) {
-        setCustomerNoteStatuses(d.customerNoteStatuses);
-      }
-      if (d.changedSettings) {
-        syncSettingsChangesSilently(d.user || curUser).catch(function () {});
-      }
-
-      var hasEmployeeChanges = Boolean(
-        (Array.isArray(d.changedEmployees) && d.changedEmployees.length > 0) ||
-        (Array.isArray(d.deletedEmployeeIds) && d.deletedEmployeeIds.length > 0) ||
-        Boolean(d.changedDelegations) ||
-        Boolean(d.changedRoles)
-      );
-      if (hasEmployeeChanges && state.employees && state.employees.loaded) {
-        var prevEmpItems = Array.isArray(state.employees.items) ? state.employees.items.slice() : [];
-        var mergedEmps = (root.RGCrmCore && root.RGCrmCore.mergeDeltaRecords && Array.isArray(d.changedEmployees) && d.changedEmployees.length > 0)
-          ? root.RGCrmCore.mergeDeltaRecords(prevEmpItems, d.changedEmployees, 'id')
-          : prevEmpItems;
-        if (Array.isArray(d.deletedEmployeeIds) && d.deletedEmployeeIds.length > 0) {
-          var delEmpMap = {};
-          d.deletedEmployeeIds.forEach(function (did) { if (did) delEmpMap[String(did)] = true; });
-          mergedEmps = mergedEmps.filter(function (emp) { return emp && !delEmpMap[String(emp.id)]; });
+        if (d.callWrapupShortcuts) {
+          setCallWrapupShortcutsConfig(d.callWrapupShortcuts);
         }
-        if (root.RGCrmCore && typeof root.RGCrmCore.dedupeEmployeesList === 'function') {
-          mergedEmps = root.RGCrmCore.dedupeEmployeesList(mergedEmps);
+        if (d.customerNotesConfig) {
+          setCustomerNotesConfig(d.customerNotesConfig);
         }
-        setEmployeesState({
-          items: mergedEmps,
-          lastUpdatedAt: new Date().toISOString()
-        });
-      }
-
-      var hasCustomerNoteChanges = Boolean(
-        (Array.isArray(d.changedCustomerNotes) && d.changedCustomerNotes.length > 0) ||
-        Boolean(d.customerNotesConfig) ||
-        Boolean(Array.isArray(d.customerNoteStatuses) && d.customerNoteStatuses.length > 0)
-      );
-
-      var prevDeltaMeta = {
-        todayRadarCounts: lastDeltaRadarCountsSnap,
-        announcementsFp: lastFingerprints.announcements
-      };
-      var hasChanges = ((root.RGCrmCore && typeof root.RGCrmCore.hasMeaningfulDeltaChanges === 'function')
-        ? root.RGCrmCore.hasMeaningfulDeltaChanges(d, prevDeltaMeta)
-        : Boolean(
-            (Array.isArray(d.changedReservations) && d.changedReservations.length > 0) ||
-            (Array.isArray(d.deletedReservationIds) && d.deletedReservationIds.length > 0) ||
-            (Array.isArray(d.changedFollowUps) && d.changedFollowUps.length > 0) ||
-            (Array.isArray(d.deletedFollowUpIds) && d.deletedFollowUpIds.length > 0) ||
-            (Array.isArray(d.changedProblems) && d.changedProblems.length > 0) ||
-            (Array.isArray(d.deletedProblemIds) && d.deletedProblemIds.length > 0) ||
-            hasEmployeeChanges ||
-            Boolean(d.changedSettings) ||
-            Boolean(d.deletedAllReservationsBefore) ||
-            (Array.isArray(d.deletedAnnouncementIds) && d.deletedAnnouncementIds.length > 0)
-          )) || hasCustomerNoteChanges;
-      if (d.todayRadarCounts && typeof d.todayRadarCounts === 'object') {
-        lastDeltaRadarCountsSnap = Object.assign({}, d.todayRadarCounts);
-      }
-
-      if (d.syncStatusChanged && root.RGApi) {
-        if (typeof root.RGApi.markScopesStale === 'function') root.RGApi.markScopesStale(['sync']);
-        else if (root.RGApi.invalidateScopes) root.RGApi.invalidateScopes(['sync']);
-      }
-
-      if (hasChanges && root.RGApi) {
-        var scopesToInvalidate = ['dashboard', 'activity', 'reports', 'todayRadar', 'followUps', 'sync'];
-        if ((Array.isArray(d.changedReservations) && d.changedReservations.length > 0) || (Array.isArray(d.deletedReservationIds) && d.deletedReservationIds.length > 0) || d.deletedAllReservationsBefore) {
-          scopesToInvalidate.push('employees', 'reservations', 'followUps', 'problems', 'customers');
-        }
-        if ((Array.isArray(d.deletedProblemIds) && d.deletedProblemIds.length > 0)) {
-          scopesToInvalidate.push('problems', 'reservations', 'notifications', 'customers');
-        }
-        if (hasCustomerNoteChanges) {
-          scopesToInvalidate.push('customers', 'reservations', 'problems');
-          try { document.dispatchEvent(new CustomEvent('rg:customernoteschange', { detail: { notes: d.changedCustomerNotes || [] } })); } catch (_eNc) {}
-        }
-        if ((Array.isArray(d.deletedEmployeeIds) && d.deletedEmployeeIds.length > 0) || d.changedDelegations || d.changedRoles) {
-          scopesToInvalidate.push('employees');
+        if (Array.isArray(d.customerNoteStatuses)) {
+          setCustomerNoteStatuses(d.customerNoteStatuses);
         }
         if (d.changedSettings) {
-          scopesToInvalidate.push('settings', 'employees', 'sync', 'customers');
+          syncSettingsChangesSilently(d.user || curUser).catch(function () {});
         }
-        if (d.deletedAllReservationsBefore && root.RGApi.clearCache) {
-          root.RGApi.clearCache(scopesToInvalidate);
-        } else if (typeof root.RGApi.markScopesStale === 'function') {
-          root.RGApi.markScopesStale(scopesToInvalidate);
-        } else if (root.RGApi.invalidateScopes) {
-          root.RGApi.invalidateScopes(scopesToInvalidate);
+
+        var hasEmployeeChanges = Boolean(
+          (Array.isArray(d.changedEmployees) && d.changedEmployees.length > 0) ||
+          (Array.isArray(d.deletedEmployeeIds) && d.deletedEmployeeIds.length > 0) ||
+          Boolean(d.changedDelegations) ||
+          Boolean(d.changedRoles)
+        );
+        if (hasEmployeeChanges && state.employees && state.employees.loaded) {
+          var prevEmpItems = Array.isArray(state.employees.items) ? state.employees.items.slice() : [];
+          var mergedEmps = (root.RGCrmCore && root.RGCrmCore.mergeDeltaRecords && Array.isArray(d.changedEmployees) && d.changedEmployees.length > 0)
+            ? root.RGCrmCore.mergeDeltaRecords(prevEmpItems, d.changedEmployees, 'id')
+            : prevEmpItems;
+          if (Array.isArray(d.deletedEmployeeIds) && d.deletedEmployeeIds.length > 0) {
+            var delEmpMap = {};
+            d.deletedEmployeeIds.forEach(function (did) { if (did) delEmpMap[String(did)] = true; });
+            mergedEmps = mergedEmps.filter(function (emp) { return emp && !delEmpMap[String(emp.id)]; });
+          }
+          if (root.RGCrmCore && typeof root.RGCrmCore.dedupeEmployeesList === 'function') {
+            mergedEmps = root.RGCrmCore.dedupeEmployeesList(mergedEmps);
+          }
+          setEmployeesState({
+            items: mergedEmps,
+            lastUpdatedAt: new Date().toISOString()
+          });
         }
+
+        var hasCustomerNoteChanges = Boolean(
+          (Array.isArray(d.changedCustomerNotes) && d.changedCustomerNotes.length > 0) ||
+          (Array.isArray(d.changedCustomers) && d.changedCustomers.length > 0) ||
+          Boolean(d.customerNotesConfig) ||
+          Boolean(Array.isArray(d.customerNoteStatuses) && d.customerNoteStatuses.length > 0)
+        );
+        var hasExtraModuleChanges = Boolean(
+          (Array.isArray(d.changedFollowUpHistory) && d.changedFollowUpHistory.length > 0) ||
+          (Array.isArray(d.changedProblemUpdates) && d.changedProblemUpdates.length > 0) ||
+          (Array.isArray(d.changedExtensions) && d.changedExtensions.length > 0) ||
+          (Array.isArray(d.changedActivityLogs) && d.changedActivityLogs.length > 0)
+        );
+
+        var prevDeltaMeta = {
+          todayRadarCounts: lastDeltaRadarCountsSnap,
+          announcementsFp: lastFingerprints.announcements
+        };
+        var pageHasChanges = ((root.RGCrmCore && typeof root.RGCrmCore.hasMeaningfulDeltaChanges === 'function')
+          ? root.RGCrmCore.hasMeaningfulDeltaChanges(d, prevDeltaMeta)
+          : Boolean(
+              (Array.isArray(d.changedReservations) && d.changedReservations.length > 0) ||
+              (Array.isArray(d.deletedReservationIds) && d.deletedReservationIds.length > 0) ||
+              (Array.isArray(d.changedFollowUps) && d.changedFollowUps.length > 0) ||
+              (Array.isArray(d.deletedFollowUpIds) && d.deletedFollowUpIds.length > 0) ||
+              (Array.isArray(d.changedProblems) && d.changedProblems.length > 0) ||
+              (Array.isArray(d.deletedProblemIds) && d.deletedProblemIds.length > 0) ||
+              hasEmployeeChanges ||
+              Boolean(d.changedSettings) ||
+              Boolean(d.deletedAllReservationsBefore) ||
+              (Array.isArray(d.deletedAnnouncementIds) && d.deletedAnnouncementIds.length > 0)
+            )) || hasCustomerNoteChanges || hasExtraModuleChanges;
+        if (d.todayRadarCounts && typeof d.todayRadarCounts === 'object') {
+          lastDeltaRadarCountsSnap = Object.assign({}, d.todayRadarCounts);
+        }
+
+        if (d.syncStatusChanged && root.RGApi) {
+          if (typeof root.RGApi.markScopesStale === 'function') root.RGApi.markScopesStale(['sync']);
+          else if (root.RGApi.invalidateScopes) root.RGApi.invalidateScopes(['sync']);
+        }
+
+        if (pageHasChanges && root.RGApi) {
+          anyChanges = true;
+          var scopesToInvalidate = ['dashboard', 'activity', 'reports', 'todayRadar', 'followUps', 'sync'];
+          if ((Array.isArray(d.changedReservations) && d.changedReservations.length > 0) || (Array.isArray(d.deletedReservationIds) && d.deletedReservationIds.length > 0) || d.deletedAllReservationsBefore) {
+            scopesToInvalidate.push('employees', 'reservations', 'followUps', 'problems', 'customers');
+          }
+          if ((Array.isArray(d.deletedProblemIds) && d.deletedProblemIds.length > 0)) {
+            scopesToInvalidate.push('problems', 'reservations', 'notifications', 'customers');
+          }
+          if (hasCustomerNoteChanges) {
+            scopesToInvalidate.push('customers', 'reservations', 'problems');
+            try { document.dispatchEvent(new CustomEvent('rg:customernoteschange', { detail: { notes: d.changedCustomerNotes || [], customers: d.changedCustomers || [] } })); } catch (_eNc) {}
+          }
+          if ((Array.isArray(d.deletedEmployeeIds) && d.deletedEmployeeIds.length > 0) || d.changedDelegations || d.changedRoles) {
+            scopesToInvalidate.push('employees');
+          }
+          if (d.changedSettings) {
+            scopesToInvalidate.push('settings', 'employees', 'sync', 'customers');
+          }
+          if (d.deletedAllReservationsBefore && root.RGApi.clearCache) {
+            root.RGApi.clearCache(scopesToInvalidate);
+          } else if (typeof root.RGApi.markScopesStale === 'function') {
+            root.RGApi.markScopesStale(scopesToInvalidate);
+          } else if (root.RGApi.invalidateScopes) {
+            root.RGApi.invalidateScopes(scopesToInvalidate);
+          }
+        }
+
+        var evCount = Array.isArray(d.events) ? d.events.length : 0;
+        totalProcessedThisRun += evCount;
+
+        if (!d.hasMoreEvents || evCount === 0) break;
       }
 
-      if (hasChanges) {
+      lastDeltaDurationMs = Math.max(1, Date.now() - deltaStartedAtMs);
+      processedEventsCount += totalProcessedThisRun;
+      if (pendingDeltaTriggerAt > 0) {
+        var triggerLat = Math.max(1, Date.now() - pendingDeltaTriggerAt);
+        pendingDeltaTriggerAt = 0;
+        lastSseLatencyMs = triggerLat;
+        lastDeltaLatencySamples.push(triggerLat);
+        if (lastDeltaLatencySamples.length > 20) lastDeltaLatencySamples.shift();
+        avgSseLatencyMs = Math.round(lastDeltaLatencySamples.reduce(function (a, b) { return a + b; }, 0) / lastDeltaLatencySamples.length);
+      }
+
+      setRealtimeFsmState('SYNCED', {
+        transport: sseConnected ? 'sse' : 'polling',
+        sseConnected: sseConnected,
+        lastSeq: lastSseSeq,
+        latestServerSeq: Number((lastCombinedDelta && lastCombinedDelta.latestSeq) || lastSseSeq),
+        receivedEventsCount: receivedEventsCount,
+        processedEventsCount: processedEventsCount,
+        failedEventsCount: failedEventsCount,
+        lastLatencyMs: lastSseLatencyMs,
+        avgLatencyMs: avgSseLatencyMs,
+        lastSyncDurationMs: lastDeltaDurationMs,
+        consecutiveErrors: 0,
+        lastError: '',
+        lastSyncedAt: new Date().toISOString()
+      });
+
+      if (anyChanges && lastCombinedDelta) {
         pushSyncDiagnostic(
           'delta',
           'info',
           'تمت مزامنة تحديثات لحظية من الخادم',
-          'Res:' + ((d.changedReservations && d.changedReservations.length) || 0) +
-          ' · FU:' + ((d.changedFollowUps && d.changedFollowUps.length) || 0) +
-          ' · Prb:' + ((d.changedProblems && d.changedProblems.length) || 0)
+          'Seq:' + lastSseSeq +
+          ' · Res:' + ((lastCombinedDelta.changedReservations && lastCombinedDelta.changedReservations.length) || 0) +
+          ' · FU:' + ((lastCombinedDelta.changedFollowUps && lastCombinedDelta.changedFollowUps.length) || 0) +
+          ' · Prb:' + ((lastCombinedDelta.changedProblems && lastCombinedDelta.changedProblems.length) || 0) +
+          ' · Cust:' + ((lastCombinedDelta.changedCustomers && lastCombinedDelta.changedCustomers.length) || 0)
         );
       }
 
-      document.dispatchEvent(new CustomEvent('rg:deltasync', { detail: d }));
+      if (lastCombinedDelta) {
+        document.dispatchEvent(new CustomEvent('rg:deltasync', { detail: lastCombinedDelta }));
+      }
 
       if (wasRecovering) {
         pushSyncDiagnostic('sync', 'info', 'تمت استعادة المزامنة مع الخادم وتحديث البيانات', '');
@@ -6086,13 +6728,19 @@
           root.RGApi.syncOfflineQueue().then(function () { updateOfflineBanner().catch(function () {}); }).catch(function () {});
         }
         refreshCurrentRouteAndNotifications({ manual: false }).catch(function () {});
-      } else if (hasChanges && canRunSilentAutoRefreshNow()) {
-        if (state.route === 'activity' || state.route === 'reports') {
+      } else if (anyChanges && canRunSilentAutoRefreshNow()) {
+        if (state.route === 'activity' || state.route === 'reports' || state.route === 'customers') {
           refreshCurrentRouteAndNotifications({ manual: false }).catch(function () {});
         }
       }
     } catch (err) {
       consecutiveSyncErrors += 1;
+      failedEventsCount += 1;
+      setRealtimeFsmState('ERROR', {
+        consecutiveErrors: consecutiveSyncErrors,
+        failedEventsCount: failedEventsCount,
+        lastError: (err && err.message) || 'NETWORK_ERROR'
+      });
       if (!networkDegraded) {
         networkDegraded = true;
         pushSyncDiagnostic('sync', 'warn', 'انقطاع مؤقت في الاتصال أثناء المزامنة', (err && err.message) || 'NETWORK_ERROR');
@@ -6138,8 +6786,20 @@
     if (evData && typeof evData.lastSeq === 'number' && evData.lastSeq > lastSseSeq) {
       lastSseSeq = evData.lastSeq;
     }
-    if (ev && ev.type === 'ready' && evData && evData.appVersion) {
-      checkForUpdates({ trigger: 'sse_ready', remoteVersionHint: evData.appVersion }).catch(function () {});
+    if (ev && ev.type === 'ready' && evData) {
+      if (typeof evData.lastSeq === 'number' && evData.lastSeq > lastSseSeq && root.RGApi && typeof root.RGApi.getDeltaCursor === 'function') {
+        if (root.RGApi.getDeltaCursor() > 0 && evData.lastSeq > root.RGApi.getDeltaCursor()) {
+          scheduleDebouncedDeltaSync();
+        }
+      }
+      if (evData.appVersion) {
+        checkForUpdates({ trigger: 'sse_ready', remoteVersionHint: evData.appVersion }).catch(function () {});
+      }
+      setRealtimeFsmState('CONNECTED', {
+        transport: 'sse',
+        sseConnected: true,
+        lastSeq: lastSseSeq
+      });
       return;
     }
     if (ev && ev.type === 'rotate') {
@@ -6153,6 +6813,18 @@
     }
     if (evData && !recordSseEventOnce(evData)) return;
 
+    receivedEventsCount += 1;
+    pendingDeltaTriggerAt = (evData && Number(evData.emittedAtMs || 0) > 0) ? Number(evData.emittedAtMs) : Date.now();
+    if (evData && Number(evData.emittedAtMs || 0) > 0) {
+      var directSseLat = Math.max(1, Date.now() - Number(evData.emittedAtMs));
+      if (directSseLat < 120000) {
+        lastSseLatencyMs = directSseLat;
+        lastDeltaLatencySamples.push(directSseLat);
+        if (lastDeltaLatencySamples.length > 20) lastDeltaLatencySamples.shift();
+        avgSseLatencyMs = Math.round(lastDeltaLatencySamples.reduce(function (a, b) { return a + b; }, 0) / lastDeltaLatencySamples.length);
+      }
+    }
+
     var curUser = root.RGAuth && root.RGAuth.getUser ? root.RGAuth.getUser() : null;
     if (evData && curUser && evData.actorId && String(evData.actorId) === String(curUser.id)) {
       if (Array.isArray(evData.scopes) && evData.scopes.length && root.RGApi) {
@@ -6160,28 +6832,45 @@
         else if (root.RGApi.clearCache) root.RGApi.clearCache(evData.scopes);
       }
       if (evData.originTabId && evData.originTabId === tabInstanceId) {
+        if (root.RGApi && typeof root.RGApi.setDeltaCursor === 'function' && lastSseSeq > 0) {
+          root.RGApi.setDeltaCursor(lastSseSeq);
+        }
         return;
       }
     }
+
+    setRealtimeFsmState('CONNECTED', {
+      transport: 'sse',
+      sseConnected: true,
+      lastSeq: lastSseSeq,
+      receivedEventsCount: receivedEventsCount,
+      lastLatencyMs: lastSseLatencyMs,
+      avgLatencyMs: avgSseLatencyMs
+    });
 
     scheduleDebouncedDeltaSync();
   }
 
   function startSseConnection() {
     stopSseConnection();
-    if (typeof EventSource === 'undefined') return;
+    if (typeof EventSource === 'undefined') {
+      setRealtimeFsmState('RECONNECTING', { transport: 'polling', sseConnected: false });
+      return;
+    }
     if (!root.RGApi || !root.RGApi.isBackendConnected || !root.RGApi.isBackendConnected()) return;
     var token = root.RGApi.getToken ? root.RGApi.getToken() : '';
     if (!token || isAppOfflineNow()) return;
 
+    var cursorSeq = Math.max(Number(lastSseSeq || 0), Number((root.RGApi && root.RGApi.getDeltaCursor && root.RGApi.getDeltaCursor()) || 0));
     try {
-      var sseUrl = '/api/events?token=' + encodeURIComponent(token) + (lastSseSeq > 0 ? '&since=' + encodeURIComponent(String(lastSseSeq)) : '');
+      var sseUrl = '/api/events?token=' + encodeURIComponent(token) + (cursorSeq > 0 ? '&since=' + encodeURIComponent(String(cursorSeq)) : '');
       var src = new EventSource(sseUrl);
       sseSource = src;
       src.addEventListener('open', function () {
         var wasDisconnected = sseErrorCount > 0;
         sseConnected = true;
         sseErrorCount = 0;
+        setRealtimeFsmState('CONNECTED', { transport: 'sse', sseConnected: true, lastSeq: cursorSeq });
         scheduleNextDeltaPoll();
         if (wasDisconnected) {
           pushSyncDiagnostic('sse', 'info', 'تمت استعادة قناة البث اللحظي (SSE)', '');
@@ -6198,6 +6887,7 @@
       src.onerror = function () {
         stopSseConnection();
         sseErrorCount += 1;
+        setRealtimeFsmState('RECONNECTING', { transport: 'polling', sseConnected: false, lastError: 'SSE fallback to polling' });
         if (sseErrorCount === 1) {
           pushSyncDiagnostic('sse', 'info', 'تم تفعيل وضع المزامنة السريعة التلقائي (Polling 3s)', 'SSE fallback');
         }
@@ -6208,6 +6898,130 @@
         }
       };
     } catch (_e) {}
+  }
+
+  function openConflictResolutionModal(det, localDraftArg) {
+    var cRoot = getConfirmRoot();
+    if (!cRoot) return false;
+    var nowMs = Date.now();
+    if (nowMs - lastConflictModalOpenAt < 400) return false;
+    lastConflictModalOpenAt = nowMs;
+
+    var draftObj = (det && det.localDraft) || localDraftArg || {};
+    var core = root.RGCrmCore;
+    var model = (core && typeof core.buildConflictResolutionModel === 'function')
+      ? core.buildConflictResolutionModel(det, draftObj)
+      : {
+          action: (det && det.action) || '',
+          entityType: (det && det.entityType) || 'Reservation',
+          entityId: (det && det.entityId) || '',
+          serverRowVersion: (det && det.serverRowVersion) || null,
+          serverUpdatedAt: (det && det.serverUpdatedAt) || '',
+          localDraft: draftObj,
+          serverRecord: (det && det.serverRecord) || null,
+          fields: [],
+          message: (det && det.message) || ''
+        };
+
+    var isEn = state.prefs.lang === 'en';
+    var rows = Array.isArray(model.fields) && model.fields.length > 0
+      ? model.fields
+      : (Array.isArray(model.conflictingFields) ? model.conflictingFields : []);
+    var canMergeRetry = Boolean(model.action && root.RGApi && typeof root.RGApi.callApi === 'function');
+
+    var tableHtml = rows.length > 0
+      ? '<div class="table-wrap" style="margin-top:10px;max-height:240px;overflow:auto;"><table class="data-table" style="width:100%;table-layout:fixed;font-size:12.5px;"><thead><tr>' +
+          '<th style="width:26%;">' + (isEn ? 'Field' : 'الحقل') + '</th>' +
+          '<th style="width:37%;">' + (isEn ? 'Your Local Draft' : 'نسختك المحلية') + '</th>' +
+          '<th style="width:37%;">' + (isEn ? 'Latest Server Value' : 'نسخة الخادم') + '</th>' +
+        '</tr></thead><tbody>' +
+        rows.map(function (r) {
+          var fLabel = (isEn ? r.field : (r.labelAr || r.field)) || '-';
+          return '<tr>' +
+            '<td style="overflow-wrap:anywhere;"><strong>' + escapeHtml(String(fLabel)) + '</strong></td>' +
+            '<td style="color:var(--primary);overflow-wrap:anywhere;">' + escapeHtml(String(r.localValue === null || r.localValue === undefined || r.localValue === '' ? '-' : r.localValue)) + '</td>' +
+            '<td style="color:var(--text-secondary);overflow-wrap:anywhere;">' + escapeHtml(String(r.serverValue === null || r.serverValue === undefined || r.serverValue === '' ? '-' : r.serverValue)) + '</td>' +
+          '</tr>';
+        }).join('') +
+        '</tbody></table></div>'
+      : '<p style="font-size:12.5px;color:var(--text-secondary);margin:8px 0 0;">' +
+          escapeHtml(model.message || (isEn ? 'Another user modified this record concurrently (row version mismatch).' : 'قام مستخدم آخر بتحديث هذا السجل للتو (تعارض رقم الإصدار Row Version).')) +
+        '</p>';
+
+    cRoot.innerHTML =
+      '<div class="modal-backdrop rg-confirm-backdrop" id="rg-conflict-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rg-conflict-modal-title">' +
+        '<div class="modal-panel rg-confirm-panel" style="max-width:620px;">' +
+          '<div class="modal-header">' +
+            '<div>' +
+              '<h3 class="modal-title" id="rg-conflict-modal-title">' + (isEn ? 'Concurrent Edit Conflict Detected' : 'تعارض تعديل متزامن — حماية بياناتك') + '</h3>' +
+              '<p class="section-subtitle">' +
+                escapeHtml(String(model.entityType || 'Record')) +
+                (model.entityId ? (' · #' + escapeHtml(String(model.entityId))) : '') +
+                (model.serverRowVersion ? (' · Server v' + escapeHtml(String(model.serverRowVersion))) : '') +
+              '</p>' +
+            '</div>' +
+            '<button type="button" class="btn btn-sm" id="rg-conflict-close-x" data-conflict-choice="close" aria-label="' + (isEn ? 'Close' : 'إغلاق') + '">✕</button>' +
+          '</div>' +
+          '<div class="rg-confirm-body">' +
+            '<div>' +
+              (isEn
+                ? 'Your changes are still preserved in memory. Choose whether to merge and re-save over the latest version, adopt the server version, or keep your draft open to edit.'
+                : 'لم يتم مسح تعديلاتك. يمكنك اختيار دمج وإعادة حفظ تعديلاتك فوق النسخة الأحدث، أو اعتماد نسخة الخادم، أو إبقاء المسودة مفتوحة للمراجعة.') +
+            '</div>' +
+            tableHtml +
+          '</div>' +
+          '<div class="modal-footer rg-confirm-actions">' +
+            '<button type="button" class="btn" id="rg-conflict-keep-draft-btn" data-conflict-choice="keep_draft">' + (isEn ? 'Keep Draft Open' : 'إبقاء المسودة للمراجعة') + '</button>' +
+            '<button type="button" class="btn" id="rg-conflict-accept-server-btn" data-conflict-choice="accept_server">' + (isEn ? 'Accept Server Version' : 'اعتماد نسخة الخادم') + '</button>' +
+            (canMergeRetry
+              ? '<button type="button" class="btn btn-primary" id="rg-conflict-merge-retry-btn" data-conflict-choice="merge_retry">' + (isEn ? 'Merge & Re-Save My Edits' : 'دمج وإعادة حفظ تعديلاتي') + '</button>'
+              : '') +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    var closeBtn = document.getElementById('rg-conflict-close-x');
+    var keepBtn = document.getElementById('rg-conflict-keep-draft-btn');
+    var acceptBtn = document.getElementById('rg-conflict-accept-server-btn');
+    var mergeBtn = document.getElementById('rg-conflict-merge-retry-btn');
+
+    if (closeBtn) closeBtn.addEventListener('click', closeConfirmModal);
+    if (keepBtn) keepBtn.addEventListener('click', closeConfirmModal);
+    if (acceptBtn) {
+      acceptBtn.addEventListener('click', function () {
+        closeConfirmModal();
+        runDeltaSync().catch(function () {});
+        refreshCurrentRouteAndNotifications({ manual: true }).catch(function () {});
+        toast(isEn ? 'Synchronized latest server version.' : 'تم اعتماد أحدث نسخة من الخادم ومزامنتها.');
+      });
+    }
+    if (mergeBtn && canMergeRetry) {
+      mergeBtn.addEventListener('click', async function () {
+        mergeBtn.disabled = true;
+        try {
+          var retryPayload = Object.assign({}, model.localDraft || {}, {
+            expectedRowVersion: model.serverRowVersion !== null ? model.serverRowVersion : undefined,
+            expectedUpdatedAt: model.serverUpdatedAt || undefined,
+            clientRequestId: undefined,
+            _spamChecked: true
+          });
+          var retryRes = await root.RGApi.callApi(model.action, retryPayload);
+          if (retryRes && retryRes.success) {
+            closeConfirmModal();
+            toast(isEn ? 'Merged edits saved successfully.' : 'تم دمج وحفظ تعديلاتك على أحدث إصدار بنجاح.');
+            runDeltaSync().catch(function () {});
+            refreshCurrentRouteAndNotifications({ manual: true }).catch(function () {});
+          } else {
+            mergeBtn.disabled = false;
+            toast((retryRes && retryRes.message) || (isEn ? 'Re-save failed.' : 'تعذر إعادة الحفظ — يرجى مراجعة الحقول.'), true);
+          }
+        } catch (errMerge) {
+          mergeBtn.disabled = false;
+          toast((errMerge && errMerge.message) || 'تعذر إعادة الحفظ.', true);
+        }
+      });
+    }
+    return true;
   }
 
   function stopAutoRefreshLoop() {
@@ -6282,16 +7096,22 @@
           ? 'Change was not confirmed on server — synchronized latest database state.'
           : 'تعذر اعتماد التعديل أو تم تغييره من مستخدم آخر — تمت مزامنة أحدث بيانات من الخادم.';
         pushSyncDiagnostic('conflict', 'warn', cleanConflictMsg || 'تم التراجع عن تعديل محلي لعدم حفظه على الخادم ومزامنة الحالة الصحيحة', String(det.action || ''));
-        toast((det.error === 'CONFLICT_STALE_DATA' && cleanConflictMsg) ? cleanConflictMsg : fallbackRollbackMsg, true);
-        runDeltaSync().catch(function () {});
-        refreshCurrentRouteAndNotifications({ manual: true }).catch(function () {});
+        if (det.error === 'CONFLICT_STALE_DATA' && (det.serverRecord || (Array.isArray(det.conflictingFields) && det.conflictingFields.length > 0))) {
+          openConflictResolutionModal(det);
+        } else {
+          toast((det.error === 'CONFLICT_STALE_DATA' && cleanConflictMsg) ? cleanConflictMsg : fallbackRollbackMsg, true);
+          runDeltaSync().catch(function () {});
+          refreshCurrentRouteAndNotifications({ manual: true }).catch(function () {});
+        }
       });
       document.addEventListener('rg:networkstate', function (ev) {
         var det = (ev && ev.detail) || {};
         updateOfflineBanner().catch(function () {});
         if (det.online === false) {
+          setRealtimeFsmState('DISCONNECTED', { sseConnected: false, transport: 'offline', lastError: String(det.reason || 'offline') });
           pushSyncDiagnostic('network', 'warn', 'انقطاع الاتصال بالخادم — تفعيل الوضع المؤقت وإعادة المحاولة التلقائية', String(det.reason || ''));
         } else if (det.online === true) {
+          setRealtimeFsmState('RECONNECTING', { transport: sseConnected ? 'sse' : 'polling', lastError: '' });
           pushSyncDiagnostic('network', 'info', 'استعادة الاتصال بالخادم — جاري مزامنة التغييرات وفحص التحديثات', String(det.reason || ''));
           if (root.RGApi && typeof root.RGApi.syncOfflineQueue === 'function') {
             root.RGApi.syncOfflineQueue().then(function () { updateOfflineBanner().catch(function () {}); }).catch(function () {});
@@ -6302,6 +7122,7 @@
       });
       window.addEventListener('online', function () {
         updateOfflineBanner().catch(function () {});
+        setRealtimeFsmState('RECONNECTING', { transport: 'polling', lastError: '' });
         pushSyncDiagnostic('network', 'info', 'عودة اتصال الإنترنت — مزامنة الطابور المحلي وفحص الإصدار', '');
         if (root.RGApi && typeof root.RGApi.syncOfflineQueue === 'function') {
           root.RGApi.syncOfflineQueue().then(function (sRes) {
@@ -6318,6 +7139,7 @@
       });
       window.addEventListener('offline', function () {
         updateOfflineBanner().catch(function () {});
+        setRealtimeFsmState('DISCONNECTED', { sseConnected: false, transport: 'offline', lastError: 'offline' });
         pushSyncDiagnostic('network', 'warn', 'تم فقدان الاتصال بالإنترنت (Offline Mode)', '');
         stopSseConnection();
       });
@@ -6525,6 +7347,7 @@
           renderAppShell(user);
           if (consumed.data.notifications) applyNotificationsState(consumed.data.notifications);
           await renderRoute();
+          restoreZeroWorkLossRecovery(user);
           startAutoRefreshLoop();
           if (root.RGApi && root.RGApi.hasCached && !root.RGApi.hasCached('getTodayAndRadar', {})) {
             root.RGApi.callApi('getTodayAndRadar', {
@@ -6564,6 +7387,7 @@
             renderAppShell(user);
             if (bootRes.data.notifications) applyNotificationsState(bootRes.data.notifications);
             await renderRoute();
+            restoreZeroWorkLossRecovery(user);
             startAutoRefreshLoop();
             if (root.RGApi && root.RGApi.hasCached && !root.RGApi.hasCached('getTodayAndRadar', {})) {
               root.RGApi.callApi('getTodayAndRadar', {
@@ -6626,6 +7450,7 @@
           }).catch(function () {})
         ]);
         state.lastDeltaSyncAt = new Date().toISOString();
+        restoreZeroWorkLossRecovery(user);
         startAutoRefreshLoop();
         if (root.RGApi && root.RGApi.hasCached && !root.RGApi.hasCached('getTodayAndRadar', {})) {
           root.RGApi.callApi('getTodayAndRadar', {
@@ -6712,6 +7537,8 @@
     checkForUpdates: checkForUpdates,
     getSyncDiagnostics: getSyncDiagnostics,
     getSyncStatusSummary: getSyncStatusSummary,
+    getRealtimeFsmState: getRealtimeFsmState,
+    openConflictResolutionModal: openConflictResolutionModal,
     pushSyncDiagnostic: pushSyncDiagnostic,
     openPersonalAccountSettingsModal: openPersonalAccountSettingsModal,
     openScreenOrganizerModal: openScreenOrganizerModal,

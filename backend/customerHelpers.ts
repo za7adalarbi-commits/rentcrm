@@ -403,6 +403,7 @@ export function formatCustomerSummaryRow(row: Record<string, any>, user?: any): 
     lastContactAt: str(row.last_contact_at ?? row.lastContactAt),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : str(row.createdAt),
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : str(row.updatedAt),
+    rowVersion: Math.max(1, Math.floor(Number(row.row_version ?? row.rowVersion ?? 1) || 1)),
     bookingsCount: Number(row.bookings_count ?? row.bookingsCount ?? 0),
     activeBookingsCount: Number(row.active_bookings_count ?? row.activeBookingsCount ?? 0),
     pastBookingsCount: Number(row.past_bookings_count ?? row.pastBookingsCount ?? 0),

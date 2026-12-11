@@ -185,12 +185,14 @@ async function startServer() {
     }
 
     let userId = 'sandbox';
+    let authedSession: any = null;
+    let exec: ReturnType<typeof createPgExecutor> | null = null;
     if (isDatabaseConfigured()) {
       try {
-        const exec = createPgExecutor();
+        exec = createPgExecutor();
         await ensureSchemaInitialized(exec);
-        const session = await requireAuth(exec, rawToken);
-        userId = session.user.id;
+        authedSession = await requireAuth(exec, rawToken);
+        userId = authedSession.user.id;
       } catch (err: any) {
         res.status(401).json({
           success: false,
@@ -202,6 +204,12 @@ async function startServer() {
       }
     }
 
+    const sinceSeq = Math.max(
+      0,
+      Math.floor(Number(req.query?.since ?? req.headers?.['last-event-id'] ?? 0) || 0)
+    );
+    let lastSeq = sinceSeq;
+
     const sseManifest = attachAppVersionHeaders(res);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -210,12 +218,56 @@ async function startServer() {
     if (typeof (res as any).flushHeaders === 'function') {
       (res as any).flushHeaders();
     }
-    res.write(`retry: 3000\nevent: ready\ndata: ${JSON.stringify({ ok: true, userId, appVersion: sseManifest.version, at: new Date().toISOString() })}\n\n`);
+
+    const { queryChangeEventsForSession, markChangeEventsDelivered } = await import('./backend/changeTracker.js');
+    if (exec && authedSession) {
+      try {
+        const catchup = await queryChangeEventsForSession(exec, authedSession, {
+          afterSeq: sinceSeq,
+          limit: sinceSeq > 0 ? 50 : 1
+        });
+        if (sinceSeq > 0 && catchup.events.length > 0) {
+          const deliveredIds: string[] = [];
+          for (const ce of catchup.events) {
+            if (ce.seq > lastSeq) lastSeq = ce.seq;
+            deliveredIds.push(ce.eventId);
+            const evData = {
+              type: 'delta',
+              action: ce.operationType || 'delta',
+              entityType: ce.entityType,
+              entityIds: ce.entityId ? [ce.entityId] : [],
+              changedFields: ce.changedFields,
+              eventId: ce.eventId,
+              seq: ce.seq,
+              rowVersion: ce.rowVersion,
+              actorId: ce.employeeId,
+              at: ce.createdAt,
+              emittedAtMs: Date.now(),
+              version: ce.seq
+            };
+            res.write(`id: ${ce.seq}\nevent: crm\ndata: ${JSON.stringify(evData)}\n\n`);
+          }
+          void markChangeEventsDelivered(exec, deliveredIds);
+        } else if (catchup.latestSeq > lastSeq) {
+          lastSeq = catchup.latestSeq;
+        }
+      } catch {
+        // Non-fatal catchup error
+      }
+    }
+
+    res.write(`retry: 3000\nevent: ready\ndata: ${JSON.stringify({ ok: true, userId, appVersion: sseManifest.version, lastSeq, at: new Date().toISOString() })}\n\n`);
 
     const unsubscribe = subscribeCrmEvents((ev) => {
       if (res.writableEnded) return;
-      const frameId = ev.version ? `id: ${ev.version}\n` : '';
-      res.write(`${frameId}event: crm\ndata: ${JSON.stringify(ev)}\n\n`);
+      const seqVal = Number(ev.seq || ev.version || 0) || 0;
+      if (seqVal > lastSeq) lastSeq = seqVal;
+      const enriched = { ...ev, emittedAtMs: ev.emittedAtMs || Date.now() };
+      const frameId = seqVal ? `id: ${seqVal}\n` : '';
+      res.write(`${frameId}event: crm\ndata: ${JSON.stringify(enriched)}\n\n`);
+      if (exec && ev.eventId) {
+        void markChangeEventsDelivered(exec, [ev.eventId]);
+      }
     });
 
     const keepAlive = setInterval(() => {

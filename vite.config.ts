@@ -139,12 +139,53 @@ export default defineConfig(({command}) => {
           if (fs.existsSync(distDir)) {
             fs.writeFileSync(path.resolve(distDir, '.nojekyll'), '', 'utf8');
             fs.writeFileSync(path.resolve(distDir, '404.html'), buildSpa404Html(base), 'utf8');
+
+            const assetEntries: Record<string, {size: number; sha256: string}> = {};
+            let totalBundleBytes = 0;
+            const manifestDigest = crypto.createHash('sha256');
+            const distFiles = walkFilesRecursive(distDir).sort();
+            for (const filePath of distFiles) {
+              const rel = path.relative(distDir, filePath).split(path.sep).join('/');
+              if (!rel || rel === 'version.json' || rel === '.nojekyll' || rel === '404.html') continue;
+              if (!/\.(?:js|css|html|json)$/i.test(rel)) continue;
+              try {
+                const buf = fs.readFileSync(filePath);
+                const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+                totalBundleBytes += buf.length;
+                if (
+                  rel.startsWith('assets/js/') ||
+                  rel.startsWith('assets/css/') ||
+                  rel === 'index.html' ||
+                  rel.startsWith('assets/index-')
+                ) {
+                  assetEntries[`/${rel}`] = {size: buf.length, sha256};
+                }
+                manifestDigest.update(`${rel}:${buf.length}:${sha256}\n`);
+              } catch {
+                // ignore unreadable build artifact
+              }
+            }
+            const integrityHash = manifestDigest.digest('hex');
+            const minSupportedVersion = String(process.env.RG_MIN_SUPPORTED_VERSION || '2026.01.0').trim();
             fs.writeFileSync(
               path.resolve(distDir, 'version.json'),
               JSON.stringify({
                 version: buildVersion,
                 buildId: buildVersion,
                 builtAt: builtAtIso,
+                releaseDate: builtAtIso,
+                currentVersion: buildVersion,
+                latestVersion: buildVersion,
+                minSupportedVersion,
+                changelog: [
+                  'Silent background asset prefetching with SHA-256 verification and safe update activation guard',
+                  'Zero-work-loss snapshot & automatic state recovery across safe client upgrades',
+                  'Transactional PostgreSQL change_events stream with OCC row_version conflict resolution and 13-module delta sync'
+                ],
+                packageUrl: '/version.json',
+                bundleSizeBytes: totalBundleBytes,
+                integrityHash,
+                assets: assetEntries,
                 env: 'production',
               }, null, 2),
               'utf8'

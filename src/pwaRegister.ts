@@ -17,18 +17,44 @@ if (typeof window !== 'undefined') {
         }
       };
 
+      const notifyManagerSwWaiting = (stateLabel: string) => {
+        emitSwEvent('rg:swupdatefound', { state: stateLabel });
+        const mgr = (window as any).RGUpdateManager;
+        if (mgr && typeof mgr.onSwWaiting === 'function') {
+          try {
+            mgr.onSwWaiting({ state: stateLabel });
+          } catch {
+            // Ignore
+          }
+        }
+      };
+
+      let applySwUpdateFn: ((reloadPage?: boolean) => Promise<void>) | null = null;
+
+      (window as any).__RG_APPLY_SW_UPDATE__ = async (): Promise<boolean> => {
+        const reg = (window as any).__RG_SW_REG__ as ServiceWorkerRegistration | undefined;
+        try {
+          if (reg && reg.waiting) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+            return true;
+          }
+          if (typeof applySwUpdateFn === 'function') {
+            await applySwUpdateFn(true);
+            return true;
+          }
+        } catch {
+          // Ignore
+        }
+        return false;
+      };
+
       const checkSwUpdate = async (): Promise<boolean> => {
         const reg = (window as any).__RG_SW_REG__ as ServiceWorkerRegistration | undefined;
         if (!reg || typeof reg.update !== 'function') return false;
         try {
           await reg.update();
           if (reg.waiting) {
-            try {
-              reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-            } catch {
-              // Ignore
-            }
-            emitSwEvent('rg:swupdatefound', { state: 'waiting' });
+            notifyManagerSwWaiting('waiting');
             return true;
           }
           return false;
@@ -53,14 +79,9 @@ if (typeof window !== 'undefined') {
       }
 
       const updateSW = registerSW({
-        immediate: true,
+        immediate: false,
         onNeedRefresh() {
-          try {
-            void updateSW(true);
-          } catch {
-            // Ignore
-          }
-          emitSwEvent('rg:swupdatefound', { state: 'need_refresh' });
+          notifyManagerSwWaiting('need_refresh');
         },
         onRegisteredSW(_swUrl, reg) {
           if (!reg) return;
@@ -70,23 +91,13 @@ if (typeof window !== 'undefined') {
             if (!worker) return;
             worker.addEventListener('statechange', () => {
               if (worker.state === 'installed' && navigator.serviceWorker.controller) {
-                try {
-                  worker.postMessage({ type: 'SKIP_WAITING' });
-                } catch {
-                  // Ignore
-                }
-                emitSwEvent('rg:swupdatefound', { state: 'installed' });
+                notifyManagerSwWaiting('installed');
               }
             });
           };
 
           if (reg.waiting && navigator.serviceWorker.controller) {
-            try {
-              reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-            } catch {
-              // Ignore
-            }
-            emitSwEvent('rg:swupdatefound', { state: 'waiting' });
+            notifyManagerSwWaiting('waiting');
           }
 
           if (reg.installing) {
@@ -110,6 +121,7 @@ if (typeof window !== 'undefined') {
           // Ignore silent SW registration failures in unsupported contexts
         },
       });
+      applySwUpdateFn = updateSW;
     } else if ('serviceWorker' in navigator && typeof navigator.serviceWorker.getRegistrations === 'function') {
       navigator.serviceWorker.getRegistrations()
         .then((regs) => Promise.all(regs.map((r) => r.unregister())))

@@ -282,6 +282,9 @@ export async function dispatchCrmRequest(
       case 'getDeveloperControlCenter':
         result = await devControlCenter.getDeveloperControlCenter(executor, session, payload);
         break;
+      case 'getUpdateSyncTelemetry':
+        result = await devControlCenter.getUpdateSyncTelemetry(executor, session);
+        break;
       case 'getApiRequestMonitor':
         result = await devControlCenter.getApiRequestMonitor(executor, session, payload);
         break;
@@ -616,17 +619,23 @@ export async function dispatchCrmRequest(
         version = await invalidateAndBumpVersion(executor, syncSpec.scopes, syncSpec.persistVersion).catch(() => 0);
       }
       const entityIds: string[] = [];
-      const candidateResId = String(payload?.reservationId || outResult?.reservation?.id || outResult?.id || '').trim();
+      const candidateResId = String(payload?.reservationId || outResult?.reservation?.id || outResult?.id || outResult?.note?.id || outResult?.customer?.id || '').trim();
       if (candidateResId) entityIds.push(candidateResId);
       const originTabId = String(payload?.originTabId || '').trim() || undefined;
+      const changeSeq = Number(outResult?._changeEventSeq || outResult?.changeEvent?.seq || 0) || undefined;
+      const changeEventId = String(outResult?._changeEventId || outResult?.changeEvent?.eventId || '').trim() || undefined;
       const rtEvent = {
         type: syncSpec.eventType,
         action,
         scopes: syncSpec.scopes,
         entityIds: entityIds.length ? entityIds : undefined,
+        entityType: syncSpec.scopes[0] || undefined,
+        eventId: changeEventId,
+        seq: changeSeq || (version || undefined),
         actorId: session.user.id,
         originTabId,
-        version: version || undefined,
+        version: changeSeq || version || undefined,
+        emittedAtMs: Date.now(),
         at: new Date().toISOString()
       };
       broadcastCrmEvent(rtEvent);

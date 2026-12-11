@@ -349,6 +349,7 @@ export function mapReservationRowToClient(row: any, includeRaw = false): Record<
     isFollowed: row.is_followed !== undefined ? Boolean(row.is_followed) : Boolean(row.isFollowed),
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : str(row.created_at ?? row.createdAt),
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : str(row.updated_at ?? row.updatedAt),
+    rowVersion: Math.max(1, Math.floor(num(row.row_version ?? row.rowVersion, 1))),
     sourceOrder: (row.source_order !== null && row.source_order !== undefined && Number(row.source_order) > 0)
       ? Math.floor(Number(row.source_order))
       : ((row.sourceOrder !== null && row.sourceOrder !== undefined && Number(row.sourceOrder) > 0)

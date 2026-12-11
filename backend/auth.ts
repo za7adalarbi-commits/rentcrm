@@ -40,6 +40,7 @@ export interface AuthEmployee {
   lastActivity: string;
   createdAt: string;
   updatedAt: string;
+  rowVersion?: number;
 }
 
 export interface AuthSession {
@@ -173,7 +174,8 @@ export function mapEmployeeRow(row: any): AuthEmployee {
     status: String(row.status || 'active'),
     lastActivity: row.last_activity ? String(row.last_activity) : String(row.lastActivity || ''),
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at ?? row.createdAt ?? ''),
-    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at ?? row.updatedAt ?? '')
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at ?? row.updatedAt ?? ''),
+    rowVersion: Math.max(1, Math.floor(Number(row.row_version ?? row.rowVersion ?? 1) || 1))
   };
 }
 

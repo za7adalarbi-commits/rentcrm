@@ -1082,3 +1082,52 @@ CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolut
 CREATE INDEX IF NOT EXISTS idx_reservations_last_sync_at ON reservations (last_sync_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_reservations_number_active ON reservations (reservation_number) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_sync_checkpoints_updated ON sync_checkpoints (updated_at DESC);
+
+-- 40. Transactional Change Events Stream & Delivery Tracking (Real-Time Delta Sync)
+CREATE TABLE IF NOT EXISTS change_events (
+  seq BIGSERIAL UNIQUE,
+  event_id TEXT PRIMARY KEY,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL DEFAULT '',
+  operation_type TEXT NOT NULL DEFAULT 'update',
+  changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+  payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  version BIGINT NOT NULL DEFAULT 1,
+  row_version INTEGER NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  employee_id TEXT NOT NULL DEFAULT '',
+  transaction_id TEXT NOT NULL DEFAULT '',
+  delivered_count INTEGER NOT NULL DEFAULT 0,
+  delivery_status TEXT NOT NULL DEFAULT 'recorded',
+  last_error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_change_events_seq_asc ON change_events (seq ASC);
+CREATE INDEX IF NOT EXISTS idx_change_events_created_desc ON change_events (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_change_events_entity_created ON change_events (entity_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_change_events_tx_id ON change_events (transaction_id) WHERE transaction_id <> '';
+CREATE INDEX IF NOT EXISTS idx_change_events_delivery_status ON change_events (delivery_status, created_at DESC);
+
+-- Optimistic Concurrency Control row_version columns & 13-Module Delta Sync timestamps/indexes
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE problems ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE customers ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE customer_notes ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE employees ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE shift_announcements ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE employee_delegations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE extensions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE extensions ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+
+CREATE INDEX IF NOT EXISTS idx_customers_updated_desc ON customers (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_customer_notes_updated_desc ON customer_notes (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_follow_up_history_changed_desc ON follow_up_history (changed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_problem_updates_created_desc ON problem_updates (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_extensions_updated_desc ON extensions (updated_at DESC, synced_at DESC);
+CREATE INDEX IF NOT EXISTS idx_employees_updated_desc ON employees (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_settings_updated_desc ON settings (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_roles_updated_desc ON roles (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_employee_delegations_updated_desc ON employee_delegations (updated_at DESC);
+

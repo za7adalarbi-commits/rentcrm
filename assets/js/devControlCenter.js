@@ -123,11 +123,13 @@
       auditFilters: { operationSource: '', search: '' },
       diagnosticsResult: null,
       diagnosticsRunning: false,
+      updateSyncTelemetry: null,
       busyAction: ''
     };
 
     var TABS = [
       { key: 'overview', ar: 'نظرة عامة وصحة النظام', en: 'Overview Health' },
+      { key: 'update_sync', ar: 'مراقب التحديثات والمزامنة', en: 'Update & Realtime Sync' },
       { key: 'requests', ar: 'مراقب طلبات API', en: 'API Request Monitor' },
       { key: 'database', ar: 'تشخيص قاعدة البيانات', en: 'Database Diagnostics' },
       { key: 'sync', ar: 'تشخيص المزامنة وOutbox', en: 'Sync Diagnostics' },
@@ -161,12 +163,36 @@
           state.errorItems = (res.data.errorCenter && res.data.errorCenter.items) || [];
           state.errorCounts = (res.data.errorCenter && res.data.errorCenter.counts) || state.errorCounts;
           state.auditItems = (res.data.auditLog && res.data.auditLog.items) || [];
+          if (res.data.updateSyncTelemetry) {
+            state.updateSyncTelemetry = res.data.updateSyncTelemetry;
+          }
+        }
+        if (state.activeTab === 'update_sync' && !state.updateSyncTelemetry) {
+          var tRes = await root.RGApi.callApi('getUpdateSyncTelemetry', {}).catch(function () { return null; });
+          if (hostEl.isConnected && tRes && tRes.success && tRes.data) {
+            state.updateSyncTelemetry = tRes.data;
+          }
         }
       } catch (err) {
         if (!hostEl.isConnected) return;
         state.errorMsg = (err && err.message) || (isEn ? 'Failed to load Developer Control Center.' : 'تعذر تحميل بيانات مركز تحكم المطور.');
       } finally {
         state.loading = false;
+        if (hostEl.isConnected) renderUi();
+      }
+    }
+
+    async function refreshUpdateSyncTelemetry() {
+      if (state.busyAction) return;
+      state.busyAction = 'update_sync';
+      renderUi();
+      try {
+        var res = await root.RGApi.callApi('getUpdateSyncTelemetry', {});
+        if (hostEl.isConnected && res && res.success && res.data) {
+          state.updateSyncTelemetry = res.data;
+        }
+      } finally {
+        state.busyAction = '';
         if (hostEl.isConnected) renderUi();
       }
     }
@@ -622,6 +648,140 @@
             }).join('') + '</div>');
     }
 
+    function fmtBytesSize(bytes) {
+      var n = Number(bytes || 0);
+      if (!isFinite(n) || n <= 0) return '-';
+      if (n >= 1024 * 1024) return (Math.round((n / (1024 * 1024)) * 100) / 100) + ' MB';
+      return (Math.round((n / 1024) * 10) / 10) + ' KB';
+    }
+
+    function updateFsmTone(st) {
+      var s = String(st || 'IDLE').toUpperCase();
+      if (s === 'COMPLETED' || s === 'CONNECTED' || s === 'SYNCED' || s === 'READY') return 'healthy';
+      if (s === 'CHECKING' || s === 'DOWNLOADING' || s === 'VERIFYING' || s === 'APPLYING' || s === 'SYNCING' || s === 'RECONNECTING') return 'syncing';
+      if (s === 'FAILED' || s === 'ROLLBACK' || s === 'ERROR' || s === 'DISCONNECTED') return 'critical';
+      return 'info';
+    }
+
+    function renderUpdateSyncTab(data) {
+      var srv = state.updateSyncTelemetry || (data && data.updateSyncTelemetry) || {};
+      var ov = (data && data.overview) || {};
+      var srvVer = srv.version || ov.version || {};
+      var srvCe = srv.changeEvents || {};
+      var mgr = root.RGUpdateManager || null;
+      var appApi = root.RGApp || null;
+      var apiMod = root.RGApi || null;
+      var clientSummary = (appApi && typeof appApi.getSyncStatusSummary === 'function')
+        ? appApi.getSyncStatusSummary()
+        : ((mgr && typeof mgr.getStatus === 'function') ? mgr.getStatus() : {});
+      var uFsm = (mgr && typeof mgr.getFsmState === 'function')
+        ? mgr.getFsmState()
+        : (clientSummary.updateFsm || { state: 'IDLE', downloadPct: 0 });
+      var rFsm = (appApi && typeof appApi.getRealtimeFsmState === 'function')
+        ? appApi.getRealtimeFsmState()
+        : (clientSummary.realtimeFsm || { state: clientSummary.sseConnected ? 'CONNECTED' : 'RECONNECTING' });
+      var manifest = (mgr && typeof mgr.getManifest === 'function' && mgr.getManifest()) || clientSummary.manifest || srvVer || {};
+      var curVer = String(clientSummary.currentVersion || root.__RG_BUILD_VERSION__ || srvVer.currentVersion || 'dev');
+      var latestVer = String(manifest.latestVersion || manifest.version || clientSummary.lastCheckedRemoteVersion || srvVer.latestVersion || curVer);
+      var minSupVer = String(manifest.minSupportedVersion || srvVer.minSupportedVersion || '-');
+      var bundleSizeLabel = fmtBytesSize(manifest.bundleSizeBytes || srvVer.bundleSizeBytes || 0);
+      var hashStr = String(manifest.integrityHash || srvVer.integrityHash || uFsm.integrityHash || '');
+      var hashPreview = hashStr ? (hashStr.slice(0, 16) + '...') : (isEn ? 'N/A (dev mode)' : 'غير متاح (وضع التطوير)');
+      var dlPct = Math.max(0, Math.min(100, Number(uFsm.downloadPct || 0)));
+      var deferList = Array.isArray(uFsm.deferReasons) ? uFsm.deferReasons : [];
+      var clientSeq = Math.max(Number(rFsm.lastSeq || 0), Number(clientSummary.lastSseSeq || 0), (apiMod && apiMod.getDeltaCursor ? Number(apiMod.getDeltaCursor() || 0) : 0));
+      var serverLatestSeq = Number(srvCe.latestSeq || rFsm.latestServerSeq || 0);
+      var seqLag = Math.max(0, serverLatestSeq - clientSeq);
+      var deltaCounts = (apiMod && typeof apiMod.getLastDeltaSyncCounts === 'function') ? apiMod.getLastDeltaSyncCounts() : null;
+      var recentDiag = (appApi && typeof appApi.getSyncDiagnostics === 'function') ? appApi.getSyncDiagnostics().slice(0, 8) : [];
+      var recentFailures = Array.isArray(srvCe.recentFailures) ? srvCe.recentFailures : [];
+
+      return '<div class="rg-dev-cc-toolbar">' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            '<button type="button" class="btn btn-sm btn-primary" id="dev-cc-us-check"' + (state.busyAction === 'us_check' ? ' disabled' : '') + '>' + (state.busyAction === 'us_check' ? (isEn ? 'Checking...' : 'جارٍ الفحص...') : (isEn ? 'Check Update Now' : 'فحص التحديث الآن')) + '</button>' +
+            '<button type="button" class="btn btn-sm" id="dev-cc-us-apply"' + (state.busyAction === 'us_apply' ? ' disabled' : '') + '>' + (isEn ? 'Apply Safe Update' : 'تطبيق التحديث الآمن') + '</button>' +
+            '<button type="button" class="btn btn-sm" id="dev-cc-us-delta"' + (state.busyAction === 'us_delta' ? ' disabled' : '') + '>' + (isEn ? 'Run Delta Sync Now' : 'مزامنة دلتا فورية') + '</button>' +
+            '<button type="button" class="btn btn-sm" id="dev-cc-us-refresh"' + (state.busyAction === 'update_sync' ? ' disabled' : '') + '>' + (state.busyAction === 'update_sync' ? (isEn ? 'Refreshing...' : 'جاري التحديث...') : (isEn ? 'Refresh Telemetry' : 'تحديث القياسات')) + '</button>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+            '<span class="status-tag ' + statusTagClass(updateFsmTone(uFsm.state)) + '">' + (isEn ? 'Update: ' : 'التحديث: ') + esc(String(uFsm.state || 'IDLE')) + '</span>' +
+            '<span class="status-tag ' + statusTagClass(updateFsmTone(rFsm.state)) + '">' + (isEn ? 'Sync: ' : 'المزامنة: ') + esc(String(rFsm.state || 'CONNECTED')) + '</span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="rg-dev-cc-grid">' +
+          '<div class="rg-dev-cc-card">' +
+            '<span class="rg-dev-cc-k">' + (isEn ? 'Version Manifest & SHA-256' : 'بيان الإصدار والتحقق الرقمي') + '</span>' +
+            '<div class="rg-dev-cc-v mono" dir="ltr">' + esc(curVer) + ' → ' + esc(latestVer) + '</div>' +
+            '<span class="rg-dev-cc-sub">' + (isEn ? 'Min Supported: ' : 'أقل إصدار مدعوم: ') + '<span class="mono">' + esc(minSupVer) + '</span> · ' + (isEn ? 'Size: ' : 'الحجم: ') + esc(bundleSizeLabel) + '</span>' +
+            '<span class="rg-dev-cc-sub mono" dir="ltr">SHA-256: ' + esc(hashPreview) + '</span>' +
+          '</div>' +
+          '<div class="rg-dev-cc-card">' +
+            '<span class="rg-dev-cc-k">' + (isEn ? 'Silent Update Lifecycle (9-State)' : 'دورة التحديث الصامت (9 حالات)') + '</span>' +
+            '<div><span class="status-tag ' + statusTagClass(updateFsmTone(uFsm.state)) + '">' + esc(String(uFsm.state || 'IDLE')) + '</span> · <span class="mono tabular-nums">' + dlPct + '%</span></div>' +
+            '<div style="height:6px;background:var(--surface-muted,#e2e8f0);border-radius:999px;overflow:hidden;margin:6px 0;">' +
+              '<div style="height:100%;width:' + dlPct + '%;background:var(--primary,#7c1d3d);transition:width .25s ease;"></div>' +
+            '</div>' +
+            '<span class="rg-dev-cc-sub">' +
+              (uFsm.integrityVerified ? (isEn ? 'Checksum Verified' : 'تم التحقق من السلامة') : (isEn ? 'Awaiting Verification' : 'بانتظار التحقق')) +
+              (deferList.length ? (' · ' + (isEn ? 'Deferred: ' : 'مؤجل: ') + esc(deferList.join(', '))) : '') +
+              (uFsm.rollbackReason ? (' · Rollback: ' + esc(uFsm.rollbackReason)) : '') +
+            '</span>' +
+          '</div>' +
+          '<div class="rg-dev-cc-card">' +
+            '<span class="rg-dev-cc-k">' + (isEn ? 'Realtime Transport & Latency' : 'قناة البث اللحظي وزمن الاستجابة') + '</span>' +
+            '<div><span class="status-tag ' + statusTagClass(updateFsmTone(rFsm.state)) + '">' + esc(String(rFsm.state || 'CONNECTED')) + '</span> · <span class="mono">' + (clientSummary.sseConnected ? 'SSE' : 'Polling') + '</span></div>' +
+            '<span class="rg-dev-cc-sub tabular-nums">' +
+              (isEn ? 'SSE Latency: ' : 'زمن البث: ') + Number(clientSummary.lastSseLatencyMs || rFsm.lastLatencyMs || 0) + ' ms (avg ' + Number(clientSummary.avgSseLatencyMs || rFsm.avgLatencyMs || 0) + ' ms)' +
+              ' · Delta: ' + Number(clientSummary.lastDeltaDurationMs || rFsm.lastSyncDurationMs || 0) + ' ms' +
+              ' · DB: ' + Number(srv.dbLatencyMs || ov.dbLatencyMs || 0) + ' ms' +
+            '</span>' +
+          '</div>' +
+          '<div class="rg-dev-cc-card">' +
+            '<span class="rg-dev-cc-k">' + (isEn ? 'Delta Cursor & Event Ledger' : 'مؤشر دلتا وسجل الأحداث') + '</span>' +
+            '<div class="rg-dev-cc-v tabular-nums">Seq #' + clientSeq + ' / #' + serverLatestSeq + (seqLag > 0 ? (' (Lag ' + seqLag + ')') : '') + '</div>' +
+            '<span class="rg-dev-cc-sub tabular-nums">' +
+              (isEn ? 'Pending: ' : 'قيد التسليم: ') + Number(srvCe.pendingEvents || 0) +
+              ' · ' + (isEn ? 'Failed: ' : 'فاشل: ') + Number(srvCe.failedEvents || clientSummary.failedEventsCount || 0) +
+              ' · ' + (isEn ? 'Processed: ' : 'معالج: ') + Number(clientSummary.processedEventsCount || 0) +
+              ' · ' + (isEn ? 'Queue: ' : 'طابور الأوفلاين: ') + Number(clientSummary.offlineQueueCount || 0) +
+            '</span>' +
+          '</div>' +
+        '</div>' +
+        (deltaCounts
+          ? '<div style="margin-top:8px;">' +
+              '<h4 style="margin:0 0 8px;font-size:13.5px;">' + (isEn ? 'Last 13-Module Delta Sync Summary' : 'ملخص آخر مزامنة دلتا للوحدات (13 وحدة)') + '</h4>' +
+              '<div class="meta-inline tabular-nums" style="padding:10px 12px;border:1px solid var(--border-hairline);border-radius:10px;">' +
+                'Reservations: <strong>' + Number(deltaCounts.reservations || 0) + '</strong> · ' +
+                'FollowUps: <strong>' + Number(deltaCounts.followUps || 0) + '</strong> · ' +
+                'Problems: <strong>' + Number(deltaCounts.problems || 0) + '</strong> · ' +
+                'Customers: <strong>' + Number(deltaCounts.customers || 0) + '</strong> · ' +
+                'CustomerNotes: <strong>' + Number(deltaCounts.customerNotes || 0) + '</strong> · ' +
+                'FollowUpHistory: <strong>' + Number(deltaCounts.followUpHistory || 0) + '</strong> · ' +
+                'ProblemUpdates: <strong>' + Number(deltaCounts.problemUpdates || 0) + '</strong> · ' +
+                'Extensions: <strong>' + Number(deltaCounts.extensions || 0) + '</strong> · ' +
+                'ActivityLogs: <strong>' + Number(deltaCounts.activityLogs || 0) + '</strong> · ' +
+                'ChangeEvents: <strong>' + Number(deltaCounts.events || 0) + '</strong>' +
+              '</div>' +
+            '</div>'
+          : '') +
+        (recentFailures.length > 0
+          ? '<div style="margin-top:10px;"><h4 style="margin:0 0 8px;font-size:13.5px;">' + (isEn ? 'Failed Change Events (Server)' : 'أحداث التغيير الفاشلة على الخادم') + '</h4>' +
+              '<div class="table-wrap"><table class="data-table"><thead><tr><th>Seq</th><th>Entity</th><th>Status</th><th>Error</th><th>Time</th></tr></thead><tbody>' +
+              recentFailures.map(function (fe) {
+                return '<tr><td class="mono">#' + Number(fe.seq || 0) + '</td><td class="mono">' + esc(fe.entityType || '-') + ' (' + esc(fe.entityId || '-') + ')</td><td><span class="status-tag status-danger">' + esc(fe.deliveryStatus || 'failed') + '</span></td><td style="font-size:12px;">' + esc(redactDisplayText(fe.errorMessage || '-')) + '</td><td class="mono" dir="ltr">' + esc(fmtDateTime(fe.createdAt, ctx)) + '</td></tr>';
+              }).join('') +
+              '</tbody></table></div></div>'
+          : '') +
+        (recentDiag.length > 0
+          ? '<div style="margin-top:10px;"><h4 style="margin:0 0 8px;font-size:13.5px;">' + (isEn ? 'Live Client Update & Sync Stream' : 'السجل اللحظي لأحداث التحديث والمزامنة') + '</h4>' +
+              '<div class="table-wrap"><table class="data-table"><thead><tr><th>' + (isEn ? 'Time' : 'الوقت') + '</th><th>Kind</th><th>Level</th><th>' + (isEn ? 'Event' : 'الحدث') + '</th></tr></thead><tbody>' +
+              recentDiag.map(function (lg) {
+                return '<tr><td class="mono" dir="ltr" style="white-space:nowrap;">' + esc(fmtDateTime(lg.time, ctx)) + '</td><td class="mono">' + esc(lg.kind || 'sync') + '</td><td><span class="status-tag ' + statusTagClass(lg.level === 'error' ? 'critical' : (lg.level === 'warn' ? 'warn' : 'healthy')) + '">' + esc(lg.level || 'info') + '</span></td><td style="font-size:12px;">' + esc(lg.message || '') + (lg.detail ? (' <span class="mono" style="opacity:0.75;">(' + esc(redactDisplayText(lg.detail)) + ')</span>') : '') + '</td></tr>';
+              }).join('') +
+              '</tbody></table></div></div>'
+          : '');
+    }
+
     function renderUi() {
       var tabBody = '';
       if (state.loading && !state.overviewData) {
@@ -630,6 +790,9 @@
         tabBody = '<div class="rg-error-banner" role="alert"><div class="rg-error-banner-body"><div class="rg-error-banner-title">' + (isEn ? 'Control Center Load Failed' : 'تعذر تحميل مركز تحكم المطور') + '</div><div class="rg-error-banner-msg">' + esc(state.errorMsg) + '</div></div><button type="button" class="btn btn-sm btn-primary" id="dev-cc-retry-load">' + (isEn ? 'Retry' : 'إعادة المحاولة') + '</button></div>';
       } else {
         switch (state.activeTab) {
+          case 'update_sync':
+            tabBody = renderUpdateSyncTab(state.overviewData);
+            break;
           case 'requests':
             tabBody = renderRequestsTab(state.overviewData);
             break;
@@ -684,8 +847,59 @@
         btn.addEventListener('click', function () {
           state.activeTab = btn.getAttribute('data-dev-cc-tab') || 'overview';
           renderUi();
+          if (state.activeTab === 'update_sync' && !state.updateSyncTelemetry) {
+            refreshUpdateSyncTelemetry();
+          }
         });
       });
+
+      var usCheckBtn = document.getElementById('dev-cc-us-check');
+      var usApplyBtn = document.getElementById('dev-cc-us-apply');
+      var usDeltaBtn = document.getElementById('dev-cc-us-delta');
+      var usRefreshBtn = document.getElementById('dev-cc-us-refresh');
+      if (usCheckBtn) {
+        usCheckBtn.addEventListener('click', async function () {
+          state.busyAction = 'us_check';
+          renderUi();
+          try {
+            if (root.RGUpdateManager && typeof root.RGUpdateManager.checkForUpdates === 'function') {
+              await root.RGUpdateManager.checkForUpdates({ manual: true, trigger: 'dev_control_center' });
+            }
+          } finally {
+            state.busyAction = '';
+            if (hostEl.isConnected) renderUi();
+          }
+        });
+      }
+      if (usApplyBtn) {
+        usApplyBtn.addEventListener('click', async function () {
+          state.busyAction = 'us_apply';
+          renderUi();
+          try {
+            if (root.RGUpdateManager && typeof root.RGUpdateManager.applyPendingUpdate === 'function') {
+              await root.RGUpdateManager.applyPendingUpdate();
+            }
+          } finally {
+            state.busyAction = '';
+            if (hostEl.isConnected) renderUi();
+          }
+        });
+      }
+      if (usDeltaBtn) {
+        usDeltaBtn.addEventListener('click', async function () {
+          state.busyAction = 'us_delta';
+          renderUi();
+          try {
+            if (root.RGApp && typeof root.RGApp.runDeltaSync === 'function') {
+              await root.RGApp.runDeltaSync();
+            }
+          } finally {
+            state.busyAction = '';
+            if (hostEl.isConnected) renderUi();
+          }
+        });
+      }
+      if (usRefreshBtn) usRefreshBtn.addEventListener('click', refreshUpdateSyncTelemetry);
 
       var refreshAllBtn = document.getElementById('dev-cc-refresh-all');
       if (refreshAllBtn) refreshAllBtn.addEventListener('click', loadControlCenter);
@@ -760,6 +974,21 @@
         });
       });
     }
+
+    var onLiveEvent = function () {
+      if (!hostEl.isConnected) {
+        document.removeEventListener('rg:updatestatechange', onLiveEvent);
+        document.removeEventListener('rg:syncstatechange', onLiveEvent);
+        document.removeEventListener('rg:deltasync', onLiveEvent);
+        return;
+      }
+      if (state.activeTab === 'update_sync' && !state.busyAction) {
+        renderUi();
+      }
+    };
+    document.addEventListener('rg:updatestatechange', onLiveEvent);
+    document.addEventListener('rg:syncstatechange', onLiveEvent);
+    document.addEventListener('rg:deltasync', onLiveEvent);
 
     renderUi();
     loadControlCenter();
