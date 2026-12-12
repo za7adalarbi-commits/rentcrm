@@ -1,10 +1,10 @@
 {
-  "version": "202612120423-eb4b1a",
-  "buildId": "202612120423-eb4b1a",
-  "builtAt": "2026-12-12T04:23:05.329Z",
-  "releaseDate": "2026-12-12T04:23:05.329Z",
-  "currentVersion": "202612120423-eb4b1a",
-  "latestVersion": "202612120423-eb4b1a",
+  "version": "202612120427-6514c7",
+  "buildId": "202612120427-6514c7",
+  "builtAt": "2026-12-12T04:27:41.511Z",
+  "releaseDate": "2026-12-12T04:27:41.511Z",
+  "currentVersion": "202612120427-6514c7",
+  "latestVersion": "202612120427-6514c7",
   "minSupportedVersion": "2026.01.0",
   "changelog": [
     "Silent background asset prefetching with SHA-256 verification and safe update activation guard",
@@ -13,7 +13,7 @@
   ],
   "packageUrl": "/version.json",
   "bundleSizeBytes": 5848419,
-  "integrityHash": "93855fe851b0c476bd094be617552224a0f7a70f39fb5d34934e5445f2b32deb",
+  "integrityHash": "b77d89913863dfdd7652efdd10d43c11977d1c7cb694b51ec1bb0965ec6b5b35",
   "assets": {
     "/assets/css/dashboard.css": {
       "size": 71356,
@@ -157,7 +157,7 @@
     },
     "/index.html": {
       "size": 8139,
-      "sha256": "3d2ba6e66d7de2d7b42bd3bf8de5a4dc68c88b790936c8b93fe3fceb14304cee"
+      "sha256": "47fd3df0f32d61380bb2d2a841d10c3eb502cafd97bbf240bbe0f28437fe15c7"
     }
   },
   "env": "production"
