@@ -1,6 +1,164 @@
 {
-  "version": "202612110207-842534",
-  "buildId": "202612110207-842534",
-  "builtAt": "2026-12-11T02:07:51.038Z",
+  "version": "202612120423-eb4b1a",
+  "buildId": "202612120423-eb4b1a",
+  "builtAt": "2026-12-12T04:23:05.329Z",
+  "releaseDate": "2026-12-12T04:23:05.329Z",
+  "currentVersion": "202612120423-eb4b1a",
+  "latestVersion": "202612120423-eb4b1a",
+  "minSupportedVersion": "2026.01.0",
+  "changelog": [
+    "Silent background asset prefetching with SHA-256 verification and safe update activation guard",
+    "Zero-work-loss snapshot & automatic state recovery across safe client upgrades",
+    "Transactional PostgreSQL change_events stream with OCC row_version conflict resolution and 13-module delta sync"
+  ],
+  "packageUrl": "/version.json",
+  "bundleSizeBytes": 5848419,
+  "integrityHash": "93855fe851b0c476bd094be617552224a0f7a70f39fb5d34934e5445f2b32deb",
+  "assets": {
+    "/assets/css/dashboard.css": {
+      "size": 71356,
+      "sha256": "f41f38b29aa0484e12c02f6a7bf6a203c720bcf258f541a325118fd6987d9dad"
+    },
+    "/assets/css/responsive.css": {
+      "size": 12919,
+      "sha256": "2a61b4a283fd2749db439aedf018b6f5335e79193ab0b5a90856593fa046d385"
+    },
+    "/assets/css/style.css": {
+      "size": 210301,
+      "sha256": "7f4d2e823fde0de98638c51b98a5f33cc66c7f99d5395f34a4d05d67ed0e408f"
+    },
+    "/assets/css/uiverse-components.css": {
+      "size": 9176,
+      "sha256": "ed76ec13eafe8893e469a2b57f15928ada4eb23081791bc3d885e9e8f9a5e76d"
+    },
+    "/assets/index-B6Q_0JRs.css": {
+      "size": 333529,
+      "sha256": "0d4e6702b2190a21820cc102fe525e8e6bb038c35e896383cd2d09ce07b90117"
+    },
+    "/assets/index-fTSnbw1d.js": {
+      "size": 243494,
+      "sha256": "5372a1bc953619f5325e9b4dd04a38e2eaeb9c34abfd4071b26b9b8118f4ac04"
+    },
+    "/assets/js/api.js": {
+      "size": 404105,
+      "sha256": "7f106bcc47caf39ae52e76cafecd1cdc30b981303d6139f9134a2c2ba5be5ead"
+    },
+    "/assets/js/app.js": {
+      "size": 245953,
+      "sha256": "5cb37c627ec99a843607dc350c390dae06c2d39f6c426bf6638c002d3366801a"
+    },
+    "/assets/js/auth.js": {
+      "size": 3549,
+      "sha256": "11e085c7262b55a494d8ad05cbcdd7299402cb0f0b291f594dff89348e2272db"
+    },
+    "/assets/js/config.js": {
+      "size": 172,
+      "sha256": "415607c04d8aae3d271fe0052af4a3b54249948883d3774c73b0ae7e4b669ff4"
+    },
+    "/assets/js/core.js": {
+      "size": 353593,
+      "sha256": "31d2ecd9a4c2b988f2b7b82d4479d00a442fd6456b4001c427872ea7b33b99d6"
+    },
+    "/assets/js/customers.js": {
+      "size": 87180,
+      "sha256": "6fc74ebf68320fb0e7e54514cbc919b5b80772a79f4fb2114fb436c97121c320"
+    },
+    "/assets/js/dashboard.js": {
+      "size": 86003,
+      "sha256": "5f4b6eaf2556888cf074d09ce75fc9030103f123f80828cf9a5a350b93c78c1b"
+    },
+    "/assets/js/datepicker.js": {
+      "size": 26671,
+      "sha256": "d56098d76a3a84ece9e0d41e58419b940710c651569d3cb9f842a6e8f902a2c5"
+    },
+    "/assets/js/devControlCenter.js": {
+      "size": 48281,
+      "sha256": "80cca8bf1d5049bac18c01dce90b86d3e27e141415662235babd6f1e06465cec"
+    },
+    "/assets/js/dragEngine.js": {
+      "size": 13456,
+      "sha256": "97a5ba19feb2be13d28fd25c8346e3c36d8a81394c2b7d1545ebbea0ab989b37"
+    },
+    "/assets/js/dropdowns.js": {
+      "size": 14511,
+      "sha256": "648a238f6bd6d87001f87396f1212fc2a9b0404246b3c03b7bda6b6ca46f6a75"
+    },
+    "/assets/js/employees.js": {
+      "size": 117533,
+      "sha256": "f2cc28d7adf76283fe8bed7159e2a66a58db2cabdc96b08ace29496607f06b3e"
+    },
+    "/assets/js/excelDesigner.js": {
+      "size": 39766,
+      "sha256": "374422d5563ac4729ee623f98c4f357baea296db71d8e1d4502239e167937002"
+    },
+    "/assets/js/exportMenu.js": {
+      "size": 5645,
+      "sha256": "6721ac8aa840b7f60b4b71f35d9f02a0feb42edd8c18aada0f2935d3b2b92923"
+    },
+    "/assets/js/followups.js": {
+      "size": 69497,
+      "sha256": "16e8c2d2e1a69388411303283160972e996324e7df0d40fdfe424eacef319165"
+    },
+    "/assets/js/handover.js": {
+      "size": 48658,
+      "sha256": "6e15c6d68375fd1faeaf4ca4d8b52d503a669b1acd128da1df5ead8cf627b118"
+    },
+    "/assets/js/idb.js": {
+      "size": 16182,
+      "sha256": "5e38499a323a03c231408b8141dde87d927500f888be28a1ccfc61685f2aabd7"
+    },
+    "/assets/js/inactive.js": {
+      "size": 40041,
+      "sha256": "2f7ea495e076ab8166c4971c1b06cd7bb60a0fdd94abe17a4d62ad6d9350db39"
+    },
+    "/assets/js/knowledgeBase.js": {
+      "size": 99200,
+      "sha256": "56e9b6ce107aa85a6ad6e5a8a9cfae875be0a4ac4e88db085e71f1267ee83ed8"
+    },
+    "/assets/js/mentions.js": {
+      "size": 5461,
+      "sha256": "803a781a4b7016b553ff33bd34dcee2ac1bfd9d5e74e56f79c785e4b047a3d8e"
+    },
+    "/assets/js/pdfControls.js": {
+      "size": 43265,
+      "sha256": "67a77dadd74e73673afda05f40dd1352404fcb9ace3c8e89fc7302b01123f3d4"
+    },
+    "/assets/js/pdfPreview.js": {
+      "size": 23522,
+      "sha256": "89fd15849dd4a9ca9cd25f8104853f1e557650239bfe62bb50d7ce732509cdeb"
+    },
+    "/assets/js/problems.js": {
+      "size": 49638,
+      "sha256": "3547903da7db2d43444feb1e87778fd4366dfc201755ce9704cd777470745949"
+    },
+    "/assets/js/reports.js": {
+      "size": 73211,
+      "sha256": "af0018113d7ce18d4f1a60fcce2c9ee2c4814236cd75100af829ea2d732996a8"
+    },
+    "/assets/js/reservations.js": {
+      "size": 259558,
+      "sha256": "f92f68676d16a429ca60ffc6d2f5a5aeaef22e5541632d974689f859840f60b2"
+    },
+    "/assets/js/settings.js": {
+      "size": 282089,
+      "sha256": "ff576ecdd5b8b939fd0bbb35ba1f6b247bb6a92498e03419a361df61ee8e0b27"
+    },
+    "/assets/js/studioCore.js": {
+      "size": 11321,
+      "sha256": "45f7291ecec1ee7f9e6633a68e17f4945041107fb0a11655733ff59c986033eb"
+    },
+    "/assets/js/syncStateManager.js": {
+      "size": 16939,
+      "sha256": "32ea8f055da6a18103ea805217e6e87bba4041a80deed46b2871e61009dfc053"
+    },
+    "/assets/js/uiverseComponents.js": {
+      "size": 9258,
+      "sha256": "91dbed1ffc917d9f0e096b454334650f73df0d19a2e11d46316911564d2fe151"
+    },
+    "/index.html": {
+      "size": 8139,
+      "sha256": "3d2ba6e66d7de2d7b42bd3bf8de5a4dc68c88b790936c8b93fe3fceb14304cee"
+    }
+  },
   "env": "production"
 }
