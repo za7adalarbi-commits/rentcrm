@@ -7,11 +7,33 @@ import crmHandler from './api/crm.js';
 import healthHandler from './api/health.js';
 import syncHandler from './api/sync.js';
 import versionHandler from './api/version.js';
-import { requireAuth } from './backend/auth.js';
+import { crmCore, requireAuth } from './backend/auth.js';
 import { startAutoSyncWorker, stopAutoSyncWorker } from './backend/autoSyncWorker.js';
 import { closePool, createPgExecutor, ensureSchemaInitialized, getDirectDatabaseUrl, isDatabaseConfigured } from './backend/db.js';
-import { ensurePgRealtimeListener, stopPgRealtimeListener, subscribeCrmEvents } from './backend/realtime.js';
+import { ensurePgRealtimeListener, stopPgRealtimeListener, subscribeCrmEvents, type CrmRealtimeEvent } from './backend/realtime.js';
 import { attachAppVersionHeaders } from './backend/versionManifest.js';
+
+function isSseEventAllowedForSession(ev: CrmRealtimeEvent, session: any): boolean {
+  if (!session || !session.user) return true;
+  const user = session.user;
+  const userId = String(user?.id || '').trim();
+  const roleKey = typeof crmCore.normalizeRoleKey === 'function'
+    ? crmCore.normalizeRoleKey(user?.role)
+    : String(user?.role || '').trim().toLowerCase();
+  const isPrivileged = roleKey === 'developer' || roleKey === 'admin' || roleKey === 'general_manager' || roleKey === 'supervisor';
+  if (isPrivileged) return true;
+
+  const entityLower = String(ev?.entityType || '').trim().toLowerCase();
+  if (entityLower === 'activitylog' || entityLower === 'activity_log') {
+    return typeof crmCore.canUserPerform === 'function' && crmCore.canUserPerform(user, 'view_activity');
+  }
+  if (entityLower === 'employee' || entityLower === 'role' || entityLower === 'permission') {
+    const canManage = typeof crmCore.canUserPerform === 'function' && crmCore.canUserPerform(user, 'manage_employees');
+    if (canManage) return true;
+    return Array.isArray(ev?.entityIds) && ev.entityIds.some((id) => String(id || '').trim() === userId);
+  }
+  return true;
+}
 
 if (
   process.env.VERCEL !== '1' &&
@@ -260,10 +282,16 @@ async function startServer() {
 
     const unsubscribe = subscribeCrmEvents((ev) => {
       if (res.writableEnded) return;
+      if (!isSseEventAllowedForSession(ev, authedSession)) return;
       const seqVal = Number(ev.seq || ev.version || 0) || 0;
       if (seqVal > lastSeq) lastSeq = seqVal;
-      const enriched = { ...ev, emittedAtMs: ev.emittedAtMs || Date.now() };
-      const frameId = seqVal ? `id: ${seqVal}\n` : '';
+      const enriched = {
+        ...ev,
+        eventId: ev.eventId || (seqVal > 0 ? `SEQ_${seqVal}` : ''),
+        emittedAtMs: ev.emittedAtMs || Date.now()
+      };
+      const rawFrameId = seqVal > 0 ? String(seqVal) : String(enriched.eventId || '');
+      const frameId = rawFrameId ? `id: ${rawFrameId}\n` : '';
       res.write(`${frameId}event: crm\ndata: ${JSON.stringify(enriched)}\n\n`);
       if (exec && ev.eventId) {
         void markChangeEventsDelivered(exec, [ev.eventId]);

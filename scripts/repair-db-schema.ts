@@ -37,7 +37,7 @@ async function main() {
     await ensureSchemaInitialized(exec);
 
     const manifest = parseSchemaManifestFromSql(SCHEMA_SQL);
-    const [tblQ, colQ, conQ, fkQ, idxQ, migQ] = await runBoundedPromises([
+    const [tblQ, colQ, conQ, fkQ, idxQ, migQ, trigQ] = await runBoundedPromises([
       () => exec.query<{ table_name: string }>(
         `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`
       ),
@@ -63,7 +63,10 @@ async function main() {
       ),
       () => exec.query<{ id: string; description: string; applied_at: any }>(
         `SELECT id, description, applied_at FROM schema_migrations ORDER BY applied_at ASC`
-      )
+      ),
+      () => exec.query<{ table_name: string; trigger_name: string }>(
+        `SELECT event_object_table AS table_name, trigger_name FROM information_schema.triggers WHERE trigger_schema = 'public'`
+      ).catch(() => ({ rows: [] as Array<{ table_name: string; trigger_name: string }> }))
     ], 3);
 
     const diff = diffSchemaManifest(
@@ -73,7 +76,8 @@ async function main() {
       conQ.rows,
       idxQ.rows,
       migQ.rows,
-      fkQ.rows
+      fkQ.rows,
+      trigQ.rows
     );
 
     let rotationResult: Awaited<ReturnType<typeof reencryptStoredSecrets>> | null = null;
@@ -116,6 +120,7 @@ async function main() {
             extraColumns: diff.extraColumns,
             typeMismatches: diff.typeMismatches,
             missingIndexes: diff.missingIndexes,
+            missingTriggers: diff.missingTriggers,
             constraintMismatches: diff.constraintMismatches,
             pendingMigrations: diff.pendingMigrations,
             appliedMigrationsCount: diff.appliedMigrationsCount

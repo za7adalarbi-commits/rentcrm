@@ -999,8 +999,11 @@ export async function ensureSeededDatabase(executor: DbExecutor): Promise<void> 
       ['allow_agent_view_all', 'true'],
       ['default_language', 'ar'],
       ['auto_sync_enabled', 'true'],
-      ['auto_sync_interval_hours', '12'],
-      ['auto_sync_interval_minutes', '0']
+      ['auto_sync_interval_hours', '0'],
+      ['auto_sync_interval_minutes', '5'],
+      ['auto_sync_interval_seconds', '300'],
+      ['auto_sync_interval_value', '5'],
+      ['auto_sync_interval_unit', 'minutes']
     ];
     for (const [key, value] of defaultSettings) {
       await tx.query(
@@ -4278,7 +4281,8 @@ export async function createProblem(executor: DbExecutor, session: AuthSession, 
           `UPDATE reservations
            SET has_problem = TRUE,
                priority = CASE WHEN $2::text = 'مرتفع' THEN 'مرتفع' ELSE priority END,
-               updated_at = $3::timestamptz
+               updated_at = $3::timestamptz,
+               row_version = COALESCE(row_version, 1) + 1
            WHERE id = $1::text`,
           [resObj.id, prb.priority, nowIso]
         );
@@ -4291,7 +4295,8 @@ export async function createProblem(executor: DbExecutor, session: AuthSession, 
           () => tx.query(
             `UPDATE customers
              SET status = CASE WHEN status_override = FALSE AND status <> 'محظور' THEN 'لديه مشكلة' ELSE status END,
-                 updated_at = $2::timestamptz
+                 updated_at = $2::timestamptz,
+                 row_version = COALESCE(row_version, 1) + 1
              WHERE id = $1::text`,
             [resolvedCustId, nowIso]
           ),
@@ -4435,7 +4440,8 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
           `UPDATE issues
            SET status = $2, priority = $3, description = $4, customer_name = $5,
                assigned_employee_ids = $6::jsonb, assigned_employee_names = $7::jsonb,
-               updated_at = $8::timestamptz
+               updated_at = $8::timestamptz,
+               row_version = COALESCE(row_version, 1) + 1
            WHERE id = $1`,
           updParams
         ),
@@ -4457,7 +4463,7 @@ export async function updateProblem(executor: DbExecutor, session: AuthSession, 
         );
         const hasOpen = Number(openCheck.rows[0]?.cnt || 0) > 0;
         await tx.query(
-          `UPDATE reservations SET has_problem = $2, updated_at = $3::timestamptz WHERE id = $1`,
+          `UPDATE reservations SET has_problem = $2, updated_at = $3::timestamptz, row_version = COALESCE(row_version, 1) + 1 WHERE id = $1`,
           [existing.reservationId, hasOpen, nowIso]
         );
       }
@@ -5459,7 +5465,7 @@ export async function deleteEmployee(executor: DbExecutor, session: AuthSession,
       tx,
       'clear_note_emp_assign',
       () => tx.query(
-        `UPDATE customer_notes SET assigned_employee_id = '', assigned_employee_name = '', updated_at = NOW() WHERE assigned_employee_id = $1`,
+        `UPDATE customer_notes SET assigned_employee_id = '', assigned_employee_name = '', updated_at = NOW(), row_version = COALESCE(row_version, 1) + 1 WHERE assigned_employee_id = $1`,
         [empId]
       ),
       undefined
@@ -8534,7 +8540,7 @@ export async function saveRoleUiDefaults(
     await tx.query(
       `INSERT INTO settings (key, value, updated_by, updated_at)
        VALUES ('role_ui_defaults', $1, $2, NOW())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW(), row_version = COALESCE(settings.row_version, 1) + 1`,
       [JSON.stringify(nextRoleDefaults), session.user.name]
     );
     if (rawUiSimp !== undefined) {
@@ -8542,7 +8548,7 @@ export async function saveRoleUiDefaults(
       await tx.query(
         `INSERT INTO settings (key, value, updated_by, updated_at)
          VALUES ('ui_simplification', $1, $2, NOW())
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW(), row_version = COALESCE(settings.row_version, 1) + 1`,
         [JSON.stringify(nextUi), session.user.name]
       );
     }
@@ -8592,21 +8598,21 @@ export async function restoreUiDefaults(
     await tx.query(
       `INSERT INTO settings (key, value, updated_by, updated_at)
        VALUES ('ui_simplification', '{}', $1, NOW())
-       ON CONFLICT (key) DO UPDATE SET value = '{}', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+       ON CONFLICT (key) DO UPDATE SET value = '{}', updated_by = EXCLUDED.updated_by, updated_at = NOW(), row_version = COALESCE(settings.row_version, 1) + 1`,
       [session.user.name]
     );
     await tx.query(
       `INSERT INTO settings (key, value, updated_by, updated_at)
        VALUES ('role_ui_defaults', '{}', $1, NOW())
-       ON CONFLICT (key) DO UPDATE SET value = '{}', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+       ON CONFLICT (key) DO UPDATE SET value = '{}', updated_by = EXCLUDED.updated_by, updated_at = NOW(), row_version = COALESCE(settings.row_version, 1) + 1`,
       [session.user.name]
     );
     if (toBool(payload.clearEmployees)) {
       if (session.user.role === 'developer') {
-        await tx.query(`UPDATE employees SET ui_overrides = '{}'::jsonb, updated_at = NOW()`);
+        await tx.query(`UPDATE employees SET ui_overrides = '{}'::jsonb, updated_at = NOW(), row_version = COALESCE(row_version, 1) + 1`);
         await tx.query(`UPDATE users SET ui_overrides = '{}'::jsonb, updated_at = NOW()`);
       } else {
-        await tx.query(`UPDATE employees SET ui_overrides = '{}'::jsonb, updated_at = NOW() WHERE role <> 'developer'`);
+        await tx.query(`UPDATE employees SET ui_overrides = '{}'::jsonb, updated_at = NOW(), row_version = COALESCE(row_version, 1) + 1 WHERE role <> 'developer'`);
         await tx.query(`UPDATE users SET ui_overrides = '{}'::jsonb, updated_at = NOW() WHERE role <> 'developer'`);
       }
       invalidateAuthSessionCache(executor, { all: true });
@@ -9503,7 +9509,8 @@ export async function getCustomerDetails(
       if (linkConds.length > 0) {
         await executor.query(
           `UPDATE reservations r
-           SET customer_id = $1
+           SET customer_id = $1,
+               row_version = COALESCE(r.row_version, 1) + 1
            WHERE r.deleted_at IS NULL
              AND COALESCE(r.customer_id, '') = ''
              AND (${linkConds.join(' OR ')})`,
@@ -10059,7 +10066,7 @@ export async function saveCustomerNoteStatus(
         [id, name, description, color, sortOrder, isActive, isDefault, allowAgentSelect, isClosedStatus, nowIso]
       );
       await tx.query(
-        `UPDATE customer_notes SET status_name = $2, status_color = $3, updated_at = $4::timestamptz WHERE status_id = $1`,
+        `UPDATE customer_notes SET status_name = $2, status_color = $3, updated_at = $4::timestamptz, row_version = COALESCE(row_version, 1) + 1 WHERE status_id = $1`,
         [id, name, color, nowIso]
       );
       await logActivity(tx, session.user, 'تعديل حالة ملاحظة عميل', 'CustomerNoteStatus', id, `${str(prev.name)} ← ${name}`);
@@ -10169,7 +10176,8 @@ export async function deleteCustomerNoteStatus(
                WHEN $5::boolean THEN CASE WHEN COALESCE(closed_by_name, '') = '' THEN $9::text ELSE closed_by_name END
                ELSE ''::text
              END,
-             updated_at = $6::timestamptz
+             updated_at = $6::timestamptz,
+             row_version = COALESCE(row_version, 1) + 1
          WHERE status_id = $1 OR (COALESCE(status_id, '') = '' AND status_name = $7)`,
         [id, str(rep.id), str(rep.name), str(rep.color), repIsClosed, nowIso, str(cur.name), session.user.id, session.user.name]
       );
@@ -10486,7 +10494,8 @@ export async function addCustomerNote(
           `UPDATE customers
            SET last_contact_ts = CASE WHEN $2::boolean THEN GREATEST(COALESCE(last_contact_ts, $3::timestamptz), $3::timestamptz) ELSE last_contact_ts END,
                last_contact_at = CASE WHEN $2::boolean THEN $4::text ELSE last_contact_at END,
-               updated_at = $3::timestamptz
+               updated_at = $3::timestamptz,
+               row_version = COALESCE(row_version, 1) + 1
            WHERE id = $1`,
           [customerId, isContactType, nowIso, riyadhText]
         );

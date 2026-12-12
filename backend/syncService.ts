@@ -22,6 +22,7 @@ import {
   recalculateReservationExtensionCounts,
   runBoundedPromises,
   runWithSavepoint,
+  withTransientTransactionRetry,
   type DbClient,
   type DbExecutor
 } from './db.js';
@@ -31,6 +32,7 @@ import {
   buildRgAuthHeaders,
   buildRgHttpError,
   normalizeRgToken,
+  parseRgJsonResponseSafe,
   resolveSafeRgEndpointUrl,
   rgFetchWithRetry,
   validateRgToken
@@ -163,6 +165,15 @@ export interface SyncBatchPayload {
   skippedCount?: number;
   sinceIso?: string;
   streamCommittedCount?: number;
+  streamEligibleCount?: number;
+  runId?: string;
+  apiResponseMs?: number;
+  retryCount?: number;
+  remainingCount?: number;
+  entityType?: string;
+  lastPage?: number;
+  lastUpdatedAtCursor?: string;
+  staleSkippedCount?: number;
   onProgress?: (processedCount: number, totalCount: number) => void;
 }
 
@@ -245,6 +256,9 @@ export function mapReservationRowToClient(row: any, includeRaw = false): Record<
     reservationNumber: str(row.reservation_number ?? row.reservationNumber),
     referenceNumber: str(row.reference_number ?? row.referenceNumber),
     sourceCreatedAt: str(row.source_created_at ?? row.sourceCreatedAt),
+    sourceUpdatedAt: row.source_updated_at instanceof Date
+      ? row.source_updated_at.toISOString()
+      : str(row.source_updated_at ?? row.sourceUpdatedAt),
     customerName: str(row.customer_name ?? row.customerName),
     customerPhone: str(row.customer_phone ?? row.customerPhone),
     customerEmail: str(row.customer_email ?? row.customerEmail),
@@ -754,6 +768,11 @@ function normalizeIncomingReservation(
     penaltyAmount: raw.penaltyAmount !== undefined ? num(raw.penaltyAmount, 0) : num(existingClient?.penaltyAmount, 0),
     createdAt: existingClient?.createdAt || str(merged.createdAt) || nowIso,
     updatedAt: nowIso,
+    sourceUpdatedAt: (() => {
+      const ms = extractSourceUpdatedTimestampMs(raw);
+      return ms !== null ? new Date(ms).toISOString() : (str(merged.sourceUpdatedAt || existingClient?.sourceUpdatedAt) || null);
+    })(),
+    rowVersion: existingClient ? Math.max(1, Math.floor(num(existingClient.rowVersion, 1))) + 1 : 1,
     sourceOrder: resolvedSourceOrder,
     statusHistory: nextStatusHistory,
     rawJson: str(merged.rawJson) || JSON.stringify(raw).slice(0, 24000)
@@ -822,7 +841,8 @@ function execReservationUpsertBatch(tx: DbClient, chunk: Record<string, any>[]) 
        cancellation_reason, cancelled_by_id, cancelled_by_name, cancelled_at,
        reference_number, paid_amount, delivery_failure_reason, driver_notes,
        is_source_cancelled, is_source_rejected, rcc_status, rcc_reason,
-       cancelled_from_decline, cancelled_from_hold, penalty_amount
+       cancelled_from_decline, cancelled_from_hold, penalty_amount,
+       source_updated_at, row_version
      )
      SELECT * FROM unnest(
        $1::text[], $2::text[], $3::text[], $4::text[],
@@ -841,7 +861,8 @@ function execReservationUpsertBatch(tx: DbClient, chunk: Record<string, any>[]) 
        $62::text[], $63::text[], $64::text[], $65::text[],
        $66::text[], $67::numeric[], $68::text[], $69::text[],
        $70::boolean[], $71::boolean[], $72::text[], $73::text[],
-       $74::boolean[], $75::boolean[], $76::numeric[]
+       $74::boolean[], $75::boolean[], $76::numeric[],
+       $77::timestamptz[], $78::int4[]
      )
      ON CONFLICT (reservation_number) DO UPDATE SET
        source_reservation_id = EXCLUDED.source_reservation_id,
@@ -860,28 +881,28 @@ function execReservationUpsertBatch(tx: DbClient, chunk: Record<string, any>[]) 
        start_time = EXCLUDED.start_time,
        original_end_date = EXCLUDED.original_end_date,
        original_end_time = EXCLUDED.original_end_time,
-       end_date = EXCLUDED.end_date,
-       end_time = EXCLUDED.end_time,
+       end_date = CASE WHEN reservations.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at < reservations.source_updated_at THEN reservations.end_date ELSE EXCLUDED.end_date END,
+       end_time = CASE WHEN reservations.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at < reservations.source_updated_at THEN reservations.end_time ELSE EXCLUDED.end_time END,
        extended_until_date = EXCLUDED.extended_until_date,
        extended_until_time = EXCLUDED.extended_until_time,
        days_count = EXCLUDED.days_count,
        extended_days_count = EXCLUDED.extended_days_count,
        total_days_count = EXCLUDED.total_days_count,
-       original_status_code = EXCLUDED.original_status_code,
-       original_status_ar = EXCLUDED.original_status_ar,
+       original_status_code = CASE WHEN reservations.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at < reservations.source_updated_at THEN reservations.original_status_code ELSE EXCLUDED.original_status_code END,
+       original_status_ar = CASE WHEN reservations.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at < reservations.source_updated_at THEN reservations.original_status_ar ELSE EXCLUDED.original_status_ar END,
        pickup_type_ar = EXCLUDED.pickup_type_ar,
        return_type_ar = EXCLUDED.return_type_ar,
        payment_method = EXCLUDED.payment_method,
-       payment_status = EXCLUDED.payment_status,
+       payment_status = CASE WHEN reservations.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at < reservations.source_updated_at THEN reservations.payment_status ELSE EXCLUDED.payment_status END,
        daily_price = EXCLUDED.daily_price,
        discount_amount = EXCLUDED.discount_amount,
        vat_amount = EXCLUDED.vat_amount,
        base_amount = EXCLUDED.base_amount,
        extensions_count = EXCLUDED.extensions_count,
        extensions_amount = EXCLUDED.extensions_amount,
-       total_amount = EXCLUDED.total_amount,
+       total_amount = CASE WHEN reservations.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at < reservations.source_updated_at THEN reservations.total_amount ELSE EXCLUDED.total_amount END,
        has_extensions = EXCLUDED.has_extensions,
-       internal_status = EXCLUDED.internal_status,
+       internal_status = CASE WHEN reservations.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at < reservations.source_updated_at THEN reservations.internal_status ELSE EXCLUDED.internal_status END,
        priority = EXCLUDED.priority,
        assigned_employee_ids = EXCLUDED.assigned_employee_ids,
        assigned_employee_names = EXCLUDED.assigned_employee_names,
@@ -892,8 +913,10 @@ function execReservationUpsertBatch(tx: DbClient, chunk: Record<string, any>[]) 
        has_problem = EXCLUDED.has_problem,
        updated_at = EXCLUDED.updated_at,
        last_sync_at = EXCLUDED.updated_at,
+       source_updated_at = CASE WHEN EXCLUDED.source_updated_at IS NOT NULL AND (reservations.source_updated_at IS NULL OR EXCLUDED.source_updated_at >= reservations.source_updated_at) THEN EXCLUDED.source_updated_at ELSE reservations.source_updated_at END,
+       row_version = COALESCE(reservations.row_version, 1) + 1,
        status_history = EXCLUDED.status_history,
-       raw_json = EXCLUDED.raw_json,
+       raw_json = CASE WHEN reservations.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at IS NOT NULL AND EXCLUDED.source_updated_at < reservations.source_updated_at THEN reservations.raw_json ELSE EXCLUDED.raw_json END,
        source_order = COALESCE(EXCLUDED.source_order, reservations.source_order),
        company_number = COALESCE(NULLIF(EXCLUDED.company_number, ''), reservations.company_number),
        new_company_name = EXCLUDED.new_company_name,
@@ -995,7 +1018,9 @@ function execReservationUpsertBatch(tx: DbClient, chunk: Record<string, any>[]) 
       chunk.map((r) => r.rccReason || ''),
       chunk.map((r) => Boolean(r.cancelledFromDecline)),
       chunk.map((r) => Boolean(r.cancelledFromHold)),
-      chunk.map((r) => num(r.penaltyAmount, 0))
+      chunk.map((r) => num(r.penaltyAmount, 0)),
+      chunk.map((r) => r.sourceUpdatedAt || null),
+      chunk.map(() => 1)
     ]
   );
 }
@@ -1011,13 +1036,15 @@ function execExtensionUpsertBatch(
        id, extension_number, sequence_number, reservation_id, reservation_number,
        source_reservation_id, extension_type, extension_type_ar, status_code, status_ar,
        payment_status, payment_date, payment_method, extend_days, start_date, start_time,
-       end_date, end_time, sub_total, vat_amount, amount, is_accepted_and_paid, synced_at
+       end_date, end_time, sub_total, vat_amount, amount, is_accepted_and_paid, synced_at,
+       updated_at, row_version
      )
      SELECT * FROM unnest(
        $1::text[], $2::text[], $3::int4[], $4::text[], $5::text[],
        $6::text[], $7::text[], $8::text[], $9::text[], $10::text[],
        $11::text[], $12::text[], $13::text[], $14::int4[], $15::text[], $16::text[],
-       $17::text[], $18::text[], $19::numeric[], $20::numeric[], $21::numeric[], $22::boolean[], $23::timestamptz[]
+       $17::text[], $18::text[], $19::numeric[], $20::numeric[], $21::numeric[], $22::boolean[], $23::timestamptz[],
+       $24::timestamptz[], $25::int4[]
      )
      ON CONFLICT (extension_number) DO UPDATE SET
        sequence_number = EXCLUDED.sequence_number,
@@ -1040,7 +1067,9 @@ function execExtensionUpsertBatch(
        vat_amount = EXCLUDED.vat_amount,
        amount = EXCLUDED.amount,
        is_accepted_and_paid = EXCLUDED.is_accepted_and_paid,
-       synced_at = EXCLUDED.synced_at`,
+       synced_at = EXCLUDED.synced_at,
+       updated_at = EXCLUDED.updated_at,
+       row_version = COALESCE(extensions.row_version, 1) + 1`,
     [
       extChunk.map((ext) => ext.id),
       extChunk.map((ext) => ext.extensionNumber),
@@ -1071,7 +1100,9 @@ function execExtensionUpsertBatch(
       extChunk.map((ext) => ext.vatAmount),
       extChunk.map((ext) => ext.amount),
       extChunk.map((ext) => ext.isAcceptedAndPaid),
-      extChunk.map((ext) => ext.syncedAt)
+      extChunk.map((ext) => ext.syncedAt),
+      extChunk.map((ext) => ext.syncedAt),
+      extChunk.map(() => 1)
     ]
   );
 }
@@ -1144,10 +1175,11 @@ export async function ingestIncrementalSyncBatch(
   let historyBatch: Record<string, any>[] = [];
   const successfullyPersistedRes = new Set<string>();
   let persistedResList: Record<string, any>[] = [];
+  let staleSkippedCount = num(payload?.staleSkippedCount, 0);
 
   try {
     // PHASE 1 TRANSACTION: Reservations + Customers Backfill + Full-Snapshot Flags (decoupled from Extensions)
-    await safeExec.withTransaction(async (tx) => {
+    await withTransientTransactionRetry(safeExec, async (tx) => {
       const lookupNums = Array.from(new Set([
         ...incomingRes.map((r) => str(extractSyncReservationNumber(r))),
         ...incomingRes.map((r) => normLookupKey(extractSyncReservationNumber(r))),
@@ -1363,6 +1395,16 @@ export async function ingestIncrementalSyncBatch(
               existingByNumber.set(normLookupKey(targetResNum), existing);
             }
           }
+
+          // Phase 6: Prevent stale older source snapshot from overwriting newer DB reservation
+          const incomingSrcTs = extractSourceUpdatedTimestampMs(raw);
+          const existingSrcTs = existing?.sourceUpdatedAt ? Date.parse(String(existing.sourceUpdatedAt)) : NaN;
+          if (incomingSrcTs !== null && Number.isFinite(existingSrcTs) && existingSrcTs > 0 && incomingSrcTs < existingSrcTs) {
+            staleSkippedCount++;
+            if (existing?.reservationNumber) successfullyPersistedRes.add(str(existing.reservationNumber));
+            if (targetResNum) successfullyPersistedRes.add(str(targetResNum));
+            continue;
+          }
           const seenExtNums = new Set<string>();
           const relExts: any[] = [];
           for (const candidate of [
@@ -1553,7 +1595,7 @@ export async function ingestIncrementalSyncBatch(
         const liveResNums = reservationBatch.map((r) => str(r.reservationNumber)).filter(Boolean);
         if (liveResNums.length > 0) {
           await tx.query(
-            `UPDATE reservations SET source_order = NULL
+            `UPDATE reservations SET source_order = NULL, row_version = COALESCE(row_version, 1) + 1
              WHERE source_order IS NOT NULL AND reservation_number <> ALL($1::text[])`,
             [liveResNums]
           );
@@ -1565,7 +1607,7 @@ export async function ingestIncrementalSyncBatch(
           : [];
         if (canSrcIds.length > 0) {
           await tx.query(
-            `UPDATE reservations SET is_source_cancelled = FALSE
+            `UPDATE reservations SET is_source_cancelled = FALSE, row_version = COALESCE(row_version, 1) + 1
              WHERE COALESCE(is_source_cancelled, TRUE) <> FALSE
                AND source_reservation_id <> ALL($1::text[])`,
             [canSrcIds]
@@ -1578,7 +1620,7 @@ export async function ingestIncrementalSyncBatch(
           : [];
         if (rejSrcIds.length > 0) {
           await tx.query(
-            `UPDATE reservations SET is_source_rejected = FALSE
+            `UPDATE reservations SET is_source_rejected = FALSE, row_version = COALESCE(row_version, 1) + 1
              WHERE COALESCE(is_source_rejected, TRUE) <> FALSE
                AND source_reservation_id <> ALL($1::text[])`,
             [rejSrcIds]
@@ -1590,7 +1632,7 @@ export async function ingestIncrementalSyncBatch(
     // PHASE 2 TRANSACTION: Extensions Persistence & Parent Linking (isolated so extension errors never roll back committed reservations)
     if (normalizedExts.length > 0 || reservationBatch.length > 0) {
       try {
-        await safeExec.withTransaction(async (tx) => {
+        await withTransientTransactionRetry(safeExec, async (tx) => {
           // Verify exact existing reservation IDs in PostgreSQL before inserting extensions to eliminate FK violations
           if (normalizedExts.length > 0) {
             const extCandidateIds = Array.from(new Set(
@@ -1714,7 +1756,7 @@ export async function ingestIncrementalSyncBatch(
     }
 
     // PHASE 3 TRANSACTION: FollowUpHistory + DB Reconciliation + Sync Log & Checkpoints
-    await safeExec.withTransaction(async (tx) => {
+    await withTransientTransactionRetry(safeExec, async (tx) => {
       const safeHistoryBatch = historyBatch.filter((h) => !h.reservationNumber || successfullyPersistedRes.has(str(h.reservationNumber)));
       for (const hChunk of chunkList(safeHistoryBatch, 250)) {
         await tx.query(
@@ -1749,21 +1791,42 @@ export async function ingestIncrementalSyncBatch(
 
       if (payload?.isIncrementalChunk === true) {
         const chunkFinishedAt = new Date().toISOString();
+        const chunkClean = failedRecords.length === 0;
+        const maxChunkUpdatedMs = reservationBatch.reduce((maxMs, r) => {
+          const ms = r.sourceUpdatedAt ? Date.parse(String(r.sourceUpdatedAt)) : NaN;
+          return Number.isFinite(ms) && ms > maxMs ? ms : maxMs;
+        }, 0);
+        const chunkCursorUpdatedIso = chunkClean && maxChunkUpdatedMs > 0
+          ? new Date(maxChunkUpdatedMs).toISOString()
+          : str(payload?.lastUpdatedAtCursor);
         await upsertSyncCheckpointSafe(
           tx,
           sourceName,
-          'running',
+          chunkClean ? 'running' : 'partial',
           successfullyPersistedRes.size + extensionsCount,
-          '',
+          chunkClean ? '' : `CHUNK_FAILED_${failedRecords.length}`,
           {
             syncMode: str(payload?.syncMode || 'initial'),
             batchSize: num(payload?.batchSize, DEFAULT_SYNC_BATCH_SIZE),
             batchNumber: num(payload?.batchNumber, 1),
             chunkImportedCount: importedCount,
             chunkUpdatedCount: updatedCount,
+            chunkSkippedCount: num(payload?.skippedCount, 0) + staleSkippedCount,
+            chunkFailedCount: failedRecords.length,
             chunkCommittedAt: chunkFinishedAt
           },
-          str(payload?.cursor || '')
+          chunkClean ? str(payload?.cursor || '') : '',
+          {
+            entityType: str(payload?.entityType || 'reservations'),
+            lastUpdatedAtCursor: chunkClean ? chunkCursorUpdatedIso : '',
+            runId: str(payload?.runId),
+            lastPage: chunkClean ? num(payload?.lastPage, pagesFetched) : undefined,
+            processedCount: reservationBatch.length + staleSkippedCount,
+            insertedCount: importedCount,
+            updatedCount,
+            skippedCount: num(payload?.skippedCount, 0) + staleSkippedCount,
+            errorCount: failedRecords.length
+          }
         );
         return { missingNationalIdCount: 0, missingNationalIdReservations: [], isChunkCommit: true };
       }
@@ -1862,11 +1925,31 @@ export async function ingestIncrementalSyncBatch(
         await trySavepoint(tx, spElig);
         let dbLifecycleRows: any[] = [];
         try {
-          const elRes = await tx.query(
-            `SELECT id, reservation_number, source_reservation_id, original_status_code, original_status_ar, internal_status, is_source_cancelled, is_source_rejected, rejected_at, cancelled_at FROM reservations`
-          );
-          await tryReleaseSavepoint(tx, spElig);
-          dbLifecycleRows = Array.isArray(elRes?.rows) ? elRes.rows : [];
+          if (dbTotalReservations > 5000) {
+            let lastId = '';
+            for (let pageIdx = 0; pageIdx < 200; pageIdx++) {
+              const pageRes = await tx.query(
+                `SELECT id, reservation_number, source_reservation_id, original_status_code, original_status_ar, internal_status, is_source_cancelled, is_source_rejected, rejected_at, cancelled_at
+                 FROM reservations
+                 WHERE id > $1
+                 ORDER BY id ASC
+                 LIMIT 5000`,
+                [lastId]
+              );
+              const pageRows = Array.isArray(pageRes?.rows) ? pageRes.rows : [];
+              if (pageRows.length === 0) break;
+              dbLifecycleRows.push(...pageRows);
+              lastId = str(pageRows[pageRows.length - 1]?.id);
+              if (pageRows.length < 5000 || !lastId) break;
+            }
+            await tryReleaseSavepoint(tx, spElig);
+          } else {
+            const elRes = await tx.query(
+              `SELECT id, reservation_number, source_reservation_id, original_status_code, original_status_ar, internal_status, is_source_cancelled, is_source_rejected, rejected_at, cancelled_at FROM reservations`
+            );
+            await tryReleaseSavepoint(tx, spElig);
+            dbLifecycleRows = Array.isArray(elRes?.rows) ? elRes.rows : [];
+          }
         } catch {
           await tryRollbackToSavepoint(tx, spElig);
         }
@@ -2063,19 +2146,19 @@ export async function ingestIncrementalSyncBatch(
            last_status, last_error, meta, updated_at
          ) VALUES ($1,$2::timestamptz,$3::timestamptz,$4,$5,$6,$7,$8::jsonb,$2::timestamptz)
          ON CONFLICT (source) DO UPDATE SET
-           last_sync_at = EXCLUDED.last_sync_at,
-           last_successful_at = COALESCE(EXCLUDED.last_successful_at, sync_checkpoints.last_successful_at),
-           last_cursor = COALESCE(NULLIF(EXCLUDED.last_cursor, ''), sync_checkpoints.last_cursor),
+           last_sync_at = GREATEST(COALESCE(sync_checkpoints.last_sync_at, EXCLUDED.last_sync_at), EXCLUDED.last_sync_at),
+           last_successful_at = COALESCE(GREATEST(sync_checkpoints.last_successful_at, EXCLUDED.last_successful_at), EXCLUDED.last_successful_at, sync_checkpoints.last_successful_at),
+           last_cursor = CASE WHEN EXCLUDED.last_status IN ('ok', 'success') THEN COALESCE(NULLIF(EXCLUDED.last_cursor, ''), sync_checkpoints.last_cursor) ELSE sync_checkpoints.last_cursor END,
            last_batch_count = EXCLUDED.last_batch_count,
            last_status = EXCLUDED.last_status,
            last_error = EXCLUDED.last_error,
-           meta = EXCLUDED.meta,
+           meta = COALESCE(sync_checkpoints.meta, '{}'::jsonb) || EXCLUDED.meta,
            updated_at = EXCLUDED.updated_at`,
         [
           sourceName,
           finishedAt,
           syncComplete ? finishedAt : null,
-          str(payload?.cursor || ''),
+          syncComplete ? str(payload?.cursor || '') : '',
           savedOrUpdatedCount + extensionsCount,
           finalStatus,
           statusMessage,
@@ -2097,6 +2180,8 @@ export async function ingestIncrementalSyncBatch(
             excludedFilteredCount: excludedCnt,
             excludedSourceIds: excludedSourceIds.slice(0, 100),
             rangeFilteredCount: rangeCnt,
+            skippedCount: num(payload?.skippedCount, 0) + staleSkippedCount,
+            pageSize: num((payload as any)?.pageSize, 0) || undefined,
             failedCount: failedRecords.length,
             failedRecords: failedRecords.slice(0, 100),
             missingLocalCount: missingSourceIds.length,
@@ -2110,6 +2195,51 @@ export async function ingestIncrementalSyncBatch(
             missingNationalIdReservations
           })
         ]
+      );
+
+      const finalMaxUpdatedMs = reservationBatch.reduce((maxMs, r) => {
+        const ms = r.sourceUpdatedAt ? Date.parse(String(r.sourceUpdatedAt)) : NaN;
+        return Number.isFinite(ms) && ms > maxMs ? ms : maxMs;
+      }, 0);
+      const nextUpdatedAtCursorIso = syncComplete && finalMaxUpdatedMs > 0
+        ? new Date(finalMaxUpdatedMs).toISOString()
+        : (syncComplete ? (str(payload?.lastUpdatedAtCursor) || finishedAt) : null);
+      await runWithSavepoint(
+        tx,
+        'sync_checkpoints_phase4_ext',
+        async () => {
+          await tx.query(
+            `UPDATE sync_checkpoints
+             SET entity_type = COALESCE(NULLIF($2, ''), entity_type, 'reservations'),
+                 last_updated_at_cursor = CASE
+                   WHEN $3::timestamptz IS NOT NULL AND (last_updated_at_cursor IS NULL OR $3::timestamptz >= last_updated_at_cursor)
+                     THEN $3::timestamptz
+                   ELSE last_updated_at_cursor
+                 END,
+                 last_run_id = COALESCE(NULLIF($4, ''), last_run_id),
+                 last_page = CASE WHEN $5::boolean AND $6::int >= 0 THEN $6::int ELSE last_page END,
+                 processed_count = GREATEST(0, $7::int),
+                 inserted_count = GREATEST(0, $8::int),
+                 updated_count = GREATEST(0, $9::int),
+                 skipped_count = GREATEST(0, $10::int),
+                 error_count = GREATEST(0, $11::int)
+             WHERE source = $1`,
+            [
+              sourceName,
+              str(payload?.entityType || 'reservations'),
+              nextUpdatedAtCursorIso,
+              str(payload?.runId),
+              syncComplete,
+              num(payload?.lastPage, pagesFetched),
+              reservationBatch.length + staleSkippedCount + num(payload?.streamCommittedCount, 0),
+              importedCount,
+              updatedCount,
+              num(payload?.skippedCount, 0) + staleSkippedCount,
+              failedRecords.length
+            ]
+          );
+        },
+        undefined
       );
 
       if (actor.id !== 'SYSTEM' || (savedOrUpdatedCount + extensionsCount) > 0 || !syncComplete) {
@@ -2139,6 +2269,24 @@ export async function ingestIncrementalSyncBatch(
 
     if (payload?.isIncrementalChunk === true) {
       const chunkFinishedAt = new Date().toISOString();
+      if (importedCount > 0 || updatedCount > 0 || extensionsCount > 0) {
+        const chunkVersion = await invalidateAndBumpVersion(
+          executor,
+          ['reservations', 'todayRadar', 'customers', 'dashboard', 'reports', 'sync'],
+          true
+        ).catch(() => 0);
+        const chunkDeltaEvent = {
+          type: 'delta' as const,
+          action: 'ingestSyncChunk',
+          scopes: ['reservations', 'todayRadar', 'customers', 'dashboard', 'reports', 'sync'],
+          entityIds: changedReservations.map((r: any) => str(r?.id)).filter(Boolean).slice(0, 50),
+          actorId: actor.id,
+          version: chunkVersion || undefined,
+          at: chunkFinishedAt
+        };
+        broadcastCrmEvent(chunkDeltaEvent);
+        await publishPgNotify(executor, chunkDeltaEvent).catch(() => undefined);
+      }
       const emptyReconciliation: SyncReconciliationReport = {
         totalInSource: incomingRes.length,
         fetchedCount: incomingRes.length,
@@ -3116,11 +3264,23 @@ async function upsertSyncCheckpointSafe(
   batchCount: number,
   errorMsg: string,
   meta: Record<string, any> = {},
-  cursor = ''
+  cursor = '',
+  phase4?: {
+    entityType?: string;
+    lastUpdatedAtCursor?: string;
+    runId?: string;
+    lastPage?: number;
+    processedCount?: number;
+    insertedCount?: number;
+    updatedCount?: number;
+    skippedCount?: number;
+    errorCount?: number;
+  }
 ): Promise<void> {
   try {
     const cleanErr = redactSensitiveText(errorMsg || '').slice(0, 400);
-    const cleanCursor = str(cursor);
+    const hasFailure = Boolean(cleanErr) || status === 'error' || status === 'partial' || (phase4?.errorCount ?? 0) > 0;
+    const cleanCursor = hasFailure ? '' : str(cursor);
     await executor.query(
       `INSERT INTO sync_checkpoints (
          source, last_sync_at, last_successful_at, last_cursor, last_batch_count, last_status, last_error, meta, updated_at
@@ -3130,7 +3290,7 @@ async function upsertSyncCheckpointSafe(
        ON CONFLICT (source) DO UPDATE SET
          last_sync_at = NOW(),
          last_successful_at = CASE WHEN EXCLUDED.last_status IN ('ok', 'success') THEN NOW() ELSE sync_checkpoints.last_successful_at END,
-         last_cursor = CASE WHEN COALESCE(EXCLUDED.last_cursor, '') <> '' THEN EXCLUDED.last_cursor ELSE sync_checkpoints.last_cursor END,
+         last_cursor = CASE WHEN EXCLUDED.last_status NOT IN ('error', 'partial') AND COALESCE(EXCLUDED.last_cursor, '') <> '' THEN EXCLUDED.last_cursor ELSE sync_checkpoints.last_cursor END,
          last_batch_count = EXCLUDED.last_batch_count,
          last_status = EXCLUDED.last_status,
          last_error = EXCLUDED.last_error,
@@ -3138,6 +3298,45 @@ async function upsertSyncCheckpointSafe(
          updated_at = NOW()`,
       [source, status, Math.max(0, Math.floor(batchCount)), cleanErr, JSON.stringify(meta), cleanCursor]
     );
+    if (phase4) {
+      await runWithSavepoint(
+        executor as DbClient,
+        'sync_checkpoint_phase4_cols',
+        async () => {
+          await executor.query(
+            `UPDATE sync_checkpoints
+             SET entity_type = COALESCE(NULLIF($2, ''), entity_type, 'reservations'),
+                 last_updated_at_cursor = CASE
+                   WHEN $3::boolean AND $4::timestamptz IS NOT NULL AND (last_updated_at_cursor IS NULL OR $4::timestamptz >= last_updated_at_cursor)
+                     THEN $4::timestamptz
+                   ELSE last_updated_at_cursor
+                 END,
+                 last_run_id = COALESCE(NULLIF($5, ''), last_run_id),
+                 last_page = CASE WHEN $3::boolean AND $6::int >= 0 THEN $6::int ELSE last_page END,
+                 processed_count = GREATEST(0, $7::int),
+                 inserted_count = GREATEST(0, $8::int),
+                 updated_count = GREATEST(0, $9::int),
+                 skipped_count = GREATEST(0, $10::int),
+                 error_count = GREATEST(0, $11::int)
+             WHERE source = $1`,
+            [
+              source,
+              str(phase4.entityType || 'reservations'),
+              !hasFailure,
+              (!hasFailure && phase4.lastUpdatedAtCursor) ? phase4.lastUpdatedAtCursor : null,
+              str(phase4.runId),
+              typeof phase4.lastPage === 'number' && !hasFailure ? phase4.lastPage : -1,
+              Math.max(0, Math.floor(phase4.processedCount ?? batchCount)),
+              Math.max(0, Math.floor(phase4.insertedCount ?? 0)),
+              Math.max(0, Math.floor(phase4.updatedCount ?? 0)),
+              Math.max(0, Math.floor(phase4.skippedCount ?? 0)),
+              Math.max(0, Math.floor(phase4.errorCount ?? 0))
+            ]
+          );
+        },
+        undefined
+      );
+    }
   } catch {
     // Non-fatal on minimal mock executors
   }
@@ -6262,6 +6461,29 @@ export async function releaseSyncDistributedLock(
   }
 }
 
+export async function renewSyncDistributedLockLease(
+  executor: DbExecutor,
+  lockOwner: string,
+  leaseSeconds = 300,
+  runId = ''
+): Promise<boolean> {
+  try {
+    const res = await executor.query(
+      `UPDATE sync_worker_state
+       SET lock_expires_at = NOW() + ($2::int * INTERVAL '1 second'),
+           worker_heartbeat_at = NOW(),
+           current_run_id = COALESCE(NULLIF($3::text, ''), current_run_id),
+           updated_at = NOW()
+       WHERE id = 'primary' AND is_syncing = TRUE AND locked_by = $1::text
+       RETURNING id`,
+      [lockOwner, Math.max(60, Math.round(leaseSeconds)), runId]
+    );
+    return !Array.isArray(res?.rows) || res.rows.length > 0;
+  } catch {
+    return true;
+  }
+}
+
 export async function recordWorkerSyncOutcome(
   executor: DbExecutor,
   params: {
@@ -6483,19 +6705,20 @@ export async function pullFromRentalGateDirect(
       baseOrigin = '';
     }
     const appliedRange = crmCore.resolvePullDateRange(payload || {});
-    const pageSize = 100;
-    const maxPages = Math.min(500, Math.max(1, num(payload?.maxPages, 500)));
+    const maxPages = Math.min(20000, Math.max(1, num(payload?.maxPages, 5000)));
     const retryBaseDelayMs = Math.max(0, Math.min(2000, num(payload?.retryDelayMs, 150)));
     const maxRetries = Math.max(1, Math.min(4, num(payload?.maxRetries, 3)));
 
     let syncConfigBatchSize = DEFAULT_SYNC_BATCH_SIZE;
+    let syncConfigPageSize = 100;
     let syncConfigOverlapMin = DEFAULT_SYNC_OVERLAP_MINUTES;
     let syncConfigDelayMs = 0;
+    let excludedStatusesRaw = '';
     let existingPrimaryCk: any = null;
     try {
       const [cfgRes, ckRes] = await Promise.all([
         executor.query<{ key: string; value: string }>(
-          `SELECT key, value FROM settings WHERE key IN ('sync_batch_size', 'sync_overlap_minutes', 'sync_request_delay_ms')`
+          `SELECT key, value FROM settings WHERE key IN ('sync_batch_size', 'sync_page_size', 'sync_overlap_minutes', 'sync_request_delay_ms', 'excluded_statuses')`
         ).catch(() => ({ rows: [] as Array<{ key: string; value: string }> })),
         executor.query<any>(
           `SELECT source, last_sync_at, last_successful_at, last_cursor, last_status, meta FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
@@ -6503,13 +6726,25 @@ export async function pullFromRentalGateDirect(
       ]);
       for (const r of cfgRes.rows || []) {
         if (r.key === 'sync_batch_size' && Number(r.value) > 0) syncConfigBatchSize = Number(r.value);
+        if (r.key === 'sync_page_size' && Number(r.value) >= 10) syncConfigPageSize = Number(r.value);
         if (r.key === 'sync_overlap_minutes' && Number(r.value) >= 0) syncConfigOverlapMin = Number(r.value);
         if (r.key === 'sync_request_delay_ms' && Number(r.value) >= 0) syncConfigDelayMs = Number(r.value);
+        if (r.key === 'excluded_statuses' && r.value) excludedStatusesRaw = String(r.value);
       }
       existingPrimaryCk = (ckRes.rows || []).find((c: any) => str(c.source) === 'rental_gate_direct') || ckRes.rows?.[0] || null;
     } catch {
       // Non-fatal on partial mocks
     }
+    const pageSize = Math.min(200, Math.max(10, Math.floor(num(payload?.pageSize ?? syncConfigPageSize, 100))));
+    let excludedStatuses: string[] = [];
+    if (excludedStatusesRaw) {
+      try {
+        excludedStatuses = JSON.parse(excludedStatusesRaw);
+      } catch {
+        excludedStatuses = [];
+      }
+    }
+    const excludedSet = new Set(sanitizeExcludedStatusesList(excludedStatuses));
 
     const plan = resolveSyncExecutionPlan({
       requestedMode: payload?.syncMode || payload?.mode || 'hybrid',
@@ -6538,7 +6773,28 @@ export async function pullFromRentalGateDirect(
     let streamChunkCommittedCount = 0;
     let streamChunkImportedTotal = 0;
     let streamChunkUpdatedTotal = 0;
+    let streamOrderCursor = 0;
+    let streamEnrichedCount = 0;
+    let streamUniqueCount = 0;
+    let streamActiveCount = 0;
+    let streamEffectiveCancelledCount = 0;
+    let streamEffectiveRejectedCount = 0;
+    let streamDualCancelledRejectedCount = 0;
+    let streamReassignedActiveCount = 0;
+    let streamExcludedFilteredCount = 0;
+    let streamRangeFilteredCount = 0;
+    let streamIncrementalSkippedCount = 0;
+    let streamHeuristicCancelled = false;
+    let streamHeuristicRejected = false;
+    let streamLastSafeCursor = str(existingPrimaryCk?.last_cursor);
+    let streamLastSafePage = Math.max(0, num(existingPrimaryCk?.last_page, 0));
     const streamCommittedKeys = new Set<string>();
+    const streamAllKeys = new Set<string>();
+    const streamEligibleKeys = new Set<string>();
+    const streamExpectedIds: string[] = [];
+    const streamExcludedSourceIds: string[] = [];
+    const streamChunkFailedRecords: SyncFailedRecord[] = [];
+    const streamKeyToRawSample = new Map<string, any>();
 
     const fetchWithRetry = (targetUrl: string): Promise<Response> => {
       throwIfSyncCancelled();
@@ -6584,6 +6840,207 @@ export async function pullFromRentalGateDirect(
       return fallbackPage;
     };
 
+    const isPrimaryActiveStatus = (item: any) => {
+      const code = crmCore.extractReservationStatusCode(item, false);
+      const ar = str(item?.originalStatusAr || item?.statusAr || item?.status_ar);
+      if (crmCore.isRejectedToken(code) || crmCore.isRejectedToken(ar)) return false;
+      if (crmCore.isCancelledToken(code) || crmCore.isCancelledToken(ar)) return false;
+      return crmCore.isExplicitActiveStatusToken(code) || crmCore.isExplicitActiveStatusToken(ar);
+    };
+    const isPrimaryExplicitRejected = (item: any) => {
+      const code = crmCore.extractReservationStatusCode(item, false);
+      const ar = str(item?.originalStatusAr || item?.statusAr || item?.status_ar);
+      return crmCore.isRejectedToken(code) || crmCore.isRejectedToken(ar);
+    };
+
+    // Auxiliary authoritative lookup maps populated BEFORE reservations/filter streams chunks
+    const cancelledBySrcId = new Map<string, any>();
+    const rccBySrcId = new Map<string, any>();
+    let canAuthoritativeGlobal = false;
+    let rccAuthoritativeGlobal = false;
+
+    const enrichResItem = (rawItem: any): Record<string, any> => {
+      const sid = str(crmCore.extractSourceReservationId(rawItem) || crmCore.extractReservationNumber(rawItem));
+      const cleanSid = sid.replace(/^#+/, '').trim();
+      const canRec = (sid ? cancelledBySrcId.get(sid) : null) || (cleanSid ? cancelledBySrcId.get(cleanSid) : null);
+      const rccRec = (sid ? rccBySrcId.get(sid) : null) || (cleanSid ? rccBySrcId.get(cleanSid) : null);
+      const copy: Record<string, any> = { ...rawItem };
+      const primaryActive = isPrimaryActiveStatus(rawItem);
+      const primaryRejected = isPrimaryExplicitRejected(rawItem);
+
+      if (primaryActive) {
+        copy.isSourceCancelled = false;
+        copy.isSourceRejected = false;
+      } else if (primaryRejected) {
+        copy.isSourceRejected = true;
+        copy.isSourceCancelled = false;
+      } else {
+        const canFlag = canAuthoritativeGlobal ? Boolean(canRec) : (canRec ? true : undefined);
+        const rejFlag = rccAuthoritativeGlobal ? Boolean(rccRec) : (rccRec ? true : undefined);
+        if (canFlag === true) {
+          copy.isSourceCancelled = true;
+          copy.isSourceRejected = false;
+        } else {
+          if (typeof canFlag === 'boolean') copy.isSourceCancelled = canFlag;
+          if (typeof rejFlag === 'boolean') copy.isSourceRejected = rejFlag;
+        }
+      }
+
+      if (canRec) {
+        if (canRec.reservationNumber) copy.referenceNumber = str(canRec.reservationNumber);
+        if (canRec.paid !== undefined && canRec.paid !== null) copy.paidAmount = num(canRec.paid, 0);
+        if (canRec.cancelledFromDecline !== undefined) copy.cancelledFromDecline = Boolean(canRec.cancelledFromDecline);
+        if (canRec.cancelledFromHold !== undefined) copy.cancelledFromHold = Boolean(canRec.cancelledFromHold);
+        if (canRec.penaltyAmount !== undefined && canRec.penaltyAmount !== null) copy.penaltyAmount = num(canRec.penaltyAmount, 0);
+        const reasonTitle = crmCore.sanitizeReasonText(canRec.cancellationReasonArabic || canRec.cancellationReasonEnglish);
+        const reasonNotes = crmCore.sanitizeReasonText(canRec.cancellationNotes);
+        if (reasonTitle && reasonNotes && reasonTitle !== reasonNotes) {
+          copy.cancellationReason = `${reasonTitle} — ${reasonNotes}`;
+        } else if (reasonTitle || reasonNotes) {
+          copy.cancellationReason = reasonTitle || reasonNotes;
+        }
+        const delFail = crmCore.sanitizeReasonText(canRec.deliveryFailureReasonArabic || canRec.deliveryFailureReasonEnglish);
+        if (delFail) copy.deliveryFailureReason = delFail;
+        const drvNotes = crmCore.sanitizeReasonText(canRec.driverNotes);
+        if (drvNotes) copy.driverNotes = drvNotes;
+        if (copy.refundAmount === undefined && canRec.paid !== undefined && canRec.paid !== null) {
+          copy.refundAmount = Math.max(0, Math.round((num(canRec.paid, 0) - num(canRec.penaltyAmount, 0)) * 100) / 100);
+        }
+      }
+      if (rccRec) {
+        if (rccRec.reservationNumber && !copy.referenceNumber) copy.referenceNumber = str(rccRec.reservationNumber);
+        copy.rccStatus = str(rccRec.status);
+        copy.rccReason = str(rccRec.reason);
+        if (rccRec.companyId !== undefined && rccRec.companyId !== null && !copy.companyNumber) {
+          copy.companyNumber = str(rccRec.companyId);
+        }
+        if (rccRec.targetCompanyName) {
+          copy.newCompanyName = str(rccRec.targetCompanyName);
+        }
+        if (rccRec.reservationStatusAtRequest) {
+          const translatedReq = crmCore.translateOriginalStatus(str(rccRec.reservationStatusAtRequest).toLowerCase());
+          copy.carStatusAtRequest = (translatedReq && translatedReq !== 'غير محدد') ? translatedReq : str(rccRec.reservationStatusAtRequest);
+        }
+        const rccDetails = crmCore.sanitizeReasonText(rccRec.details);
+        const fallbackReasonAr = str(rccRec.reason).toUpperCase() === 'TIME_OUT'
+          ? 'انتهاء مهلة التأكيد (TIME_OUT)'
+          : (str(rccRec.reason).toUpperCase() === 'REJECTED_BY_COMPANY' ? 'رفض من الشركة' : '');
+        if (rccDetails || fallbackReasonAr) {
+          copy.rejectionReason = rccDetails || fallbackReasonAr;
+        }
+        if (rccRec.clientRefundAmount !== undefined && rccRec.clientRefundAmount !== null) {
+          copy.refundAmount = num(rccRec.clientRefundAmount, 0);
+        }
+        if (rccRec.paidAmount !== undefined && rccRec.paidAmount !== null && num(rccRec.paidAmount, 0) > 0 && !copy.paidAmount) {
+          copy.paidAmount = num(rccRec.paidAmount, 0);
+        }
+        const rejActorId = str(rccRec.confirmedByUserId ?? rccRec.rejectedByUserId ?? '');
+        const rejActorName = str(rccRec.confirmedByUserName ?? rccRec.rejectedByUserName ?? '');
+        const rejActorAt = str(rccRec.confirmedAt ?? rccRec.createdAt ?? '');
+        if (rejActorId) copy.rejectedById = rejActorId;
+        if (rejActorName) copy.rejectedByName = rejActorName;
+        if (rejActorAt) copy.rejectedAt = rejActorAt;
+      }
+      return copy;
+    };
+
+    const prepareReservationChunkForIngest = async (rawSlice: any[], orderStart: number) => {
+      const enriched = rawSlice.map(enrichResItem);
+      const deduped = crmCore.dedupeReservationsByNumber(enriched).map((item: any, idx: number) => ({
+        ...item,
+        __sourceOrder: orderStart + idx + 1
+      }));
+      const existingCheckNums = deduped
+        .filter((item: any) => !item.isSourceCancelled && !item.isSourceRejected && excludedSet.has(crmCore.extractReservationStatusCode(item, false)))
+        .map((item: any) => str(extractSyncReservationNumber(item)))
+        .filter(Boolean);
+      let existingNumsSet = new Set<string>();
+      if (existingCheckNums.length > 0) {
+        const existRows = await executor.query<{ reservation_number: string }>(
+          `SELECT reservation_number FROM reservations WHERE reservation_number = ANY($1::text[])`,
+          [existingCheckNums]
+        ).catch(() => ({ rows: [] }));
+        existingNumsSet = new Set((existRows.rows || []).map((r: any) => str(r.reservation_number)).filter(Boolean));
+      }
+      const chunkExcludedIds: string[] = [];
+      const afterExcluded = deduped.filter((item: any) => {
+        if (item.isSourceCancelled || item.isSourceRejected) return true;
+        const code = crmCore.extractReservationStatusCode(item, false);
+        if (!excludedSet.has(code)) return true;
+        const numKey = str(extractSyncReservationNumber(item));
+        if (existingNumsSet.has(numKey)) return true;
+        const exId = str(crmCore.extractSourceReservationId(item) || numKey);
+        if (exId) chunkExcludedIds.push(exId);
+        return false;
+      });
+      const excludedCount = deduped.length - afterExcluded.length;
+
+      const filtered = appliedRange?.hasCustomRange
+        ? crmCore.filterSourceReservationsByPullRange(afterExcluded, appliedRange)
+        : afterExcluded;
+      const rangeCount = afterExcluded.length - filtered.length;
+
+      let readyToCommit = filtered;
+      let skippedUnchangedCount = 0;
+      const chunkIncrementalActive =
+        !appliedRange?.hasCustomRange &&
+        !payload?.resumeRun &&
+        (payload?.syncMode === 'incremental' ||
+          (plan.mode === 'incremental' && filtered.some((it: any) => extractSourceUpdatedTimestampMs(it) !== null)));
+
+      if (chunkIncrementalActive && plan.sinceMs && filtered.length > 0) {
+        const incCheckNums = filtered.map((it: any) => str(extractSyncReservationNumber(it))).filter(Boolean);
+        const incCheckSrcs = filtered.map((it: any) => str(crmCore.extractSourceReservationId(it))).filter(Boolean);
+        const existingByKey = new Map<string, { statusCode?: string; internalStatus?: string }>();
+        if (incCheckNums.length > 0 || incCheckSrcs.length > 0) {
+          const dbExistingRows = await executor.query<{
+            reservation_number: string;
+            source_reservation_id: string;
+            original_status_code: string;
+            internal_status: string;
+          }>(
+            `SELECT reservation_number, source_reservation_id, original_status_code, internal_status
+             FROM reservations
+             WHERE reservation_number = ANY($1::text[])
+                OR source_reservation_id = ANY($2::text[])`,
+            [incCheckNums, incCheckSrcs]
+          ).catch(() => ({ rows: [] as any[] }));
+          for (const r of dbExistingRows.rows || []) {
+            const info = { statusCode: str(r.original_status_code), internalStatus: str(r.internal_status) };
+            if (r.reservation_number) {
+              existingByKey.set(str(r.reservation_number), info);
+              existingByKey.set(str(r.reservation_number).replace(/^#+/, '').trim(), info);
+            }
+            if (r.source_reservation_id) {
+              existingByKey.set(str(r.source_reservation_id), info);
+              existingByKey.set(str(r.source_reservation_id).replace(/^#+/, '').trim(), info);
+            }
+          }
+        }
+        const incFiltered = filterIncrementalRows(filtered, {
+          mode: 'incremental',
+          sinceMs: plan.sinceMs,
+          existingByKey,
+          extractKey: (row) => str(crmCore.extractSourceReservationId(row) || extractSyncReservationNumber(row)).replace(/^#+/, '').trim(),
+          extractStatusCode: (row) => str(crmCore.extractReservationStatusCode(row, false))
+        });
+        readyToCommit = incFiltered.changedRows;
+        skippedUnchangedCount = incFiltered.skippedUnchangedCount;
+      }
+
+      return {
+        enrichedCount: enriched.length,
+        deduped,
+        filtered,
+        readyToCommit,
+        excludedCount,
+        chunkExcludedIds,
+        rangeCount,
+        skippedUnchangedCount,
+        chunkIncrementalActive
+      };
+    };
+
     const fetchPaged = async (endpoint: string, optional = false) => {
       const items: any[] = [];
       const seenKeys = new Set<string>();
@@ -6618,6 +7075,9 @@ export async function pullFromRentalGateDirect(
 
       for (let step = 0; step < maxPages; step++) {
         throwIfSyncCancelled();
+        if (step > 0 && step % 10 === 0) {
+          await renewSyncDistributedLockLease(executor, lockOwner, 300, runId).catch(() => undefined);
+        }
         if (step > 0 && plan.requestDelayMs > 0) {
           await new Promise((r) => setTimeout(r, plan.requestDelayMs));
           throwIfSyncCancelled();
@@ -6658,12 +7118,13 @@ export async function pullFromRentalGateDirect(
           if (activeSyncRunState?.runId === runId && activeSyncRunState.authError && !activeSyncRunState.cancelRequested) {
             throw activeSyncRunState.authError;
           }
-          if (netErr?.isSyncCancelled) throw netErr;
+          if (netErr?.isSyncCancelled || netErr?.isSyncPaused) throw netErr;
           errorMsg = String(netErr?.message || 'NETWORK_ERROR').slice(0, 200);
           if (optional) {
             complete = false;
             return {
               items,
+              totalFetchedCount: totalFetchedStreamCount,
               pages,
               ok: false,
               complete: false,
@@ -6691,6 +7152,7 @@ export async function pullFromRentalGateDirect(
             complete = false;
             return {
               items,
+              totalFetchedCount: totalFetchedStreamCount,
               pages,
               ok: false,
               complete: false,
@@ -6702,19 +7164,41 @@ export async function pullFromRentalGateDirect(
           }
           throw buildRgHttpError(resp.status, errBody.slice(0, 200), endpoint);
         }
-        const json: any = await resp.json();
+        let json: any;
+        try {
+          json = await parseRgJsonResponseSafe(resp, endpoint);
+        } catch (parseErr: any) {
+          errorMsg = String(parseErr?.message || 'RG_API_INVALID_JSON').slice(0, 200);
+          if (optional) {
+            complete = false;
+            return {
+              items,
+              totalFetchedCount: totalFetchedStreamCount,
+              pages,
+              ok: false,
+              complete: false,
+              error: errorMsg,
+              reportedTotalElements: latestReportedTotalElements,
+              duplicateRowsSkipped,
+              nonProbeDuplicatesSkipped
+            };
+          }
+          throw parseErr;
+        }
         if (json && typeof json === 'object' && !Array.isArray(json) && json.success === false && !json.data && !json.content && !json.items) {
           errorMsg = str(json.message || json.error || 'RG_API_ERROR');
           if (optional) {
             complete = false;
             return {
               items,
+              totalFetchedCount: totalFetchedStreamCount,
               pages,
               ok: false,
               complete: false,
               error: errorMsg,
               reportedTotalElements: latestReportedTotalElements,
-              duplicateRowsSkipped
+              duplicateRowsSkipped,
+              nonProbeDuplicatesSkipped
             };
           }
           throw new Error(errorMsg || 'RG_API_ERROR: رفضت واجهة Rental Gate الطلب.');
@@ -6747,6 +7231,14 @@ export async function pullFromRentalGateDirect(
               continue;
             }
             seenKeys.add(rowKey);
+          }
+          if (isMainBookingsEp) {
+            for (const cand of [srcId, resNum, str(row?.id), str(row?.reservation?.id)]) {
+              if (cand) {
+                streamAllKeys.add(cand);
+                streamAllKeys.add(cand.replace(/^#+/, '').trim());
+              }
+            }
           }
           items.push(row);
           if (isMainBookingsEp) pendingStreamChunk.push(row);
@@ -6838,6 +7330,48 @@ export async function pullFromRentalGateDirect(
           pendingStreamChunk.length >= plan.batchSize;
         if (canStreamFlush) {
           const toCommit = pendingStreamChunk.splice(0, pendingStreamChunk.length);
+          const preparedChunk = await prepareReservationChunkForIngest(toCommit, streamOrderCursor);
+          streamOrderCursor += preparedChunk.deduped.length;
+          streamEnrichedCount += preparedChunk.enrichedCount;
+          streamUniqueCount += preparedChunk.deduped.length;
+          streamExcludedFilteredCount += preparedChunk.excludedCount;
+          streamRangeFilteredCount += preparedChunk.rangeCount;
+          streamIncrementalSkippedCount += preparedChunk.skippedUnchangedCount;
+          for (const exId of preparedChunk.chunkExcludedIds) {
+            if (streamExcludedSourceIds.length < 200) streamExcludedSourceIds.push(exId);
+          }
+          for (const it of preparedChunk.deduped) {
+            const lc = crmCore.classifyReservationLifecycle(it);
+            if (lc === 'active') streamActiveCount++;
+            else if (lc === 'cancelled') streamEffectiveCancelledCount++;
+            else if (lc === 'rejected') streamEffectiveRejectedCount++;
+            if (crmCore.isCancelledStatus(it) || String(crmCore.extractReservationStatusCode(it, true) || '').includes('cancel')) {
+              streamHeuristicCancelled = true;
+            }
+            if (crmCore.isRejectedStatus(it) || String(crmCore.extractReservationStatusCode(it, true) || '').includes('declin') || String(crmCore.extractReservationStatusCode(it, true) || '').includes('reject')) {
+              streamHeuristicRejected = true;
+            }
+            const sid = str(crmCore.extractSourceReservationId(it) || crmCore.extractReservationNumber(it)).replace(/^#+/, '').trim();
+            if (((sid && cancelledBySrcId.has(sid)) || it.isSourceCancelled === true) && ((sid && rccBySrcId.has(sid)) || (it.rccStatus && str(it.rccStatus).toUpperCase() === 'CLIENT_CANCELLED'))) {
+              streamDualCancelledRejectedCount++;
+            }
+            if (isPrimaryActiveStatus(it) && Boolean((sid && rccBySrcId.has(sid)) || it.rccStatus)) {
+              streamReassignedActiveCount++;
+            }
+          }
+          for (const it of preparedChunk.readyToCommit) {
+            const ek = str(crmCore.extractSourceReservationId(it) || crmCore.extractReservationNumber(it));
+            if (ek) {
+              if (streamExpectedIds.length < 100000) streamExpectedIds.push(ek);
+              if (crmCore.classifyReservationLifecycle(it) === 'active') {
+                streamEligibleKeys.add(ek);
+              }
+              if (streamKeyToRawSample.size < 2000) {
+                streamKeyToRawSample.set(ek.replace(/^#+/, '').trim(), it);
+              }
+            }
+          }
+
           const nextBatchNo = (activeSyncRunState?.runId === runId ? activeSyncRunState.batchNumber : streamChunkCommittedCount) + 1;
           const chunkCursor = JSON.stringify({
             endpoint,
@@ -6855,26 +7389,38 @@ export async function pullFromRentalGateDirect(
             source: 'rental_gate_direct',
             actor,
             isIncrementalChunk: true,
-            syncMode: plan.mode,
+            syncMode: preparedChunk.chunkIncrementalActive ? 'incremental' : plan.mode,
             batchSize: plan.batchSize,
             batchNumber: nextBatchNo,
             cursor: chunkCursor,
             pagesFetched: pages,
-            reservations: toCommit,
+            entityType: 'reservations',
+            lastPage: pageParam,
+            runId,
+            skippedCount: preparedChunk.skippedUnchangedCount,
+            reservations: preparedChunk.readyToCommit,
             extensions: []
           });
           streamChunkCommittedCount++;
           streamChunkImportedTotal += num(chunkOut.importedCount, 0);
           streamChunkUpdatedTotal += num(chunkOut.updatedCount, 0);
+          if (Array.isArray(chunkOut.failedRecords) && chunkOut.failedRecords.length > 0) {
+            for (const fr of chunkOut.failedRecords) {
+              if (streamChunkFailedRecords.length < 200) streamChunkFailedRecords.push(fr);
+            }
+          } else {
+            streamLastSafeCursor = chunkCursor;
+            streamLastSafePage = pageParam;
+          }
           for (const rec of chunkOut.changedReservations || []) {
             const rk = str(rec?.sourceReservationId || rec?.reservationNumber);
             if (rk) streamCommittedKeys.add(rk.replace(/^#+/, '').trim());
           }
-          // Release already-committed items from the in-memory `items` array so large imports don't bloat memory
-          if (items.length > toCommit.length) {
-            items.splice(0, items.length - pendingStreamChunk.length);
-          } else {
-            items.length = 0;
+          await renewSyncDistributedLockLease(executor, lockOwner, 300, runId).catch(() => undefined);
+          // Release already-committed items from the in-memory `items` array so large imports (100k+) stay memory-bounded
+          items.length = 0;
+          if (pendingStreamChunk.length > 0) {
+            items.push(...pendingStreamChunk);
           }
           if (activeSyncRunState?.runId === runId) {
             activeSyncRunState.batchNumber = nextBatchNo;
@@ -6882,7 +7428,10 @@ export async function pullFromRentalGateDirect(
             activeSyncRunState.updatedCount = streamChunkUpdatedTotal;
             activeSyncRunState.savedCount = streamChunkImportedTotal + streamChunkUpdatedTotal;
             activeSyncRunState.processedCount = streamChunkImportedTotal + streamChunkUpdatedTotal;
-            activeSyncRunState.lastCursor = chunkCursor;
+            activeSyncRunState.skippedCount = streamIncrementalSkippedCount + streamExcludedFilteredCount;
+            if (chunkOut.failedRecords.length === 0) {
+              activeSyncRunState.lastCursor = chunkCursor;
+            }
           }
         }
 
@@ -6939,12 +7488,47 @@ export async function pullFromRentalGateDirect(
       activeSyncRunState.phase = 'fetching_bookings';
     }
     const apiFetchStartedMs = Date.now();
-    const [resPaged, extPaged, canPaged, rccPaged] = await Promise.all([
-      fetchPaged('reservations/filter', false),
+    // Phase 6 ordering: fetch authoritative auxiliary lists FIRST so streamed chunks are accurately enriched!
+    const [extPaged, canPaged, rccPaged] = await Promise.all([
       fetchPaged('reservation-extends/filter', true),
       fetchPaged('admin/cancelled-reservations', true),
       fetchPaged('reservation-company-changes/admin/filter', true)
     ]);
+
+    const extractLinkSrcId = (row: any) =>
+      str(
+        row?.reservationId ??
+        row?.reservation_id ??
+        row?.sourceReservationId ??
+        row?.source_reservation_id ??
+        row?.reservation?.reservationId ??
+        row?.reservation?.id ??
+        row?.id
+      );
+
+    if (canPaged.items.length > 0) {
+      for (const cRow of canPaged.items) {
+        const sid = extractLinkSrcId(cRow);
+        if (sid && !cancelledBySrcId.has(sid)) {
+          cancelledBySrcId.set(sid, cRow);
+        }
+      }
+    }
+
+    if (rccPaged.items.length > 0) {
+      for (const rRow of rccPaged.items) {
+        const sid = extractLinkSrcId(rRow);
+        if (!sid) continue;
+        const prev = rccBySrcId.get(sid);
+        if (!prev || num(rRow?.id, 0) >= num(prev?.id, 0)) {
+          rccBySrcId.set(sid, rRow);
+        }
+      }
+    }
+    canAuthoritativeGlobal = canPaged.ok && cancelledBySrcId.size > 0;
+    rccAuthoritativeGlobal = rccPaged.ok && rccBySrcId.size > 0;
+
+    const resPaged = await fetchPaged('reservations/filter', false);
 
     const incompleteEndpoints: string[] = [];
     for (const [epName, epRes] of [
@@ -6958,40 +7542,7 @@ export async function pullFromRentalGateDirect(
       }
     }
 
-    const extractLinkSrcId = (row: any) =>
-      str(
-        row?.reservationId ??
-        row?.reservation_id ??
-        row?.sourceReservationId ??
-        row?.source_reservation_id ??
-        row?.reservation?.reservationId ??
-        row?.reservation?.id ??
-        row?.id
-      );
-
-    const cancelledBySrcId = new Map<string, any>();
-    if (canPaged.items.length > 0) {
-      for (const cRow of canPaged.items) {
-        const sid = extractLinkSrcId(cRow);
-        if (sid && !cancelledBySrcId.has(sid)) {
-          cancelledBySrcId.set(sid, cRow);
-        }
-      }
-    }
-
-    const rccBySrcId = new Map<string, any>();
-    if (rccPaged.items.length > 0) {
-      for (const rRow of rccPaged.items) {
-        const sid = extractLinkSrcId(rRow);
-        if (!sid) continue;
-        const prev = rccBySrcId.get(sid);
-        if (!prev || num(rRow?.id, 0) >= num(prev?.id, 0)) {
-          rccBySrcId.set(sid, rRow);
-        }
-      }
-    }
-
-    const presentSrcIds = new Set<string>(streamCommittedKeys);
+    const presentSrcIds = new Set<string>([...streamCommittedKeys, ...streamAllKeys]);
     for (const it of resPaged.items) {
       const s1 = str(crmCore.extractSourceReservationId(it));
       const s2 = str(crmCore.extractReservationNumber(it)).replace(/^#+/, '').trim();
@@ -7021,7 +7572,7 @@ export async function pullFromRentalGateDirect(
           throw authErr;
         }
         if (!resp.ok) return null;
-        const rawJson: any = await resp.json().catch(() => null);
+        const rawJson: any = await parseRgJsonResponseSafe(resp, `reservations/${sid}`).catch(() => null);
         if (!rawJson || typeof rawJson !== 'object') return null;
         const inner =
           (rawJson.data?.reservation && typeof rawJson.data.reservation === 'object' && !Array.isArray(rawJson.data.reservation) ? rawJson.data.reservation : null) ||
@@ -7094,244 +7645,58 @@ export async function pullFromRentalGateDirect(
       }
     }
 
-    const resHasHeuristicCancelled = resPaged.items.some((it: any) =>
+    const resHasHeuristicCancelled = streamHeuristicCancelled || resPaged.items.some((it: any) =>
       crmCore.isCancelledStatus(it) || String(crmCore.extractReservationStatusCode(it, true) || '').includes('cancel')
     );
-    const resHasHeuristicRejected = resPaged.items.some((it: any) =>
+    const resHasHeuristicRejected = streamHeuristicRejected || resPaged.items.some((it: any) =>
       crmCore.isRejectedStatus(it) || String(crmCore.extractReservationStatusCode(it, true) || '').includes('declin') || String(crmCore.extractReservationStatusCode(it, true) || '').includes('reject')
     );
     const canAuthoritative = canPaged.ok && (cancelledBySrcId.size > 0 || !resHasHeuristicCancelled);
     const rccAuthoritative = rccPaged.ok && (rccBySrcId.size > 0 || !resHasHeuristicRejected);
+    canAuthoritativeGlobal = canAuthoritative;
+    rccAuthoritativeGlobal = rccAuthoritative;
 
-    const isPrimaryActiveStatus = (item: any) => {
-      const code = crmCore.extractReservationStatusCode(item, false);
-      const ar = str(item?.originalStatusAr || item?.statusAr || item?.status_ar);
-      if (crmCore.isRejectedToken(code) || crmCore.isRejectedToken(ar)) return false;
-      if (crmCore.isCancelledToken(code) || crmCore.isCancelledToken(ar)) return false;
-      return crmCore.isExplicitActiveStatusToken(code) || crmCore.isExplicitActiveStatusToken(ar);
-    };
-    const isPrimaryExplicitRejected = (item: any) => {
-      const code = crmCore.extractReservationStatusCode(item, false);
-      const ar = str(item?.originalStatusAr || item?.statusAr || item?.status_ar);
-      return crmCore.isRejectedToken(code) || crmCore.isRejectedToken(ar);
-    };
-
-    const enrichResItem = (rawItem: any): Record<string, any> => {
-      const sid = str(crmCore.extractSourceReservationId(rawItem) || crmCore.extractReservationNumber(rawItem));
-      const cleanSid = sid.replace(/^#+/, '').trim();
-      const canRec = (sid ? cancelledBySrcId.get(sid) : null) || (cleanSid ? cancelledBySrcId.get(cleanSid) : null);
-      const rccRec = (sid ? rccBySrcId.get(sid) : null) || (cleanSid ? rccBySrcId.get(cleanSid) : null);
-      const copy: Record<string, any> = { ...rawItem };
-      const primaryActive = isPrimaryActiveStatus(rawItem);
-      const primaryRejected = isPrimaryExplicitRejected(rawItem);
-
-      if (primaryActive) {
-        copy.isSourceCancelled = false;
-        copy.isSourceRejected = false;
-      } else if (primaryRejected) {
-        copy.isSourceRejected = true;
-        copy.isSourceCancelled = false;
-      } else {
-        const canFlag = canAuthoritative ? Boolean(canRec) : (canRec ? true : undefined);
-        const rejFlag = rccAuthoritative ? Boolean(rccRec) : (rccRec ? true : undefined);
-        if (canFlag === true) {
-          copy.isSourceCancelled = true;
-          copy.isSourceRejected = false;
-        } else {
-          if (typeof canFlag === 'boolean') copy.isSourceCancelled = canFlag;
-          if (typeof rejFlag === 'boolean') copy.isSourceRejected = rejFlag;
-        }
-      }
-
-      if (canRec) {
-        if (canRec.reservationNumber) copy.referenceNumber = str(canRec.reservationNumber);
-        if (canRec.paid !== undefined && canRec.paid !== null) copy.paidAmount = num(canRec.paid, 0);
-        if (canRec.cancelledFromDecline !== undefined) copy.cancelledFromDecline = Boolean(canRec.cancelledFromDecline);
-        if (canRec.cancelledFromHold !== undefined) copy.cancelledFromHold = Boolean(canRec.cancelledFromHold);
-        if (canRec.penaltyAmount !== undefined && canRec.penaltyAmount !== null) copy.penaltyAmount = num(canRec.penaltyAmount, 0);
-        const reasonTitle = crmCore.sanitizeReasonText(canRec.cancellationReasonArabic || canRec.cancellationReasonEnglish);
-        const reasonNotes = crmCore.sanitizeReasonText(canRec.cancellationNotes);
-        if (reasonTitle && reasonNotes && reasonTitle !== reasonNotes) {
-          copy.cancellationReason = `${reasonTitle} — ${reasonNotes}`;
-        } else if (reasonTitle || reasonNotes) {
-          copy.cancellationReason = reasonTitle || reasonNotes;
-        }
-        const delFail = crmCore.sanitizeReasonText(canRec.deliveryFailureReasonArabic || canRec.deliveryFailureReasonEnglish);
-        if (delFail) copy.deliveryFailureReason = delFail;
-        const drvNotes = crmCore.sanitizeReasonText(canRec.driverNotes);
-        if (drvNotes) copy.driverNotes = drvNotes;
-        if (copy.refundAmount === undefined && canRec.paid !== undefined && canRec.paid !== null) {
-          copy.refundAmount = Math.max(0, Math.round((num(canRec.paid, 0) - num(canRec.penaltyAmount, 0)) * 100) / 100);
-        }
-      }
-      if (rccRec) {
-        if (rccRec.reservationNumber && !copy.referenceNumber) copy.referenceNumber = str(rccRec.reservationNumber);
-        copy.rccStatus = str(rccRec.status);
-        copy.rccReason = str(rccRec.reason);
-        if (rccRec.companyId !== undefined && rccRec.companyId !== null && !copy.companyNumber) {
-          copy.companyNumber = str(rccRec.companyId);
-        }
-        if (rccRec.targetCompanyName) {
-          copy.newCompanyName = str(rccRec.targetCompanyName);
-        }
-        if (rccRec.reservationStatusAtRequest) {
-          const translatedReq = crmCore.translateOriginalStatus(str(rccRec.reservationStatusAtRequest).toLowerCase());
-          copy.carStatusAtRequest = (translatedReq && translatedReq !== 'غير محدد') ? translatedReq : str(rccRec.reservationStatusAtRequest);
-        }
-        const rccDetails = crmCore.sanitizeReasonText(rccRec.details);
-        const fallbackReasonAr = str(rccRec.reason).toUpperCase() === 'TIME_OUT'
-          ? 'انتهاء مهلة التأكيد (TIME_OUT)'
-          : (str(rccRec.reason).toUpperCase() === 'REJECTED_BY_COMPANY' ? 'رفض من الشركة' : '');
-        if (rccDetails || fallbackReasonAr) {
-          copy.rejectionReason = rccDetails || fallbackReasonAr;
-        }
-        if (rccRec.clientRefundAmount !== undefined && rccRec.clientRefundAmount !== null) {
-          copy.refundAmount = num(rccRec.clientRefundAmount, 0);
-        }
-        if (rccRec.paidAmount !== undefined && rccRec.paidAmount !== null && num(rccRec.paidAmount, 0) > 0 && !copy.paidAmount) {
-          copy.paidAmount = num(rccRec.paidAmount, 0);
-        }
-        const rejActorId = str(rccRec.confirmedByUserId ?? rccRec.rejectedByUserId ?? '');
-        const rejActorName = str(rccRec.confirmedByUserName ?? rccRec.rejectedByUserName ?? '');
-        const rejActorAt = str(rccRec.confirmedAt ?? rccRec.createdAt ?? '');
-        if (rejActorId) copy.rejectedById = rejActorId;
-        if (rejActorName) copy.rejectedByName = rejActorName;
-        if (rejActorAt) copy.rejectedAt = rejActorAt;
-      }
-      return copy;
-    };
-
-    const enrichedResItems = resPaged.items.map(enrichResItem);
-
-    const settingsRes = await executor.query<{ value: string }>(
-      `SELECT value FROM settings WHERE key = 'excluded_statuses' LIMIT 1`
-    );
-    let excludedStatuses: string[] = [];
-    if (settingsRes.rows[0]?.value) {
-      try {
-        excludedStatuses = JSON.parse(settingsRes.rows[0].value);
-      } catch {
-        excludedStatuses = [];
-      }
-    }
-    const excludedSet = new Set(sanitizeExcludedStatusesList(excludedStatuses));
-
-    const dedupedAllRes = crmCore.dedupeReservationsByNumber(enrichedResItems).map((item: any, idx: number) => ({
-      ...item,
-      __sourceOrder: idx + 1
-    }));
-    const existingCheckNums = dedupedAllRes
-      .filter((item: any) => !item.isSourceCancelled && !item.isSourceRejected && excludedSet.has(crmCore.extractReservationStatusCode(item, false)))
-      .map((item: any) => str(extractSyncReservationNumber(item)))
-      .filter(Boolean);
-    let existingNumsSet = new Set<string>();
-    if (existingCheckNums.length > 0) {
-      const existRows = await executor.query<{ reservation_number: string }>(
-        `SELECT reservation_number FROM reservations WHERE reservation_number = ANY($1::text[])`,
-        [existingCheckNums]
-      ).catch(() => ({ rows: [] }));
-      existingNumsSet = new Set((existRows.rows || []).map((r: any) => str(r.reservation_number)).filter(Boolean));
-    }
-    const excludedSourceIds: string[] = [];
-    const afterExcludedRes = dedupedAllRes.filter((item: any) => {
-      if (item.isSourceCancelled || item.isSourceRejected) return true;
-      const code = crmCore.extractReservationStatusCode(item, false);
-      if (!excludedSet.has(code)) return true;
-      const numKey = str(extractSyncReservationNumber(item));
-      if (existingNumsSet.has(numKey)) return true;
-      const exId = str(crmCore.extractSourceReservationId(item) || numKey);
-      if (exId) excludedSourceIds.push(exId);
-      return false;
-    });
-    const excludedFilteredCount = dedupedAllRes.length - afterExcludedRes.length;
-
-    const filteredRes = appliedRange?.hasCustomRange
-      ? crmCore.filterSourceReservationsByPullRange(afterExcludedRes, appliedRange)
-      : afterExcludedRes;
-    const rangeFilteredCount = afterExcludedRes.length - filteredRes.length;
-
-    let finalCommitRes = filteredRes;
-    let incrementalSkippedCount = 0;
-    const effectiveIncrementalActive =
-      !appliedRange?.hasCustomRange &&
-      !payload?.resumeRun &&
-      streamChunkCommittedCount === 0 &&
-      (payload?.syncMode === 'incremental' ||
-        (plan.mode === 'incremental' && filteredRes.some((it: any) => extractSourceUpdatedTimestampMs(it) !== null)));
-
-    if (effectiveIncrementalActive && plan.sinceMs && filteredRes.length > 0) {
-      const incCheckNums = filteredRes
-        .map((it: any) => str(extractSyncReservationNumber(it)))
-        .filter(Boolean);
-      const incCheckSrcs = filteredRes
-        .map((it: any) => str(crmCore.extractSourceReservationId(it)))
-        .filter(Boolean);
-      const existingByKey = new Map<string, { statusCode?: string; internalStatus?: string }>();
-      if (incCheckNums.length > 0 || incCheckSrcs.length > 0) {
-        const dbExistingRows = await executor.query<{
-          reservation_number: string;
-          source_reservation_id: string;
-          original_status_code: string;
-          internal_status: string;
-        }>(
-          `SELECT reservation_number, source_reservation_id, original_status_code, internal_status
-           FROM reservations
-           WHERE reservation_number = ANY($1::text[])
-              OR source_reservation_id = ANY($2::text[])`,
-          [incCheckNums, incCheckSrcs]
-        ).catch(() => ({ rows: [] as any[] }));
-        for (const r of dbExistingRows.rows || []) {
-          const info = { statusCode: str(r.original_status_code), internalStatus: str(r.internal_status) };
-          if (r.reservation_number) {
-            existingByKey.set(str(r.reservation_number), info);
-            existingByKey.set(str(r.reservation_number).replace(/^#+/, '').trim(), info);
-          }
-          if (r.source_reservation_id) {
-            existingByKey.set(str(r.source_reservation_id), info);
-            existingByKey.set(str(r.source_reservation_id).replace(/^#+/, '').trim(), info);
-          }
-        }
-      }
-      const incFiltered = filterIncrementalRows(filteredRes, {
-        mode: 'incremental',
-        sinceMs: plan.sinceMs,
-        existingByKey,
-        extractKey: (row) => str(crmCore.extractSourceReservationId(row) || extractSyncReservationNumber(row)).replace(/^#+/, '').trim(),
-        extractStatusCode: (row) => str(crmCore.extractReservationStatusCode(row, false))
-      });
-      finalCommitRes = incFiltered.changedRows;
-      incrementalSkippedCount = incFiltered.skippedUnchangedCount;
-    }
+    const remainingPrepared = await prepareReservationChunkForIngest(resPaged.items, streamOrderCursor);
+    const finalCommitRes = remainingPrepared.readyToCommit;
+    const incrementalSkippedCount = streamIncrementalSkippedCount + remainingPrepared.skippedUnchangedCount;
+    const effectiveIncrementalActive = remainingPrepared.chunkIncrementalActive || (streamChunkCommittedCount > 0 && plan.mode === 'incremental');
+    const excludedFilteredCount = streamExcludedFilteredCount + remainingPrepared.excludedCount;
+    const excludedSourceIds = Array.from(new Set([...streamExcludedSourceIds, ...remainingPrepared.chunkExcludedIds])).slice(0, 200);
+    const rangeFilteredCount = streamRangeFilteredCount + remainingPrepared.rangeCount;
 
     const dedupedExt = crmCore.dedupeExtensionsByNumber(extPaged.items);
 
-    const activeOrOtherCount = dedupedAllRes.filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'active').length;
-    const effectiveCancelledCount = dedupedAllRes.filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'cancelled').length;
-    const effectiveRejectedCount = dedupedAllRes.filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'rejected').length;
+    const activeOrOtherCount = streamActiveCount + remainingPrepared.deduped.filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'active').length;
+    const effectiveCancelledCount = streamEffectiveCancelledCount + remainingPrepared.deduped.filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'cancelled').length;
+    const effectiveRejectedCount = streamEffectiveRejectedCount + remainingPrepared.deduped.filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'rejected').length;
     const cancelledListCount = canAuthoritative
       ? cancelledBySrcId.size
       : effectiveCancelledCount;
     const rejectedListCount = rccAuthoritative
       ? rccBySrcId.size
       : effectiveRejectedCount;
-    const dualCancelledRejectedCount = dedupedAllRes.filter((item: any) => {
+    const dualCancelledRejectedCount = streamDualCancelledRejectedCount + remainingPrepared.deduped.filter((item: any) => {
       const sid = str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item)).replace(/^#+/, '').trim();
       return Boolean(
         ((sid && cancelledBySrcId.has(sid)) || item.isSourceCancelled === true) &&
         ((sid && rccBySrcId.has(sid)) || (item.rccStatus && str(item.rccStatus).toUpperCase() === 'CLIENT_CANCELLED'))
       );
     }).length;
-    const reassignedActiveCount = dedupedAllRes.filter((item: any) => {
+    const reassignedActiveCount = streamReassignedActiveCount + remainingPrepared.deduped.filter((item: any) => {
       const sid = str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item)).replace(/^#+/, '').trim();
       return isPrimaryActiveStatus(item) && Boolean((sid && rccBySrcId.has(sid)) || item.rccStatus);
     }).length;
+    const uniqueSourceTotal = streamUniqueCount + remainingPrepared.deduped.length;
     const grossAcrossThreeLists = activeOrOtherCount + cancelledListCount + rejectedListCount;
-    const filteredEligibleSourceIds = finalCommitRes
+    const remainingEligibleSourceIds = finalCommitRes
       .filter((item: any) => crmCore.classifyReservationLifecycle(item) === 'active')
       .map((item: any) => str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item)))
       .filter(Boolean);
+    const filteredEligibleSourceIds = streamChunkCommittedCount > 0
+      ? Array.from(new Set([...streamEligibleKeys, ...remainingEligibleSourceIds]))
+      : remainingEligibleSourceIds;
     const sourceBreakdown: SyncSourceBreakdown = {
-      uniqueSourceTotal: dedupedAllRes.length,
+      uniqueSourceTotal,
       activeOrOtherCount,
       cancelledListCount,
       rejectedListCount,
@@ -7341,20 +7706,20 @@ export async function pullFromRentalGateDirect(
       grossAcrossThreeLists,
       dualCancelledRejectedCount,
       reassignedActiveCount,
-      overlapCount: Math.max(0, grossAcrossThreeLists - dedupedAllRes.length),
+      overlapCount: Math.max(0, grossAcrossThreeLists - uniqueSourceTotal),
       excludedFilteredCount,
       rangeFilteredCount,
       extensionsTotalCount: dedupedExt.length
     };
 
-    const dedupeCollapsedCount = Math.max(0, enrichedResItems.length - dedupedAllRes.length);
-    const totalFetchedAll = Math.max(dedupedAllRes.length, num((resPaged as any).totalFetchedCount, resPaged.items.length));
+    const dedupeCollapsedCount = Math.max(0, (streamEnrichedCount + remainingPrepared.enrichedCount) - uniqueSourceTotal);
+    const totalFetchedAll = Math.max(uniqueSourceTotal, num((resPaged as any).totalFetchedCount, resPaged.items.length));
     const totalInSource = effectiveIncrementalActive
-      ? finalCommitRes.length + backfillFailedIds.length
+      ? (streamExpectedIds.length + finalCommitRes.length + backfillFailedIds.length)
       : Math.max(totalFetchedAll + backfillFailedIds.length, num(resPaged.reportedTotalElements, 0));
-    const expectedSourceIds = finalCommitRes
-      .map((item: any) => str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item)))
-      .filter(Boolean);
+    const expectedSourceIds = streamChunkCommittedCount > 0
+      ? Array.from(new Set([...streamExpectedIds, ...finalCommitRes.map((item: any) => str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item))).filter(Boolean)]))
+      : finalCommitRes.map((item: any) => str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item))).filter(Boolean);
 
     throwIfSyncCancelled();
     const apiResponseMs = Math.max(1, Date.now() - apiFetchStartedMs);
@@ -7370,6 +7735,9 @@ export async function pullFromRentalGateDirect(
     }
     const dbProcessStartedMs = Date.now();
     const isFullSnapshotCommit = !appliedRange?.hasCustomRange && !effectiveIncrementalActive && !payload?.resumeRun && streamChunkCommittedCount === 0;
+    const finalCursorPayload = streamChunkFailedRecords.length === 0
+      ? (activeSyncRunState?.lastCursor || streamLastSafeCursor)
+      : streamLastSafeCursor;
     let syncResult = await ingestIncrementalSyncBatch(executor, {
       source: 'rental_gate_direct',
       actor,
@@ -7397,10 +7765,15 @@ export async function pullFromRentalGateDirect(
       extensions: dedupedExt,
       syncMode: effectiveIncrementalActive ? 'incremental' : plan.mode,
       batchSize: plan.batchSize,
+      pageSize,
       batchNumber: streamChunkCommittedCount + 1,
       skippedCount: incrementalSkippedCount,
       sinceIso: plan.sinceIso,
       streamCommittedCount: streamCommittedKeys.size,
+      streamEligibleCount: streamEligibleKeys.size,
+      cursor: finalCursorPayload,
+      entityType: 'reservations',
+      lastPage: streamChunkFailedRecords.length === 0 ? resPaged.pages : streamLastSafePage,
       runId,
       apiResponseMs,
       retryCount: activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0,
@@ -7420,6 +7793,19 @@ export async function pullFromRentalGateDirect(
       syncResult.importedCount = streamChunkImportedTotal + num(syncResult.importedCount, 0);
       syncResult.updatedCount = streamChunkUpdatedTotal + num(syncResult.updatedCount, 0);
       syncResult.savedOrUpdatedCount = syncResult.importedCount + syncResult.updatedCount;
+      if (streamChunkFailedRecords.length > 0) {
+        const combinedFailed = [...streamChunkFailedRecords, ...(syncResult.failedRecords || [])];
+        syncResult.failedRecords = combinedFailed.slice(0, 100);
+        syncResult.failedCount = combinedFailed.length;
+        syncResult.syncComplete = false;
+        syncResult.status = 'partial';
+        syncResult.reconciliation = {
+          ...syncResult.reconciliation,
+          failedCount: combinedFailed.length,
+          failedRecords: combinedFailed.slice(0, 100),
+          syncComplete: false
+        };
+      }
     }
 
     if (activeSyncRunState?.runId === runId) {
@@ -7441,8 +7827,8 @@ export async function pullFromRentalGateDirect(
         ].map((s) => str(s)).filter(Boolean)))
       : [];
     if (recoveryTargetIds.length > 0 && recoveryTargetIds.length <= 100) {
-      const filteredByKey = new Map<string, any>();
-      for (const item of filteredRes) {
+      const filteredByKey = new Map<string, any>(streamKeyToRawSample);
+      for (const item of remainingPrepared.filtered) {
         const sid = str(crmCore.extractSourceReservationId(item) || crmCore.extractReservationNumber(item));
         const cleanSid = sid.replace(/^#+/, '').trim();
         if (sid) filteredByKey.set(sid, item);
@@ -8232,7 +8618,7 @@ export async function fetchRentalGateSnapshotReadOnly(
       const text = await resp.text().catch(() => '');
       throw buildRgHttpError(resp.status, text);
     }
-    const json: any = await resp.json().catch(() => null);
+    const json: any = await parseRgJsonResponseSafe(resp, targetUrl);
     if (json && typeof json === 'object' && !Array.isArray(json) && json.success === false && !json.data && !json.content && !json.items) {
       const apiErr = new Error(str(json.message || json.error || 'RG_API_ERROR'));
       (apiErr as any).noRetry = true;
@@ -8597,18 +8983,42 @@ export async function reconcileSyncWithSource(
     fetchFn
   );
 
-  const pgRes = await safeExec.query<{
+  const pgRows: Array<{
     id: string;
     reservation_number: string;
     source_reservation_id: string;
     original_status_code: string;
     last_sync_at: any;
     updated_at: any;
-  }>(
-    `SELECT id, reservation_number, source_reservation_id, original_status_code, last_sync_at, updated_at
-     FROM reservations
-     WHERE deleted_at IS NULL`
-  ).catch(() => ({ rows: [] as any[] }));
+  }> = [];
+  let pgLastId = '';
+  for (let pgPage = 0; pgPage < 200; pgPage++) {
+    const pageSql = pgPage === 0
+      ? `SELECT id, reservation_number, source_reservation_id, original_status_code, last_sync_at, updated_at
+         FROM reservations
+         WHERE deleted_at IS NULL
+         ORDER BY id ASC
+         LIMIT 5000`
+      : `SELECT id, reservation_number, source_reservation_id, original_status_code, last_sync_at, updated_at
+         FROM reservations
+         WHERE deleted_at IS NULL AND id > $1
+         ORDER BY id ASC
+         LIMIT 5000`;
+    const pgRes = await safeExec.query<{
+      id: string;
+      reservation_number: string;
+      source_reservation_id: string;
+      original_status_code: string;
+      last_sync_at: any;
+      updated_at: any;
+    }>(pageSql, pgPage === 0 ? [] : [pgLastId]).catch(() => ({ rows: [] as any[] }));
+    const batch = Array.isArray(pgRes?.rows) ? pgRes.rows : [];
+    if (batch.length === 0) break;
+    pgRows.push(...batch);
+    if (batch.length < 5000) break;
+    pgLastId = str(batch[batch.length - 1]?.id);
+    if (!pgLastId) break;
+  }
 
   const toMs = (v: unknown): number | null => {
     if (!v) return null;
@@ -8632,7 +9042,7 @@ export async function reconcileSyncWithSource(
     };
   });
 
-  const pgComparable = (pgRes.rows || []).map((row: any) => {
+  const pgComparable = pgRows.map((row: any) => {
     const sid = str(row.source_reservation_id || row.reservation_number).replace(/^#+/, '').trim();
     return {
       key: sid,

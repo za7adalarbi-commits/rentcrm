@@ -6811,7 +6811,12 @@
       }
       return;
     }
-    if (evData && !recordSseEventOnce(evData)) return;
+    if (evData) {
+      if (!evData.eventId && ev && ev.lastEventId) {
+        evData.eventId = String(ev.lastEventId);
+      }
+      if (!recordSseEventOnce(evData)) return;
+    }
 
     receivedEventsCount += 1;
     pendingDeltaTriggerAt = (evData && Number(evData.emittedAtMs || 0) > 0) ? Number(evData.emittedAtMs) : Date.now();

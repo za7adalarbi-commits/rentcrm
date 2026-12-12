@@ -297,6 +297,39 @@ export async function rgFetchWithRetry(
   throw lastErr || new Error(`RG_API_NETWORK_ERROR${opts.endpointLabel ? ` (${opts.endpointLabel})` : ''}`);
 }
 
+export async function parseRgJsonResponseSafe(resp: Response, endpoint = ''): Promise<any> {
+  const epTag = endpoint ? ` [${endpoint}]` : '';
+  const contentType = String(resp.headers?.get?.('content-type') || '').toLowerCase();
+  let rawText = '';
+  if (typeof (resp as any).text === 'function') {
+    rawText = await resp.text().catch(() => '');
+  } else if (typeof (resp as any).json === 'function') {
+    // Support minimal mock Response objects in unit tests that only define .json()
+    try {
+      const parsedDirect = await resp.json();
+      if (parsedDirect === null || parsedDirect === undefined) {
+        throw new Error(`RG_API_EMPTY_RESPONSE${epTag}: استجابة فارغة من Rental Gate API.`);
+      }
+      return parsedDirect;
+    } catch (jsonErr: any) {
+      if (String(jsonErr?.message || '').includes('RG_API_')) throw jsonErr;
+      throw new Error(`RG_API_INVALID_JSON${epTag}: تعذر قراءة استجابة JSON من Rental Gate API.`);
+    }
+  }
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) {
+    throw new Error(`RG_API_EMPTY_RESPONSE${epTag}: أعادت واجهة Rental Gate استجابة فارغة.`);
+  }
+  if (contentType.includes('text/html') || /^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)) {
+    throw new Error(`RG_API_HTML_RESPONSE${epTag}: أعادت واجهة Rental Gate صفحة HTML بدلاً من JSON.`);
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    throw new Error(`RG_API_INVALID_JSON${epTag}: استجابة JSON غير مكتملة أو تالفة من Rental Gate API.`);
+  }
+}
+
 export interface RgEndpointProbeResult {
   endpoint: string;
   url: string;

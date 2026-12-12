@@ -88,7 +88,47 @@ export const EXPECTED_MIGRATION_IDS = [
   '2026_11_28_015_kb_companies_source_cars',
   '2026_11_29_014_sync_observability_and_control',
   '2026_11_29_015_performance_composite_indexes',
-  '2026_12_09_016_kanban_categories_error_center_and_request_monitor'
+  '2026_12_09_016_kanban_categories_error_center_and_request_monitor',
+  '2026_12_11_017_row_version_delta_sync_and_checkpoints_integrity'
+];
+
+export const EXPECTED_ROW_VERSION_TABLES = [
+  'reservations',
+  'follow_ups',
+  'problems',
+  'issues',
+  'customers',
+  'customer_notes',
+  'employees',
+  'settings',
+  'shift_announcements',
+  'employee_delegations',
+  'extensions'
+] as const;
+
+export const CRITICAL_CODE_COLUMNS: Array<{ table: string; column: string; expectedType: string }> = [
+  { table: 'settings', column: 'row_version', expectedType: 'integer' },
+  { table: 'reservations', column: 'row_version', expectedType: 'integer' },
+  { table: 'reservations', column: 'source_updated_at', expectedType: 'timestamp with time zone' },
+  { table: 'follow_ups', column: 'row_version', expectedType: 'integer' },
+  { table: 'problems', column: 'row_version', expectedType: 'integer' },
+  { table: 'issues', column: 'row_version', expectedType: 'integer' },
+  { table: 'customers', column: 'row_version', expectedType: 'integer' },
+  { table: 'customer_notes', column: 'row_version', expectedType: 'integer' },
+  { table: 'employees', column: 'row_version', expectedType: 'integer' },
+  { table: 'shift_announcements', column: 'row_version', expectedType: 'integer' },
+  { table: 'employee_delegations', column: 'row_version', expectedType: 'integer' },
+  { table: 'extensions', column: 'row_version', expectedType: 'integer' },
+  { table: 'sync_checkpoints', column: 'entity_type', expectedType: 'text' },
+  { table: 'sync_checkpoints', column: 'last_updated_at_cursor', expectedType: 'timestamp with time zone' },
+  { table: 'sync_checkpoints', column: 'last_run_id', expectedType: 'text' },
+  { table: 'sync_checkpoints', column: 'last_page', expectedType: 'integer' },
+  { table: 'sync_checkpoints', column: 'processed_count', expectedType: 'integer' },
+  { table: 'sync_checkpoints', column: 'inserted_count', expectedType: 'integer' },
+  { table: 'sync_checkpoints', column: 'updated_count', expectedType: 'integer' },
+  { table: 'sync_checkpoints', column: 'skipped_count', expectedType: 'integer' },
+  { table: 'sync_checkpoints', column: 'error_count', expectedType: 'integer' },
+  { table: 'change_events', column: 'row_version', expectedType: 'integer' }
 ];
 
 export const TABLE_CODE_REFERENCES: Record<string, string[]> = {
@@ -360,6 +400,11 @@ export interface LiveFkDetailRecord {
   convalidated?: boolean;
 }
 
+export interface LiveTriggerRecord {
+  table_name: string;
+  trigger_name: string;
+}
+
 export function diffSchemaManifest(
   manifest: ExpectedSchemaManifest,
   liveTableNames: string[],
@@ -367,7 +412,8 @@ export function diffSchemaManifest(
   liveConstraints: LiveConstraintRecord[],
   liveIndexes: LiveIndexRecord[],
   appliedMigrations: Array<{ id: string; description?: string; applied_at?: any }>,
-  liveFkDetails: LiveFkDetailRecord[] = []
+  liveFkDetails: LiveFkDetailRecord[] = [],
+  liveTriggers: LiveTriggerRecord[] = []
 ) {
   const liveTableSet = new Set(liveTableNames.map((t) => str(t).toLowerCase()).filter(Boolean));
   const liveColsByTable = new Map<string, Map<string, { dataType: string; isNullable: boolean }>>();
@@ -493,6 +539,41 @@ export function diffSchemaManifest(
     }
   }
 
+  // Verify critical columns required by backend queries even if a test supplies custom SQL manifest
+  const recordedMissingColKeys = new Set(missingColumns.map((c) => `${c.table}.${c.column}`));
+  for (const reqCol of CRITICAL_CODE_COLUMNS) {
+    if (!liveTableSet.has(reqCol.table)) continue;
+    const liveCol = (liveColsByTable.get(reqCol.table) || new Map()).get(reqCol.column);
+    if (!liveCol && !recordedMissingColKeys.has(`${reqCol.table}.${reqCol.column}`)) {
+      recordedMissingColKeys.add(`${reqCol.table}.${reqCol.column}`);
+      missingColumns.push({
+        table: reqCol.table,
+        column: reqCol.column,
+        expectedType: reqCol.expectedType,
+        codeRefs: TABLE_CODE_REFERENCES[reqCol.table] || ['backend/queries.ts', 'backend/syncService.ts']
+      });
+    }
+  }
+
+  // Verify database triggers when trigger inspection rows are provided
+  const missingTriggers: Array<{ trigger: string; table: string; codeRefs: string[] }> = [];
+  if (Array.isArray(liveTriggers) && liveTriggers.length > 0) {
+    const liveTrigKeys = new Set(
+      liveTriggers.map((tr) => `${str(tr.table_name).toLowerCase()}:${str(tr.trigger_name).toLowerCase()}`)
+    );
+    for (const tbl of EXPECTED_ROW_VERSION_TABLES) {
+      if (!liveTableSet.has(tbl)) continue;
+      const expectedTrig = `trg_rg_bump_rv_${tbl}`;
+      if (!liveTrigKeys.has(`${tbl}:${expectedTrig}`)) {
+        missingTriggers.push({
+          trigger: expectedTrig,
+          table: tbl,
+          codeRefs: TABLE_CODE_REFERENCES[tbl] || ['database/schema.sql']
+        });
+      }
+    }
+  }
+
   const appliedSet = new Set(appliedMigrations.map((m) => str(m.id)));
   const pendingMigrations = manifest.expectedMigrations.filter((id) => !appliedSet.has(id));
 
@@ -504,6 +585,7 @@ export function diffSchemaManifest(
   } else if (
     typeMismatches.length > 0 ||
     missingIndexes.length > 0 ||
+    missingTriggers.length > 0 ||
     extraColumns.length > 0 ||
     nonSampleExtraTables.length > 0 ||
     constraintMismatches.length > 0
@@ -526,6 +608,7 @@ export function diffSchemaManifest(
     extraColumns,
     typeMismatches,
     missingIndexes,
+    missingTriggers,
     constraintMismatches,
     appliedMigrationsCount: appliedMigrations.length,
     pendingMigrations,
@@ -1171,7 +1254,7 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
     }
   };
 
-  const [tblQ, colQ, conQ, fkQ, idxQ, migQ] = await runBoundedPromises([
+  const [tblQ, colQ, conQ, fkQ, idxQ, migQ, trigQ] = await runBoundedPromises([
     () => capSchema('tables', () =>
       executor.query<{ table_name: string }>(
         `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`
@@ -1217,6 +1300,13 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
       executor.query<{ id: string; description: string; applied_at: any }>(
         `SELECT id, description, applied_at FROM schema_migrations ORDER BY applied_at ASC`
       )
+    ),
+    () => capSchema('triggers', () =>
+      executor.query<LiveTriggerRecord>(
+        `SELECT event_object_table AS table_name, trigger_name
+         FROM information_schema.triggers
+         WHERE trigger_schema = 'public'`
+      ).catch(() => ({ rows: [] as LiveTriggerRecord[] }))
     )
   ], 3);
 
@@ -1227,7 +1317,8 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
     conQ.rows || [],
     idxQ.rows || [],
     migQ.rows || [],
-    fkQ.rows || []
+    fkQ.rows || [],
+    trigQ.rows || []
   );
 
   let finalStatus: HealthStatus = diff.status;
@@ -1469,16 +1560,31 @@ async function collectDataIntegritySection(executor: DbExecutor, compareWithRg: 
     try {
       const rgSnap = await fetchRentalGateSnapshotReadOnly(executor, {
         scopes: ['reservations', 'extensions', 'cancelled', 'company_changes'],
-        maxPages: 80
+        maxPages: 500
       }, fetchFn);
-      const neonResQ = await executor.query(
-        `SELECT id, source_reservation_id, reservation_number, reference_number, internal_status, original_status_code, original_status_ar,
-                is_source_cancelled, is_source_rejected, customer_name, customer_phone, start_date, end_date, car_name, company_name, extensions_count
-         FROM reservations
-         WHERE deleted_at IS NULL`
-      );
+      const neonRowsAll: any[] = [];
+      let lastResId = '';
+      const pageChunkSize = 5000;
+      for (let pageLoop = 0; pageLoop < 100; pageLoop++) {
+        const chunkQ = await executor.query(
+          `SELECT id, source_reservation_id, reservation_number, reference_number, internal_status, original_status_code, original_status_ar,
+                  is_source_cancelled, is_source_rejected, customer_name, customer_phone, start_date, end_date, car_name, company_name, extensions_count
+           FROM reservations
+           WHERE deleted_at IS NULL
+             AND ($1::text = '' OR id > $1::text)
+           ORDER BY id ASC
+           LIMIT $2::int`,
+          [lastResId, pageChunkSize]
+        );
+        const batchRows = chunkQ.rows || [];
+        if (batchRows.length === 0) break;
+        neonRowsAll.push(...batchRows);
+        const nextCursorId = str(batchRows[batchRows.length - 1]?.id);
+        if (!nextCursorId || nextCursorId === lastResId || batchRows.length < pageChunkSize) break;
+        lastResId = nextCursorId;
+      }
       const cmpOut = typeof crmCore?.compareRgAndNeonReservations === 'function'
-        ? crmCore.compareRgAndNeonReservations(rgSnap.reservations || [], neonResQ.rows || [])
+        ? crmCore.compareRgAndNeonReservations(rgSnap.reservations || [], neonRowsAll)
         : { issues: [], matchedCount: 0, missingInNeonCount: 0, missingInRgCount: 0, mismatchedCount: 0 };
       const allIssues: any[] = Array.isArray(cmpOut) ? cmpOut : (Array.isArray(cmpOut?.issues) ? cmpOut.issues : []);
       const incompleteEps = rgSnap.incompleteEndpoints || [];
@@ -2096,9 +2202,18 @@ async function collectSyncHealth(
 
   const checkpoints = (cpQ.rows || []).map((cp) => ({
     source: str(cp.source),
+    entityType: str(cp.entity_type || 'reservations'),
     lastStatus: str(cp.last_status),
     lastBatchCount: num(cp.last_batch_count, 0),
     lastCursor: str(cp.last_cursor),
+    lastUpdatedAtCursor: cp.last_updated_at_cursor instanceof Date ? cp.last_updated_at_cursor.toISOString() : str(cp.last_updated_at_cursor),
+    lastRunId: str(cp.last_run_id),
+    lastPage: num(cp.last_page, 0),
+    processedCount: num(cp.processed_count, 0),
+    insertedCount: num(cp.inserted_count, 0),
+    updatedCount: num(cp.updated_count, 0),
+    skippedCount: num(cp.skipped_count, 0),
+    errorCount: num(cp.error_count, 0),
     lastError: redactSensitiveText(cp.last_error),
     meta: parseJsonSafe<Record<string, any>>(cp.meta, {}),
     lastSyncAt: cp.last_sync_at instanceof Date ? cp.last_sync_at.toISOString() : str(cp.last_sync_at),
@@ -2600,6 +2715,24 @@ async function collectSyncHealth(
     latestSync: lastLog,
     recentLogs: logs,
     checkpoints,
+    pool: getPoolMetrics(),
+    rgPullPipeline: {
+      checkpointStatus: str(rgCp?.lastStatus || 'idle'),
+      entityType: str(rgCp?.entityType || 'reservations'),
+      lastCursor: str(rgCp?.lastCursor || ''),
+      lastUpdatedAtCursor: str(rgCp?.lastUpdatedAtCursor || ''),
+      lastRunId: str(rgCp?.lastRunId || ''),
+      lastPage: num(rgCp?.lastPage ?? (rgCp?.meta as any)?.lastCompletedPage ?? lastLog?.pagesFetched, 0),
+      pageSize: num((rgCp?.meta as any)?.pageSize, 100),
+      pagesFetched: num((rgCp?.meta as any)?.pagesFetched ?? lastLog?.pagesFetched, 0),
+      processedCount: num(rgCp?.processedCount, num(lastLog?.importedCount, 0) + num(lastLog?.updatedCount, 0)),
+      insertedCount: num(rgCp?.insertedCount ?? lastLog?.importedCount, 0),
+      updatedCount: num(rgCp?.updatedCount ?? lastLog?.updatedCount, 0),
+      skippedCount: num(rgCp?.skippedCount, 0),
+      errorCount: num(rgCp?.errorCount, 0),
+      lastSyncAt: str(rgCp?.lastSyncAt || ''),
+      lastSuccessfulAt: str(rgCp?.lastSuccessfulAt || '')
+    },
     outbox: {
       total: num(ob.total_cnt, 0),
       sent: num(ob.sent_cnt, 0),
@@ -3205,7 +3338,7 @@ export async function saveHealthCenterSettings(
     await tx.query(
       `INSERT INTO settings (key, value, updated_by, updated_at)
        VALUES ('db_health_center_settings', $1, $2, NOW())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW(), row_version = COALESCE(settings.row_version, 1) + 1`,
       [JSON.stringify(next), str(session.user.name || session.username)]
     );
     await logHealthCenterActivity(

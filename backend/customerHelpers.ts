@@ -200,7 +200,8 @@ export async function upsertCustomersFromReservationsTx(
            WHEN customers.status = 'محظور' THEN customers.status
            ELSE EXCLUDED.status
          END,
-         updated_at = GREATEST(customers.updated_at, EXCLUDED.updated_at)`;
+         updated_at = GREATEST(customers.updated_at, EXCLUDED.updated_at),
+         row_version = COALESCE(customers.row_version, 1) + 1`;
 
     const chunkSize = 200;
     for (let i = 0; i < drafts.length; i += chunkSize) {
@@ -259,7 +260,8 @@ export async function upsertCustomersFromReservationsTx(
                        WHEN status_override = TRUE OR status = 'محظور' THEN status
                        ELSE $10::text
                      END,
-                     updated_at = GREATEST(updated_at, $11::timestamptz)
+                     updated_at = GREATEST(updated_at, $11::timestamptz),
+                     row_version = COALESCE(row_version, 1) + 1
                  WHERE id = $1::text`,
                 [existingRowId, overwrite, d.fullName, d.phone, d.countryCode, d.normalizedPhone, d.email, d.idNumber, d.idType, st, nowIso]
               );
@@ -294,7 +296,8 @@ export async function upsertCustomersFromReservationsTx(
     if (resIdsToUpdate.length > 0) {
       await tx.query(
         `UPDATE reservations AS r
-         SET customer_id = v.cid
+         SET customer_id = v.cid,
+             row_version = COALESCE(r.row_version, 1) + 1
          FROM unnest($1::text[], $2::text[]) AS v(rid, cid)
          WHERE r.id = v.rid
            AND r.customer_id IS DISTINCT FROM v.cid`,
@@ -304,7 +307,8 @@ export async function upsertCustomersFromReservationsTx(
       // Sync linked problems.customer_id
       await tx.query(
         `UPDATE problems AS p
-         SET customer_id = r.customer_id
+         SET customer_id = r.customer_id,
+             row_version = COALESCE(p.row_version, 1) + 1
          FROM reservations AS r
          WHERE p.reservation_id = r.id
            AND r.customer_id <> ''

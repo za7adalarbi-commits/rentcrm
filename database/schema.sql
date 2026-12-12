@@ -132,7 +132,8 @@ CREATE TABLE IF NOT EXISTS reservations (
   source_order INTEGER,
   customer_id TEXT NOT NULL DEFAULT '',
   card_type TEXT NOT NULL DEFAULT '',
-  kanban_position INTEGER NOT NULL DEFAULT 0
+  kanban_position INTEGER NOT NULL DEFAULT 0,
+  source_updated_at TIMESTAMPTZ DEFAULT NULL
 );
 
 -- 4. Extensions (mirrors RG_SHEETS.EXTENSIONS — 23 columns)
@@ -386,10 +387,19 @@ CREATE TABLE IF NOT EXISTS sync_log (
 -- 18. Incremental Sync Checkpoints & Hash State
 CREATE TABLE IF NOT EXISTS sync_checkpoints (
   source TEXT PRIMARY KEY,
+  entity_type TEXT NOT NULL DEFAULT 'reservations',
   last_sync_at TIMESTAMPTZ,
   last_successful_at TIMESTAMPTZ,
+  last_updated_at_cursor TIMESTAMPTZ DEFAULT NULL,
   last_cursor TEXT NOT NULL DEFAULT '',
+  last_run_id TEXT NOT NULL DEFAULT '',
+  last_page INTEGER NOT NULL DEFAULT 0,
   last_batch_count INTEGER NOT NULL DEFAULT 0,
+  processed_count INTEGER NOT NULL DEFAULT 0,
+  inserted_count INTEGER NOT NULL DEFAULT 0,
+  updated_count INTEGER NOT NULL DEFAULT 0,
+  skipped_count INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
   last_status TEXT NOT NULL DEFAULT 'idle',
   last_error TEXT NOT NULL DEFAULT '',
   meta JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -1110,8 +1120,10 @@ CREATE INDEX IF NOT EXISTS idx_change_events_delivery_status ON change_events (d
 
 -- Optimistic Concurrency Control row_version columns & 13-Module Delta Sync timestamps/indexes
 ALTER TABLE reservations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ DEFAULT NULL;
 ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE problems ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE issues ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE customers ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE customer_notes ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE employees ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
@@ -1121,6 +1133,18 @@ ALTER TABLE employee_delegations ADD COLUMN IF NOT EXISTS row_version INTEGER NO
 ALTER TABLE extensions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE extensions ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
 
+-- Sync checkpoint operational columns (idempotent upgrade for existing DBs)
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS entity_type TEXT NOT NULL DEFAULT 'reservations';
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_updated_at_cursor TIMESTAMPTZ DEFAULT NULL;
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_run_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_page INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS processed_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS inserted_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS updated_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS skipped_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS error_count INTEGER NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_reservations_source_updated_desc ON reservations (source_updated_at DESC NULLS LAST) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_customers_updated_desc ON customers (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_customer_notes_updated_desc ON customer_notes (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_follow_up_history_changed_desc ON follow_up_history (changed_at DESC);
@@ -1130,4 +1154,50 @@ CREATE INDEX IF NOT EXISTS idx_employees_updated_desc ON employees (updated_at D
 CREATE INDEX IF NOT EXISTS idx_settings_updated_desc ON settings (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_roles_updated_desc ON roles (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_employee_delegations_updated_desc ON employee_delegations (updated_at DESC);
+
+-- Safe database-level row_version auto-increment on UPDATE when query does not already bump it
+CREATE OR REPLACE FUNCTION rg_bump_row_version() RETURNS trigger AS $$
+BEGIN
+  IF NEW.row_version IS NULL THEN
+    NEW.row_version := COALESCE(OLD.row_version, 1) + 1;
+  ELSIF NEW.row_version IS NOT DISTINCT FROM OLD.row_version THEN
+    NEW.row_version := COALESCE(OLD.row_version, 1) + 1;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_reservations ON reservations;
+CREATE TRIGGER trg_rg_bump_rv_reservations BEFORE UPDATE ON reservations FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_follow_ups ON follow_ups;
+CREATE TRIGGER trg_rg_bump_rv_follow_ups BEFORE UPDATE ON follow_ups FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_problems ON problems;
+CREATE TRIGGER trg_rg_bump_rv_problems BEFORE UPDATE ON problems FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_issues ON issues;
+CREATE TRIGGER trg_rg_bump_rv_issues BEFORE UPDATE ON issues FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_customers ON customers;
+CREATE TRIGGER trg_rg_bump_rv_customers BEFORE UPDATE ON customers FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_customer_notes ON customer_notes;
+CREATE TRIGGER trg_rg_bump_rv_customer_notes BEFORE UPDATE ON customer_notes FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_employees ON employees;
+CREATE TRIGGER trg_rg_bump_rv_employees BEFORE UPDATE ON employees FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_settings ON settings;
+CREATE TRIGGER trg_rg_bump_rv_settings BEFORE UPDATE ON settings FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_shift_announcements ON shift_announcements;
+CREATE TRIGGER trg_rg_bump_rv_shift_announcements BEFORE UPDATE ON shift_announcements FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_employee_delegations ON employee_delegations;
+CREATE TRIGGER trg_rg_bump_rv_employee_delegations BEFORE UPDATE ON employee_delegations FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_rg_bump_rv_extensions ON extensions;
+CREATE TRIGGER trg_rg_bump_rv_extensions BEFORE UPDATE ON extensions FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version();
+
 

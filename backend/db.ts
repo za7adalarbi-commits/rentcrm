@@ -1283,7 +1283,43 @@ function createExecutorFromPoolResolver(
   markNonTxClient(execObj);
   return execObj;
 }
-
+export async function withTransientTransactionRetry<T>(
+  executor: DbExecutor,
+  fn: (client: DbClient) => Promise<T>,
+  opts: { maxRetries?: number; baseDelayMs?: number } = {}
+): Promise<T> {
+  const safeExec = ensureDbExecutor(executor);
+  const maxRetries = Math.max(0, Math.min(4, Math.floor(Number(opts.maxRetries ?? 2))));
+  const baseDelayMs = Math.max(20, Math.min(2000, Math.floor(Number(opts.baseDelayMs ?? 90))));
+  let attempt = 0;
+  while (true) {
+    try {
+      return await safeExec.withTransaction(fn);
+    } catch (err: any) {
+      const code = String(err?.code || '').toUpperCase();
+      const isRetryableCode =
+        code === '40001' ||
+        code === '40P01' ||
+        code === '55P03' ||
+        isTransientPgError(err) ||
+        isPoolExhaustionError(err);
+      const isNonRetryableLogic =
+        code === '23505' ||
+        code === '23503' ||
+        code === '23502' ||
+        code === '23514' ||
+        code === '42703' ||
+        code === '42P01' ||
+        /^TRANSACTION_ABORTED|VALIDATION_ERROR|CONFLICT|FORBIDDEN|UNAUTHORIZED/i.test(String(err?.message || ''));
+      if (!isRetryableCode || isNonRetryableLogic || attempt >= maxRetries) {
+        throw err;
+      }
+      attempt += 1;
+      const delayMs = Math.min(3500, baseDelayMs * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 60));
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
 export function createPgExecutor(poolInstance?: pg.Pool): DbExecutor {
   if (!poolInstance && getDatabaseTransportMode() === 'gateway') {
     return createGatewayExecutor();
@@ -1891,7 +1927,61 @@ const INCREMENTAL_EXISTING_DB_MIGRATIONS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC);`,
   `CREATE INDEX IF NOT EXISTS idx_reservations_last_sync_at ON reservations (last_sync_at DESC) WHERE deleted_at IS NULL;`,
   `CREATE INDEX IF NOT EXISTS idx_reservations_number_active ON reservations (reservation_number) WHERE deleted_at IS NULL;`,
-  `CREATE INDEX IF NOT EXISTS idx_sync_checkpoints_updated ON sync_checkpoints (updated_at DESC);`
+  `CREATE INDEX IF NOT EXISTS idx_sync_checkpoints_updated ON sync_checkpoints (updated_at DESC);`,
+  `CREATE TABLE IF NOT EXISTS change_events (
+    seq BIGSERIAL UNIQUE,
+    event_id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL DEFAULT '',
+    operation_type TEXT NOT NULL DEFAULT 'update',
+    changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    version BIGINT NOT NULL DEFAULT 1,
+    row_version INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    employee_id TEXT NOT NULL DEFAULT '',
+    transaction_id TEXT NOT NULL DEFAULT '',
+    delivered_count INTEGER NOT NULL DEFAULT 0,
+    delivery_status TEXT NOT NULL DEFAULT 'recorded',
+    last_error TEXT NOT NULL DEFAULT ''
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_change_events_seq_asc ON change_events (seq ASC);`,
+  `CREATE INDEX IF NOT EXISTS idx_change_events_created_desc ON change_events (created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_change_events_entity_created ON change_events (entity_type, created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_change_events_tx_id ON change_events (transaction_id) WHERE transaction_id <> '';`,
+  `CREATE INDEX IF NOT EXISTS idx_change_events_delivery_status ON change_events (delivery_status, created_at DESC);`,
+  `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE problems ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE issues ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE customers ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE customer_notes ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE employees ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE settings ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE shift_announcements ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE employee_delegations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE extensions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();`,
+  `ALTER TABLE extensions ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS entity_type TEXT NOT NULL DEFAULT 'reservations';`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_updated_at_cursor TIMESTAMPTZ DEFAULT NULL;`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_run_id TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_page INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS processed_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS inserted_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS updated_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS skipped_count INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS error_count INTEGER NOT NULL DEFAULT 0;`,
+  `CREATE INDEX IF NOT EXISTS idx_reservations_source_updated_desc ON reservations (source_updated_at DESC NULLS LAST) WHERE deleted_at IS NULL;`,
+  `CREATE INDEX IF NOT EXISTS idx_customers_updated_desc ON customers (updated_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_customer_notes_updated_desc ON customer_notes (updated_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_follow_up_history_changed_desc ON follow_up_history (changed_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_problem_updates_created_desc ON problem_updates (created_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_extensions_updated_desc ON extensions (updated_at DESC, synced_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_employees_updated_desc ON employees (updated_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_settings_updated_desc ON settings (updated_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_roles_updated_desc ON roles (updated_at DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_employee_delegations_updated_desc ON employee_delegations (updated_at DESC);`
 ];
 
 export async function ensureNotificationsSchemaAndIndexes(executor: DbClient): Promise<{
@@ -2100,14 +2190,15 @@ export async function runVersionedMigrations(executor: DbExecutor): Promise<stri
 
   for (const mig of VERSIONED_SCHEMA_MIGRATIONS) {
     if (alreadyApplied.has(mig.id)) continue;
+    const checksum = crypto.createHash('sha256').update(`${mig.id}:${mig.description}`).digest('hex').slice(0, 16);
     try {
       await safeExec.withTransaction(async (tx) => {
         await mig.run(tx);
         await tx.query(
           `INSERT INTO schema_migrations (id, description, checksum, applied_at)
-           VALUES ($1, $2, 'v1', NOW())
+           VALUES ($1, $2, $3, NOW())
            ON CONFLICT (id) DO NOTHING`,
-          [mig.id, mig.description]
+          [mig.id, mig.description, checksum]
         );
       });
       appliedIds.push(mig.id);
@@ -3076,6 +3167,108 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
         undefined
       );
     }
+  },
+  {
+    id: '2026_12_11_017_row_version_delta_sync_and_checkpoints_integrity',
+    description: 'Ensure change_events, row_version columns + BEFORE UPDATE triggers across all 11 versioned tables, reservations.source_updated_at, sync_checkpoints metrics columns, and delta sync indexes',
+    async run(tx) {
+      await runWithSavepoint(
+        tx,
+        'mig017_row_version_checkpoints_delta',
+        async () => {
+          const ddls = [
+            `CREATE TABLE IF NOT EXISTS change_events (
+              seq BIGSERIAL UNIQUE,
+              event_id TEXT PRIMARY KEY,
+              entity_type TEXT NOT NULL,
+              entity_id TEXT NOT NULL DEFAULT '',
+              operation_type TEXT NOT NULL DEFAULT 'update',
+              changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+              payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+              version BIGINT NOT NULL DEFAULT 1,
+              row_version INTEGER NOT NULL DEFAULT 1,
+              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+              employee_id TEXT NOT NULL DEFAULT '',
+              transaction_id TEXT NOT NULL DEFAULT '',
+              delivered_count INTEGER NOT NULL DEFAULT 0,
+              delivery_status TEXT NOT NULL DEFAULT 'recorded',
+              last_error TEXT NOT NULL DEFAULT ''
+            )`,
+            `CREATE INDEX IF NOT EXISTS idx_change_events_seq_asc ON change_events (seq ASC)`,
+            `CREATE INDEX IF NOT EXISTS idx_change_events_created_desc ON change_events (created_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_change_events_entity_created ON change_events (entity_type, created_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_change_events_tx_id ON change_events (transaction_id) WHERE transaction_id <> ''`,
+            `CREATE INDEX IF NOT EXISTS idx_change_events_delivery_status ON change_events (delivery_status, created_at DESC)`,
+            `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ DEFAULT NULL`,
+            `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE problems ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE issues ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE customers ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE customer_notes ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE employees ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE settings ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE shift_announcements ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE employee_delegations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE extensions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+            `ALTER TABLE extensions ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS entity_type TEXT NOT NULL DEFAULT 'reservations'`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_updated_at_cursor TIMESTAMPTZ DEFAULT NULL`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_run_id TEXT NOT NULL DEFAULT ''`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_page INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS processed_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS inserted_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS updated_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS skipped_count INTEGER NOT NULL DEFAULT 0`,
+            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS error_count INTEGER NOT NULL DEFAULT 0`,
+            `CREATE INDEX IF NOT EXISTS idx_reservations_source_updated_desc ON reservations (source_updated_at DESC NULLS LAST) WHERE deleted_at IS NULL`,
+            `CREATE INDEX IF NOT EXISTS idx_customers_updated_desc ON customers (updated_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_customer_notes_updated_desc ON customer_notes (updated_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_follow_up_history_changed_desc ON follow_up_history (changed_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_problem_updates_created_desc ON problem_updates (created_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_extensions_updated_desc ON extensions (updated_at DESC, synced_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_employees_updated_desc ON employees (updated_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_settings_updated_desc ON settings (updated_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_roles_updated_desc ON roles (updated_at DESC)`,
+            `CREATE INDEX IF NOT EXISTS idx_employee_delegations_updated_desc ON employee_delegations (updated_at DESC)`
+          ];
+          for (const ddl of ddls) {
+            await tx.query(ddl);
+          }
+
+          const triggerFnSql = `CREATE OR REPLACE FUNCTION rg_bump_row_version() RETURNS trigger AS $$
+BEGIN
+  IF NEW.row_version IS NULL THEN
+    NEW.row_version := COALESCE(OLD.row_version, 1) + 1;
+  ELSIF NEW.row_version IS NOT DISTINCT FROM OLD.row_version THEN
+    NEW.row_version := COALESCE(OLD.row_version, 1) + 1;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql`;
+          await tx.query(triggerFnSql);
+
+          const rvTables = [
+            'reservations',
+            'follow_ups',
+            'problems',
+            'issues',
+            'customers',
+            'customer_notes',
+            'employees',
+            'settings',
+            'shift_announcements',
+            'employee_delegations',
+            'extensions'
+          ];
+          for (const tbl of rvTables) {
+            await tx.query(`DROP TRIGGER IF EXISTS trg_rg_bump_rv_${tbl} ON ${tbl}`);
+            await tx.query(`CREATE TRIGGER trg_rg_bump_rv_${tbl} BEFORE UPDATE ON ${tbl} FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version()`);
+          }
+        },
+        undefined
+      );
+    }
   }
 ];
 
@@ -3092,14 +3285,15 @@ export async function runAuditAndHealthMigrations(executor: DbExecutor): Promise
 
   for (const mig of AUDIT_AND_HEALTH_MIGRATIONS) {
     if (alreadyApplied.has(mig.id)) continue;
+    const checksum = crypto.createHash('sha256').update(`${mig.id}:${mig.description}`).digest('hex').slice(0, 16);
     try {
       await safeExec.withTransaction(async (tx) => {
         await mig.run(tx);
         await tx.query(
           `INSERT INTO schema_migrations (id, description, checksum, applied_at)
-           VALUES ($1, $2, 'v1', NOW())
+           VALUES ($1, $2, $3, NOW())
            ON CONFLICT (id) DO NOTHING`,
-          [mig.id, mig.description]
+          [mig.id, mig.description, checksum]
         );
       });
       appliedIds.push(mig.id);

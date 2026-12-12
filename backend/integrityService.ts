@@ -249,7 +249,7 @@ export async function saveDataIntegritySettings(
     await tx.query(
       `INSERT INTO settings (key, value, updated_by, updated_at)
        VALUES ('data_integrity_settings', $1, $2, NOW())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW(), row_version = COALESCE(settings.row_version, 1) + 1`,
       [JSON.stringify(next), session.user.name]
     );
     await logIntegrityActivity(
@@ -305,17 +305,47 @@ export async function getDataIntegrityReport(
     }
   };
 
-  const [runsRes, actionsRes, neonCountRes, extCountRes] = await runBoundedPromises([
-    () => captureQuery('runs', () => safeExec.query(`SELECT * FROM data_integrity_runs ORDER BY started_at DESC LIMIT 15`)),
-    () => captureQuery('actions', () => safeExec.query(`SELECT * FROM data_integrity_actions ORDER BY created_at DESC LIMIT 40`)),
-    () => captureQuery('neon_reservations', () =>
-      safeExec.query(
+  const loadAllNeonStatsPaginated = async (extTotalCount: number) => {
+    const acc = {
+      total: 0,
+      newCount: 0,
+      activeCount: 0,
+      completedCount: 0,
+      cancelledCount: 0,
+      rejectedCount: 0,
+      extensionsCount: extTotalCount
+    };
+    let lastId = '';
+    const pageLimit = 5000;
+    for (let p = 0; p < 100; p++) {
+      const q = await safeExec.query(
         `SELECT id, reservation_number, source_reservation_id, internal_status, original_status_code, original_status_ar, is_source_cancelled, is_source_rejected, cancelled_at, rejected_at, end_date, extended_until_date
          FROM reservations
          WHERE deleted_at IS NULL
-         LIMIT 20000`
-      )
-    ),
+           AND ($1::text = '' OR id > $1::text)
+         ORDER BY id ASC
+         LIMIT $2::int`,
+        [lastId, pageLimit]
+      );
+      const batch = q.rows || [];
+      if (batch.length === 0) break;
+      const chunkStats = summarizeNeonReservationStats(batch, extTotalCount);
+      acc.total += chunkStats.total;
+      acc.newCount += chunkStats.newCount;
+      acc.activeCount += chunkStats.activeCount;
+      acc.completedCount += chunkStats.completedCount;
+      acc.cancelledCount += chunkStats.cancelledCount;
+      acc.rejectedCount += chunkStats.rejectedCount;
+      const nextId = str(batch[batch.length - 1]?.id);
+      if (!nextId || nextId === lastId || batch.length < pageLimit) break;
+      lastId = nextId;
+    }
+    return acc;
+  };
+
+  const [runsRes, actionsRes, extCountRes] = await runBoundedPromises([
+    () => captureQuery('runs', () => safeExec.query(`SELECT * FROM data_integrity_runs ORDER BY started_at DESC LIMIT 15`)),
+    () => captureQuery('actions', () => safeExec.query(`SELECT * FROM data_integrity_actions ORDER BY created_at DESC LIMIT 40`)),
     () => captureQuery('extensions_count', () => safeExec.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM extensions`), [{ cnt: 0 }])
   ], 2);
 
@@ -354,7 +384,10 @@ export async function getDataIntegrityReport(
     );
   }
 
-  const liveNeonStats = summarizeNeonReservationStats(neonCountRes.rows || [], num(extCountRes.rows[0]?.cnt, 0));
+  const liveNeonStats = await captureQuery('neon_reservations', async () => {
+    const stats = await loadAllNeonStatsPaginated(num(extCountRes.rows[0]?.cnt, 0));
+    return { rows: [stats] };
+  }).then((r) => r.rows?.[0] || summarizeNeonReservationStats([], num(extCountRes.rows[0]?.cnt, 0)));
 
   return {
     settings,
@@ -460,15 +493,36 @@ export async function runDataIntegrityCheck(
           maxPages: Math.max(40, Math.ceil(num(settings.batchSize, 100) / 10))
         });
 
-    const [neonResQ, neonExtCountQ, extByResQ] = await runBoundedPromises([
-      () => safeExec.query(`SELECT * FROM reservations WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 20000`),
+    const fetchAllNeonRowsPaginated = async () => {
+      const allRows: any[] = [];
+      let lastId = '';
+      const pageLimit = 5000;
+      for (let p = 0; p < 100; p++) {
+        const resQ = await safeExec.query(
+          `SELECT * FROM reservations
+           WHERE deleted_at IS NULL
+             AND ($1::text = '' OR id > $1::text)
+           ORDER BY id ASC
+           LIMIT $2::int`,
+          [lastId, pageLimit]
+        );
+        const batch = resQ.rows || [];
+        if (batch.length === 0) break;
+        allRows.push(...batch);
+        const nextId = str(batch[batch.length - 1]?.id);
+        if (!nextId || nextId === lastId || batch.length < pageLimit) break;
+        lastId = nextId;
+      }
+      return allRows;
+    };
+
+    const [neonRows, neonExtCountQ, extByResQ] = await runBoundedPromises([
+      () => fetchAllNeonRowsPaginated(),
       () => safeExec.query<{ cnt: number }>(`SELECT COUNT(*)::int AS cnt FROM extensions`),
       () => safeExec.query<{ reservation_id: string; cnt: number }>(
         `SELECT reservation_id, COUNT(*)::int AS cnt FROM extensions WHERE COALESCE(reservation_id, '') <> '' GROUP BY reservation_id`
       ).catch(() => ({ rows: [] as Array<{ reservation_id: string; cnt: number }> }))
     ], 2);
-
-    const neonRows = neonResQ.rows || [];
     const neonExtCount = num(neonExtCountQ.rows[0]?.cnt, 0);
     const liveExtCountMap = new Map<string, number>();
     for (const row of extByResQ.rows || []) {
@@ -929,7 +983,8 @@ export async function resolveDataIntegrityIssue(
                last_updated_by_id = $11::text,
                last_updated_by_name = $12::text,
                last_updated_at = $13::text,
-               updated_at = $14::timestamptz
+               updated_at = $14::timestamptz,
+               row_version = COALESCE(row_version, 1) + 1
            WHERE id = $1::text`,
           [
             str(curNeonRaw.id),
@@ -964,7 +1019,8 @@ export async function resolveDataIntegrityIssue(
                  SET extended_until_date = $2::text,
                      original_end_date = $3::text,
                      reservation_number = $4::text,
-                     reference_number = $5::text
+                     reference_number = $5::text,
+                     row_version = COALESCE(r.row_version, 1) + 1
                  FROM target
                  WHERE r.id = target.id`,
                 [str(curNeonRaw.id), nextExtendedUntil, nextOrigEnd, nextResNum, nextRefNum]
@@ -1096,7 +1152,8 @@ export async function rollbackDataIntegrityAction(
            last_updated_by_id = $11::text,
            last_updated_by_name = $12::text,
            last_updated_at = $13::text,
-           updated_at = $14::timestamptz
+           updated_at = $14::timestamptz,
+           row_version = COALESCE(row_version, 1) + 1
        WHERE id = $1::text`,
       [
         resId,
@@ -1130,7 +1187,8 @@ export async function rollbackDataIntegrityAction(
              SET extended_until_date = $2::text,
                  original_end_date = $3::text,
                  reservation_number = COALESCE(NULLIF($4::text, ''), r.reservation_number),
-                 reference_number = $5::text
+                 reference_number = $5::text,
+                 row_version = COALESCE(r.row_version, 1) + 1
              FROM target
              WHERE r.id = target.id`,
             [

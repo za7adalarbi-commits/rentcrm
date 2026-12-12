@@ -88,8 +88,12 @@ function shouldUseSsl(connectionString: string): boolean {
 export function broadcastCrmEvent(event: CrmRealtimeEvent): void {
   const state = getRealtimeState();
   try {
+    const resolvedEventId = event.eventId || `EVT_${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    const resolvedEmittedAtMs = typeof event.emittedAtMs === 'number' && event.emittedAtMs > 0 ? event.emittedAtMs : Date.now();
     state.emitter.emit('crm_event', {
       ...event,
+      eventId: resolvedEventId,
+      emittedAtMs: resolvedEmittedAtMs,
       instanceId: event.instanceId || state.instanceId
     });
   } catch {
@@ -109,6 +113,7 @@ export async function publishPgNotify(executor: DbExecutor | null | undefined, e
   if (!executor || typeof executor.query !== 'function') return;
   const state = getRealtimeState();
   const emittedAtMs = typeof event.emittedAtMs === 'number' && event.emittedAtMs > 0 ? event.emittedAtMs : Date.now();
+  const eventId = event.eventId || `EVT_${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
   try {
     const payloadStr = JSON.stringify({
       type: event.type,
@@ -120,7 +125,7 @@ export async function publishPgNotify(executor: DbExecutor | null | undefined, e
       scopes: Array.isArray(event.scopes) ? event.scopes : [],
       entityIds: Array.isArray(event.entityIds) ? event.entityIds : [],
       entityType: event.entityType || '',
-      eventId: event.eventId || '',
+      eventId,
       seq: event.seq || 0,
       version: event.version || 0,
       instanceId: state.instanceId
@@ -135,7 +140,7 @@ export async function publishPgNotify(executor: DbExecutor | null | undefined, e
         originTabId: event.originTabId || '',
         scopes: Array.isArray(event.scopes) ? event.scopes : [],
         entityType: event.entityType || '',
-        eventId: event.eventId || '',
+        eventId,
         seq: event.seq || 0,
         version: event.version || 0,
         instanceId: state.instanceId
