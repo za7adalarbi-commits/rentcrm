@@ -1087,7 +1087,7 @@ export async function setSheetsMirrorPausedState(
 
     await tx.query(
       `INSERT INTO activity_log (
-         id, employee_id, employee_name, employee_role, action_type, entity_type, entity_id,
+         id, user_id, user_name, user_role, action_type, entity_type, entity_id,
          details, changes, log_date, log_time, created_at
        ) VALUES ($1,$2,$3,$4,$5,'Settings','sheets_mirror_paused',$6,'[]'::jsonb,$7,$8,$9::timestamptz)`,
       [
