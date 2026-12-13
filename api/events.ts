@@ -1,5 +1,5 @@
 import { markChangeEventsDelivered, queryChangeEventsForSession } from '../backend/changeTracker.js';
-import { requireAuth, type AuthSession } from '../backend/auth.js';
+import { isSseEventAllowedForSession, requireAuth, type AuthSession } from '../backend/auth.js';
 import {
   createPgExecutor,
   ensureSchemaInitialized,
@@ -77,6 +77,8 @@ export default async function handler(req: any, res: any) {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   }
   if (typeof res.flushHeaders === 'function') {
     res.flushHeaders();
@@ -264,6 +266,8 @@ export default async function handler(req: any, res: any) {
           const evData = {
             type: (r.event_type || payloadObj.type || 'delta') as any,
             action: String(payloadObj.action || r.operation || 'delta'),
+            entityType: String(payloadObj.entityType || ''),
+            entityIds: Array.isArray(payloadObj.entityIds) ? payloadObj.entityIds : [],
             at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || new Date().toISOString()),
             emittedAtMs: Date.now(),
             actorId: String(r.actor_id || payloadObj.actorId || ''),
@@ -271,6 +275,9 @@ export default async function handler(req: any, res: any) {
             seq: seqNum,
             version: seqNum
           };
+          if (authedSession && !isSseEventAllowedForSession({ ...evData, payload: payloadObj }, authedSession)) {
+            continue;
+          }
           writeSse(`id: ${seqNum}\nevent: crm\ndata: ${JSON.stringify(evData)}\n\n`);
         }
       } else {
@@ -291,6 +298,7 @@ export default async function handler(req: any, res: any) {
 
   const unsubscribe = subscribeCrmEvents((ev) => {
     if (closed || res.writableEnded) return;
+    if (authedSession && !isSseEventAllowedForSession(ev, authedSession)) return;
     const seqVal = Number(ev.seq || ev.version || 0) || 0;
     if (seqVal > lastSeq) {
       lastSeq = seqVal;

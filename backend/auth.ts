@@ -252,6 +252,37 @@ export function requireApiAccess(session: AuthSession): void {
   }
 }
 
+export function isSseEventAllowedForSession(
+  ev: { entityType?: string; entityIds?: string[]; scopes?: string[]; payload?: Record<string, any> } | null | undefined,
+  session: AuthSession | null | undefined
+): boolean {
+  if (!session || !session.user) return false;
+  const user = session.user;
+  const userId = String(user?.id || '').trim();
+  const roleKey = typeof crmCore.normalizeRoleKey === 'function'
+    ? crmCore.normalizeRoleKey(user?.role)
+    : String(user?.role || '').trim().toLowerCase();
+  const isPrivileged = roleKey === 'developer' || roleKey === 'admin' || roleKey === 'general_manager' || roleKey === 'supervisor';
+  if (isPrivileged) return true;
+
+  const entityLower = String(ev?.entityType || '').trim().toLowerCase();
+  if (entityLower === 'activitylog' || entityLower === 'activity_log') {
+    return typeof crmCore.canUserPerform === 'function' && crmCore.canUserPerform(user, 'view_activity');
+  }
+  if (entityLower === 'employee' || entityLower === 'role' || entityLower === 'permission') {
+    const canManage = typeof crmCore.canUserPerform === 'function' && crmCore.canUserPerform(user, 'manage_employees');
+    if (canManage) return true;
+    return Array.isArray(ev?.entityIds) && ev.entityIds.some((id) => String(id || '').trim() === userId);
+  }
+  if (entityLower === 'notification') {
+    const recEmp = String(ev?.payload?.recipientEmployeeId || ev?.payload?.recipient_employee_id || '').trim();
+    const recRole = String(ev?.payload?.recipientRole || ev?.payload?.recipient_role || '').trim().toLowerCase();
+    if (recEmp && recEmp !== userId) return false;
+    if (!recEmp && recRole && recRole !== 'all' && recRole !== roleKey) return false;
+  }
+  return true;
+}
+
 export async function getSessionTtlHours(client: DbClient): Promise<number> {
   const res = await client.query<{ value: string }>(
     `SELECT value FROM settings WHERE key = 'session_ttl_hours' LIMIT 1`

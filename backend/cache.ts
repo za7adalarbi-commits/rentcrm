@@ -260,11 +260,51 @@ export async function runWithIdempotency<T>(
     }
   }
 
+  const queryFn = typeof (executor as any)?.query === 'function'
+    ? (executor as any).query.bind(executor)
+    : null;
+
   const nextActiveKeys = new Set(currentActiveKeys ? Array.from(currentActiveKeys) : []);
   nextActiveKeys.add(key);
 
   const p = Promise.resolve()
-    .then(() => activeIdemKeysStorage.run(nextActiveKeys, fn))
+    .then(async () => {
+      if (queryFn) {
+        try {
+          const persisted = await queryFn(
+            `SELECT response FROM idempotency_requests WHERE idempotency_key = $1::text LIMIT 1`,
+            [key]
+          );
+          if (Array.isArray(persisted?.rows) && persisted.rows.length > 0 && persisted.rows[0]?.response !== undefined) {
+            const stored = persisted.rows[0].response;
+            const parsed = typeof stored === 'string' ? JSON.parse(stored) : stored;
+            if (parsed !== undefined) {
+              return parsed as T;
+            }
+          }
+        } catch {
+          // Non-fatal fallback on partial unit-test mock executors without idempotency_requests table
+        }
+      }
+
+      const freshResult = await activeIdemKeysStorage.run(nextActiveKeys, fn);
+      if (queryFn && freshResult !== undefined) {
+        try {
+          const serialized = JSON.stringify(freshResult);
+          if (serialized !== undefined) {
+            await queryFn(
+              `INSERT INTO idempotency_requests (idempotency_key, action, response, created_at)
+               VALUES ($1::text, $2::text, $3::jsonb, NOW())
+               ON CONFLICT (idempotency_key) DO NOTHING`,
+              [key, String(action || 'unknown'), serialized]
+            );
+          }
+        } catch {
+          // Non-fatal on partial mocks
+        }
+      }
+      return freshResult;
+    })
     .then((result) => {
       state.idempotency.set(key, {
         expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,

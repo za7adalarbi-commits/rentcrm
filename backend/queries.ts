@@ -3651,111 +3651,142 @@ export async function updateFollowUp(executor: DbExecutor, session: AuthSession,
   const followUpId = str(payload.followUpId);
   if (!followUpId) throw new Error('VALIDATION_ERROR: معرف المتابعة مطلوب.');
 
-  const out = await executor.withTransaction(async (tx) => {
-    const fuRes = await tx.query(`SELECT * FROM follow_ups WHERE id = $1 FOR UPDATE`, [followUpId]);
-    if (!fuRes.rows[0]) throw new Error('NOT_FOUND: المتابعة غير موجودة.');
-    const existing = formatFollowUpRow(fuRes.rows[0]);
+  return runWithIdempotency(executor, session.user.id, 'updateFollowUp', str(payload.clientRequestId), async () => {
+    const out = await executor.withTransaction(async (tx) => {
+      const fuRes = await tx.query(`SELECT * FROM follow_ups WHERE id = $1 FOR UPDATE`, [followUpId]);
+      if (!fuRes.rows[0]) throw new Error('NOT_FOUND: المتابعة غير موجودة.');
+      const existing = formatFollowUpRow(fuRes.rows[0]);
 
-    const canEditAny = crmCore.canUserPerform(session.user, 'edit_any_followup');
-    if (existing.employeeId !== session.user.id && !canEditAny) {
-      throw new Error('FORBIDDEN: لا يمكنك تعديل متابعة موظف آخر.');
-    }
-
-    const newStatus = payload.status !== undefined ? str(payload.status) : existing.status;
-    if (payload.status !== undefined) {
-      if (!crmCore.isValidWorkflowStatus(newStatus)) {
-        throw new Error('VALIDATION_ERROR: الحالة المحددة غير معتمدة.');
+      const canEditAny = crmCore.canUserPerform(session.user, 'edit_any_followup');
+      if (existing.employeeId !== session.user.id && !canEditAny) {
+        throw new Error('FORBIDDEN: لا يمكنك تعديل متابعة موظف آخر.');
       }
-      if (newStatus !== existing.status && crmCore.isManualBlockedWorkflowStatus(newStatus)) {
-        throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن تعيين حالة مرفوض أو ملغى يدوياً من المتابعات.');
+
+      const newStatus = payload.status !== undefined ? str(payload.status) : existing.status;
+      if (payload.status !== undefined) {
+        if (!crmCore.isValidWorkflowStatus(newStatus)) {
+          throw new Error('VALIDATION_ERROR: الحالة المحددة غير معتمدة.');
+        }
+        if (newStatus !== existing.status && crmCore.isManualBlockedWorkflowStatus(newStatus)) {
+          throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن تعيين حالة مرفوض أو ملغى يدوياً من المتابعات.');
+        }
       }
-    }
-    const newAction = payload.action !== undefined ? str(payload.action) : existing.action;
-    const newNotes = payload.notes !== undefined ? str(payload.notes) : existing.notes;
-    const nowIso = new Date().toISOString();
-
-    await tx.query(
-      `UPDATE follow_ups SET status = $2, action = $3, notes = $4, updated_at = $5::timestamptz, row_version = COALESCE(row_version, 1) + 1 WHERE id = $1`,
-      [followUpId, newStatus, newAction, newNotes, nowIso]
-    );
-
-    const hist = {
-      id: generateId('FUH'),
-      followUpId,
-      reservationId: existing.reservationId,
-      reservationNumber: existing.reservationNumber,
-      employeeId: session.user.id,
-      employeeName: session.user.name,
-      changeType: existing.employeeId === session.user.id ? 'self_edit' : 'supervisor_edit',
-      previousStatus: existing.status,
-      newStatus,
-      previousAction: existing.action,
-      newAction,
-      previousNotes: existing.notes,
-      newNotes,
-      changedAt: nowIso
-    };
-    await tx.query(
-      `INSERT INTO follow_up_history (id, follow_up_id, reservation_id, reservation_number, employee_id, employee_name, change_type, previous_status, new_status, previous_action, new_action, previous_notes, new_notes, changed_at)
-       VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::text,$12::text,$13::text,$14::timestamptz)`,
-      [hist.id, hist.followUpId, hist.reservationId, hist.reservationNumber, hist.employeeId, hist.employeeName, hist.changeType, hist.previousStatus, hist.newStatus, hist.previousAction, hist.newAction, hist.previousNotes, hist.newNotes, hist.changedAt]
-    );
-
-    const lastResQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [existing.reservationId]);
-    if (lastResQuery.rows[0]) {
-      const rObj = mapReservationRowToClient(lastResQuery.rows[0], false);
-      const effectiveResStatus = crmCore.isInactiveReservation(rObj) ? rObj.internalStatus : newStatus;
-      const lastText = newAction + (newNotes ? ` — ${newNotes}` : '');
-      const nextHistory = effectiveResStatus !== rObj.internalStatus
-        ? crmCore.appendStatusStageEntry(rObj.statusHistory || [], {
-            source: 'followup_edit',
-            previousStatus: rObj.internalStatus,
-            newStatus: effectiveResStatus,
-            changedAt: nowIso,
-            changedById: session.user.id,
-            changedByName: session.user.name,
-            note: lastText
-          })
-        : rObj.statusHistory;
+      const newAction = payload.action !== undefined ? str(payload.action) : existing.action;
+      const newNotes = payload.notes !== undefined ? str(payload.notes) : existing.notes;
+      const nowIso = new Date().toISOString();
 
       await tx.query(
-        `UPDATE reservations
-         SET internal_status = $2, last_update_text = $3, last_updated_by_id = $4,
-             last_updated_by_name = $5, last_updated_at = $6, updated_at = $7::timestamptz,
-             status_history = $8::jsonb, row_version = COALESCE(row_version, 1) + 1
-         WHERE id = $1`,
-        [rObj.id, effectiveResStatus, lastText, session.user.id, session.user.name, nowIso, nowIso, JSON.stringify(nextHistory)]
+        `UPDATE follow_ups SET status = $2, action = $3, notes = $4, updated_at = $5::timestamptz, row_version = COALESCE(row_version, 1) + 1 WHERE id = $1`,
+        [followUpId, newStatus, newAction, newNotes, nowIso]
       );
-    }
 
-    await logActivity(tx, session.user, 'تعديل متابعة', 'FollowUp', existing.reservationNumber, `${existing.status} → ${newStatus}`);
-    await dispatchMentionNotifications(tx, {
-      texts: [newAction, newNotes],
-      sender: session.user,
-      entityType: 'Reservation',
-      entityId: existing.reservationId,
-      label: existing.reservationNumber,
-      sourceKey: str(payload.clientRequestId) ? `req:${str(payload.clientRequestId)}` : `fuh:${hist.id}`
+      const hist = {
+        id: generateId('FUH'),
+        followUpId,
+        reservationId: existing.reservationId,
+        reservationNumber: existing.reservationNumber,
+        employeeId: session.user.id,
+        employeeName: session.user.name,
+        changeType: existing.employeeId === session.user.id ? 'self_edit' : 'supervisor_edit',
+        previousStatus: existing.status,
+        newStatus,
+        previousAction: existing.action,
+        newAction,
+        previousNotes: existing.notes,
+        newNotes,
+        changedAt: nowIso
+      };
+      await tx.query(
+        `INSERT INTO follow_up_history (id, follow_up_id, reservation_id, reservation_number, employee_id, employee_name, change_type, previous_status, new_status, previous_action, new_action, previous_notes, new_notes, changed_at)
+         VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::text,$12::text,$13::text,$14::timestamptz)`,
+        [hist.id, hist.followUpId, hist.reservationId, hist.reservationNumber, hist.employeeId, hist.employeeName, hist.changeType, hist.previousStatus, hist.newStatus, hist.previousAction, hist.newAction, hist.previousNotes, hist.newNotes, hist.changedAt]
+      );
+
+      const lastResQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [existing.reservationId]);
+      let updatedParentRes: Record<string, any> | null = null;
+      if (lastResQuery.rows[0]) {
+        const rObj = mapReservationRowToClient(lastResQuery.rows[0], true);
+        const effectiveResStatus = crmCore.isInactiveReservation(rObj) ? rObj.internalStatus : newStatus;
+        const lastText = newAction + (newNotes ? ` — ${newNotes}` : '');
+        const nextHistory = effectiveResStatus !== rObj.internalStatus
+          ? crmCore.appendStatusStageEntry(rObj.statusHistory || [], {
+              source: 'followup_edit',
+              previousStatus: rObj.internalStatus,
+              newStatus: effectiveResStatus,
+              changedAt: nowIso,
+              changedById: session.user.id,
+              changedByName: session.user.name,
+              note: lastText
+            })
+          : rObj.statusHistory;
+
+        await tx.query(
+          `UPDATE reservations
+           SET internal_status = $2, last_update_text = $3, last_updated_by_id = $4,
+               last_updated_by_name = $5, last_updated_at = $6, updated_at = $7::timestamptz,
+               status_history = $8::jsonb, row_version = COALESCE(row_version, 1) + 1
+           WHERE id = $1`,
+          [rObj.id, effectiveResStatus, lastText, session.user.id, session.user.name, nowIso, nowIso, JSON.stringify(nextHistory)]
+        );
+        const nextResVer = Math.max(1, Math.floor(num(rObj.rowVersion, 1))) + 1;
+        updatedParentRes = {
+          ...rObj,
+          internalStatus: effectiveResStatus,
+          lastUpdateText: lastText,
+          lastUpdatedById: session.user.id,
+          lastUpdatedByName: session.user.name,
+          lastUpdatedAt: nowIso,
+          updatedAt: nowIso,
+          statusHistory: nextHistory,
+          rowVersion: nextResVer,
+          isFollowed: true
+        };
+        await recordChangeEvent(tx, {
+          entityType: 'Reservation',
+          entityId: rObj.id,
+          operationType: 'update',
+          changedFields: ['internalStatus', 'lastUpdateText'],
+          payloadJson: { reservationId: rObj.id, internalStatus: effectiveResStatus },
+          rowVersion: nextResVer,
+          employeeId: session.user.id
+        });
+      }
+
+      await logActivity(tx, session.user, 'تعديل متابعة', 'FollowUp', existing.reservationNumber, `${existing.status} → ${newStatus}`);
+      await dispatchMentionNotifications(tx, {
+        texts: [newAction, newNotes],
+        sender: session.user,
+        entityType: 'Reservation',
+        entityId: existing.reservationId,
+        label: existing.reservationNumber,
+        sourceKey: str(payload.clientRequestId) ? `req:${str(payload.clientRequestId)}` : `fuh:${hist.id}`
+      });
+      const nextFuVer = Math.max(1, Math.floor(num(existing.rowVersion, 1))) + 1;
+      const nextFuObj = { ...existing, status: newStatus, action: newAction, notes: newNotes, updatedAt: nowIso, rowVersion: nextFuVer };
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'FollowUp',
+        entityId: followUpId,
+        operationType: 'update',
+        changedFields: ['status', 'action', 'notes'],
+        payloadJson: { followUpId, reservationId: existing.reservationId, status: newStatus },
+        rowVersion: nextFuVer,
+        employeeId: session.user.id
+      });
+      await enqueueSheetsMirror(tx, 'FollowUp', followUpId, 'updateFollowUp', nextFuObj);
+      if (updatedParentRes) {
+        await enqueueSheetsMirror(tx, 'Reservation', updatedParentRes.id, 'upsertReservation', updatedParentRes);
+      }
+      return {
+        followUp: nextFuObj,
+        history: hist,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
     });
-    const nextFuVer = Math.max(1, Math.floor(num(existing.rowVersion, 1))) + 1;
-    const chEv = await recordChangeEvent(tx, {
-      entityType: 'FollowUp',
-      entityId: followUpId,
-      operationType: 'update',
-      changedFields: ['status', 'action', 'notes'],
-      payloadJson: { followUpId, reservationId: existing.reservationId, status: newStatus },
-      rowVersion: nextFuVer,
-      employeeId: session.user.id
-    });
-    return {
-      followUp: { ...existing, status: newStatus, action: newAction, notes: newNotes, updatedAt: nowIso, rowVersion: nextFuVer },
-      history: hist,
-      _changeEventSeq: chEv?.seq,
-      _changeEventId: chEv?.eventId
-    };
+
+    void flushSheetsMirrorOutbox(executor).catch(() => undefined);
+    return out;
   });
-
-  return out;
 }
 
 export async function deleteFollowUp(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
@@ -3811,7 +3842,8 @@ export async function deleteFollowUp(executor: DbExecutor, session: AuthSession,
           await tx.query(
             `UPDATE reservations
              SET internal_status = $2, last_update_text = $3, last_updated_by_id = $4,
-                 last_updated_by_name = $5, last_updated_at = $6, updated_at = $7::timestamptz
+                 last_updated_by_name = $5, last_updated_at = $6, updated_at = $7::timestamptz,
+                 row_version = COALESCE(row_version, 1) + 1
              WHERE id = $1`,
             [rObj.id, nextStatus, nextLastText, nextUpdatedById, nextUpdatedByName, nextUpdatedAt, nowIso]
           );

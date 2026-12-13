@@ -1389,7 +1389,7 @@ test('20. Stale lock recovery never leaves retry_count=0/empty last_error & Heal
 
     const staleRecoverySql = staleSqlQueries.find((s) => s.includes('LOCK_TIMEOUT_RECOVERED') && s.includes("status = 'processing'"));
     assert.ok(staleRecoverySql, 'Stale processing lock recovery SQL must record LOCK_TIMEOUT_RECOVERED');
-    assert.ok(staleRecoverySql.includes("error_category = 'timeout'"));
+    assert.ok(staleRecoverySql.includes('error_category =') && staleRecoverySql.includes("ELSE 'timeout'"));
     assert.ok(staleRecoverySql.includes('retry_count = COALESCE(retry_count, 0) + 1'));
 
     // Health Center scan with: direct GAS auth OK, 5 aborted errors, 0 empty unknown errors, 125 sent, 10 pending, 2 retry, 1 dead_letter

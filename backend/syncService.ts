@@ -2552,6 +2552,13 @@ export function computeOutboxBackoffSeconds(retryCount: number, randomVal: numbe
   return base + jitter;
 }
 
+const COALESCEABLE_MIRROR_ACTIONS = new Set([
+  'upsertReservation',
+  'upsertEmployee',
+  'upsertProblem',
+  'upsertSetting'
+]);
+
 export async function enqueueSheetsMirror(
   client: DbClient,
   entityType: string,
@@ -2609,6 +2616,33 @@ export async function enqueueSheetsMirror(
       undefined
     );
   }
+  if (COALESCEABLE_MIRROR_ACTIONS.has(cleanAction) && str(entityType) && str(entityId)) {
+    await runWithSavepoint(
+      client,
+      'enqueue_sheets_mirror_coalesce',
+      async () => {
+        await client.query(
+          `WITH ranked AS (
+             SELECT id,
+                    ROW_NUMBER() OVER (
+                      ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id DESC
+                    ) AS rn
+             FROM sheets_mirror_outbox
+             WHERE status = 'pending'
+               AND COALESCE(retry_count, 0) = 0
+               AND locked_at IS NULL
+               AND entity_type = $1::text
+               AND entity_id = $2::text
+               AND action = $3::text
+           )
+           DELETE FROM sheets_mirror_outbox
+           WHERE id IN (SELECT id FROM ranked WHERE rn > 1)`,
+          [str(entityType), str(entityId), cleanAction]
+        );
+      },
+      undefined
+    );
+  }
   return { enqueued: true, outboxId };
 }
 
@@ -2616,6 +2650,45 @@ export async function enqueueSheetsMirrorBatch(
   client: DbClient,
   items: Array<{ entityType: string; entityId: string; action: string; payload: Record<string, any> }>
 ): Promise<{ enqueuedCount: number; blockedCount: number }> {
+  const preFiltered: Array<{
+    entityType: string;
+    entityId: string;
+    action: string;
+    payload: Record<string, any>;
+    idempotencyKey: string;
+    correlationId: string;
+  }> = [];
+  const coalesceLatestIdx = new Map<string, number>();
+  let blockedCount = 0;
+
+  for (const item of items) {
+    const cleanAction = str(item.action);
+    if (cleanAction === 'deleteAllReservations' || /^bulk.*delete/i.test(cleanAction)) {
+      blockedCount++;
+      continue;
+    }
+    const entityType = str(item.entityType);
+    const entityId = str(item.entityId);
+    const idempotencyKey = buildOutboxIdempotencyKey(entityType, entityId, cleanAction, item.payload);
+    const entry = {
+      entityType,
+      entityId,
+      action: cleanAction,
+      payload: item.payload || {},
+      idempotencyKey,
+      correlationId: str(item.payload?.correlationId)
+    };
+    if (COALESCEABLE_MIRROR_ACTIONS.has(cleanAction) && entityType && entityId) {
+      const coalesceKey = `${entityType}|${entityId}|${cleanAction}`;
+      if (coalesceLatestIdx.has(coalesceKey)) {
+        preFiltered[coalesceLatestIdx.get(coalesceKey)!] = entry;
+        continue;
+      }
+      coalesceLatestIdx.set(coalesceKey, preFiltered.length);
+    }
+    preFiltered.push(entry);
+  }
+
   const safeRows: Array<{
     id: string;
     entityType: string;
@@ -2626,25 +2699,17 @@ export async function enqueueSheetsMirrorBatch(
     correlationId: string;
   }> = [];
   const seenKeys = new Set<string>();
-  let blockedCount = 0;
-
-  for (const item of items) {
-    const cleanAction = str(item.action);
-    if (cleanAction === 'deleteAllReservations' || /^bulk.*delete/i.test(cleanAction)) {
-      blockedCount++;
-      continue;
-    }
-    const idempotencyKey = buildOutboxIdempotencyKey(item.entityType, item.entityId, cleanAction, item.payload);
-    if (seenKeys.has(idempotencyKey)) continue;
-    seenKeys.add(idempotencyKey);
+  for (const entry of preFiltered) {
+    if (seenKeys.has(entry.idempotencyKey)) continue;
+    seenKeys.add(entry.idempotencyKey);
     safeRows.push({
       id: generateId('MIR'),
-      entityType: str(item.entityType),
-      entityId: str(item.entityId),
-      action: cleanAction,
-      payloadJson: JSON.stringify(item.payload || {}),
-      idempotencyKey,
-      correlationId: str(item.payload?.correlationId)
+      entityType: entry.entityType,
+      entityId: entry.entityId,
+      action: entry.action,
+      payloadJson: JSON.stringify(entry.payload || {}),
+      idempotencyKey: entry.idempotencyKey,
+      correlationId: entry.correlationId
     });
   }
 
@@ -2684,6 +2749,37 @@ export async function enqueueSheetsMirrorBatch(
       },
       undefined
     );
+    const coalesceChunk = chunk.filter((r) => COALESCEABLE_MIRROR_ACTIONS.has(r.action) && r.entityId);
+    if (coalesceChunk.length > 0) {
+      await runWithSavepoint(
+        client,
+        'enqueue_sheets_mirror_batch_coalesce',
+        async () => {
+          await client.query(
+            `WITH ranked AS (
+               SELECT id,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY entity_type, entity_id, action
+                        ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id DESC
+                      ) AS rn
+               FROM sheets_mirror_outbox
+               WHERE status = 'pending'
+                 AND COALESCE(retry_count, 0) = 0
+                 AND locked_at IS NULL
+                 AND action = ANY($1::text[])
+                 AND entity_id = ANY($2::text[])
+             )
+             DELETE FROM sheets_mirror_outbox
+             WHERE id IN (SELECT id FROM ranked WHERE rn > 1)`,
+            [
+              Array.from(new Set(coalesceChunk.map((r) => r.action))),
+              Array.from(new Set(coalesceChunk.map((r) => r.entityId)))
+            ]
+          );
+        },
+        undefined
+      );
+    }
   }
   return { enqueuedCount: safeRows.length, blockedCount };
 }
@@ -4159,26 +4255,48 @@ async function flushSheetsMirrorOutboxInternal(
                        WHEN COALESCE(NULLIF(TRIM(last_error), ''), '') <> '' THEN last_error
                        ELSE 'LOCK_TIMEOUT_RECOVERED: انتهت مهلة قفل المعالجة (>5 دقائق) قبل اكتمال الاستجابة من Apps Script.'
                      END,
-                     error_category = 'timeout',
+                     error_category = CASE
+                       WHEN COALESCE(NULLIF(TRIM(last_error), ''), '') <> '' THEN (
+                         CASE
+                           WHEN COALESCE(NULLIF(TRIM(error_category), ''), '') <> '' THEN error_category
+                           WHEN last_error ~* 'UNAUTHORIZED|SYNC_API_SECRET|FORBIDDEN|HTTP_401|HTTP_403|غير صالح|غير متطابق' THEN 'auth'
+                           WHEN last_error ~* 'non-frozen|الصفوف المجمدة|delete all' THEN 'sheet_frozen'
+                           WHEN last_error ~* 'VALIDATION_ERROR|BLOCKED_BULK_DELETE|QUARANTINED_BULK_DELETE|HTTP_400|HTTP_404|HTTP_422' THEN 'validation'
+                           WHEN last_error ~* 'RATE_LIMIT|429' THEN 'rate_limit'
+                           WHEN last_error ~* 'HTTP 5\d{2}|500|502|503' THEN 'upstream_5xx'
+                           WHEN last_error ~* 'ECONN|ENOTFOUND|FETCH|NETWORK' THEN 'network'
+                           ELSE 'timeout'
+                         END
+                       )
+                       ELSE 'timeout'
+                     END,
                      last_attempt_at = COALESCE(last_attempt_at, locked_at, NOW()),
                      finished_at = NOW(),
                      next_retry_at = NOW() + INTERVAL '30 seconds',
                      locked_at = NULL,
                      worker_id = '',
                      updated_at = NOW(),
-                     last_error_details_json = jsonb_build_object(
-                       'errorName', 'LockTimeoutError',
-                       'errorMessage', 'LOCK_TIMEOUT_RECOVERED: stale processing lock exceeded 5 minutes',
-                       'category', 'timeout',
-                       'correlationId', $1::text,
-                       'timestamp', NOW()::text
-                     ),
+                     last_error_details_json = CASE
+                       WHEN COALESCE(NULLIF(TRIM(last_error), ''), '') <> '' AND last_error_details_json IS NOT NULL
+                         THEN last_error_details_json
+                       ELSE jsonb_build_object(
+                         'errorName', 'LockTimeoutError',
+                         'errorMessage', 'LOCK_TIMEOUT_RECOVERED: stale processing lock exceeded 5 minutes',
+                         'category', 'timeout',
+                         'correlationId', $1::text,
+                         'timestamp', NOW()::text
+                       )
+                     END,
                      error_history_json = COALESCE(error_history_json, '[]'::jsonb) || jsonb_build_array(
                        jsonb_build_object(
                          'at', NOW()::text,
                          'attempt', COALESCE(retry_count, 0) + 1,
                          'error', 'LOCK_TIMEOUT_RECOVERED: stale processing lock exceeded 5 minutes',
-                         'category', 'timeout',
+                         'category', CASE
+                           WHEN COALESCE(NULLIF(TRIM(last_error), ''), '') <> '' AND COALESCE(NULLIF(TRIM(error_category), ''), '') <> ''
+                             THEN error_category
+                           ELSE 'timeout'
+                         END,
                          'permanent', false,
                          'correlationId', $1::text
                        )

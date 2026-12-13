@@ -749,9 +749,70 @@ function handleNeonMirrorSync_(payload, reqMeta) {
           hasProblem: data.hasProblem ? 'true' : 'false'
         }));
         resMeta.push({ item: item, index: i, idempKey: idempKey, action: action, entityId: entityIdVal });
-      } else if (action === 'appendFollowUp' && data.id) {
-        fuBatch.push(data);
+      } else if ((action === 'appendFollowUp' || action === 'updateFollowUp') && (data.id || data.followUpId)) {
+        var fuMirrorObj = Object.assign({}, data, { id: normalizeStr(data.id || data.followUpId) });
+        fuBatch.push(fuMirrorObj);
         fuMeta.push({ item: item, index: i, idempKey: idempKey, action: action, entityId: entityIdVal });
+      } else if (action === 'deleteFollowUp' && (data.id || data.followUpId || entityIdVal)) {
+        try {
+          var delFuId = normalizeStr(data.id || data.followUpId || entityIdVal);
+          var existingFuRec = typeof findRecordById === 'function'
+            ? findRecordById(RG_SHEETS.FOLLOWUPS, 'id', delFuId, true)
+            : null;
+          var parentResId = normalizeStr((existingFuRec && existingFuRec.reservationId) || data.reservationId || '');
+          if (typeof deleteRecordsWhere_ === 'function') {
+            deleteRecordsWhere_(RG_SHEETS.FOLLOWUP_HISTORY, function (h) {
+              return h && normalizeStr(h.followUpId) === delFuId;
+            });
+          }
+          if (typeof deleteRecordByKey === 'function') {
+            deleteRecordByKey(RG_SHEETS.FOLLOWUPS, 'id', delFuId);
+          }
+          if (parentResId && typeof findRecordById === 'function' && typeof updateRecordByKey === 'function') {
+            var parentResRec = findRecordById(RG_SHEETS.RESERVATIONS, 'id', parentResId, true);
+            if (parentResRec) {
+              var allFus = typeof readAllRecords === 'function' ? readAllRecords(RG_SHEETS.FOLLOWUPS, true) : [];
+              var remainingFus = allFus
+                .filter(function (f) { return f && normalizeStr(f.reservationId) === parentResId; })
+                .sort(function (a, b) { return String(b.createdAt || '').localeCompare(String(a.createdAt || '')); });
+              var latestRem = remainingFus.length > 0 ? remainingFus[0] : null;
+              var nextLastTxt = latestRem
+                ? (String(latestRem.action || '') + (latestRem.notes ? ' — ' + latestRem.notes : ''))
+                : '';
+              var isResActive = typeof classifyReservationLifecycleGs_ === 'function'
+                ? classifyReservationLifecycleGs_(parentResRec) === 'active'
+                : true;
+              var parentPatch = {
+                lastUpdateText: nextLastTxt,
+                lastUpdatedById: latestRem ? (latestRem.employeeId || '') : '',
+                lastUpdatedByName: latestRem ? (latestRem.employeeName || '') : '',
+                lastUpdatedAt: latestRem ? (latestRem.createdAt || '') : '',
+                updatedAt: nowIso()
+              };
+              if (isResActive) {
+                var isBlockedSt = typeof isManualBlockedWorkflowStatusGs_ === 'function'
+                  ? isManualBlockedWorkflowStatusGs_(latestRem && latestRem.status)
+                  : false;
+                parentPatch.internalStatus = (latestRem && latestRem.status && !isBlockedSt)
+                  ? latestRem.status
+                  : 'بانتظار المتابعة';
+              }
+              updateRecordByKey(RG_SHEETS.RESERVATIONS, 'id', parentResId, parentPatch);
+            }
+          }
+          if (typeof bumpCacheVersion_ === 'function') {
+            bumpCacheVersion_('FU');
+            bumpCacheVersion_('RES');
+          }
+          applied++;
+          if (idempKey) immediateAppliedReceipts.push({ key: idempKey, action: action, entityId: entityIdVal || delFuId, correlationId: reqCid });
+          recordResult_(item, i, 'applied', '');
+        } catch (delFuErr) {
+          var delFuMsg = String(delFuErr && delFuErr.message ? delFuErr.message : delFuErr);
+          errors.push(delFuMsg);
+          failedItems.push({ id: item.id || '', index: i, error: delFuMsg });
+          recordResult_(item, i, 'failed', delFuMsg);
+        }
       } else if (action === 'upsertProblem' && data.id) {
         prbBatch.push(Object.assign({}, data, {
           assignedEmployeeIds: JSON.stringify(Array.isArray(data.assignedEmployeeIds) ? data.assignedEmployeeIds : []),

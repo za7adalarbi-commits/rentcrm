@@ -7,33 +7,11 @@ import crmHandler from './api/crm.js';
 import healthHandler from './api/health.js';
 import syncHandler from './api/sync.js';
 import versionHandler from './api/version.js';
-import { crmCore, requireAuth } from './backend/auth.js';
+import { crmCore, isSseEventAllowedForSession, requireAuth } from './backend/auth.js';
 import { startAutoSyncWorker, stopAutoSyncWorker } from './backend/autoSyncWorker.js';
 import { closePool, createPgExecutor, ensureSchemaInitialized, getDirectDatabaseUrl, isDatabaseConfigured } from './backend/db.js';
-import { ensurePgRealtimeListener, stopPgRealtimeListener, subscribeCrmEvents, type CrmRealtimeEvent } from './backend/realtime.js';
+import { ensurePgRealtimeListener, stopPgRealtimeListener, subscribeCrmEvents } from './backend/realtime.js';
 import { attachAppVersionHeaders } from './backend/versionManifest.js';
-
-function isSseEventAllowedForSession(ev: CrmRealtimeEvent, session: any): boolean {
-  if (!session || !session.user) return true;
-  const user = session.user;
-  const userId = String(user?.id || '').trim();
-  const roleKey = typeof crmCore.normalizeRoleKey === 'function'
-    ? crmCore.normalizeRoleKey(user?.role)
-    : String(user?.role || '').trim().toLowerCase();
-  const isPrivileged = roleKey === 'developer' || roleKey === 'admin' || roleKey === 'general_manager' || roleKey === 'supervisor';
-  if (isPrivileged) return true;
-
-  const entityLower = String(ev?.entityType || '').trim().toLowerCase();
-  if (entityLower === 'activitylog' || entityLower === 'activity_log') {
-    return typeof crmCore.canUserPerform === 'function' && crmCore.canUserPerform(user, 'view_activity');
-  }
-  if (entityLower === 'employee' || entityLower === 'role' || entityLower === 'permission') {
-    const canManage = typeof crmCore.canUserPerform === 'function' && crmCore.canUserPerform(user, 'manage_employees');
-    if (canManage) return true;
-    return Array.isArray(ev?.entityIds) && ev.entityIds.some((id) => String(id || '').trim() === userId);
-  }
-  return true;
-}
 
 if (
   process.env.VERCEL !== '1' &&
@@ -162,6 +140,12 @@ async function startServer() {
   const rootDir = import.meta.dirname || process.cwd();
 
   app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '5mb' }));
   app.use(express.text({ type: 'text/plain', limit: '5mb' }));
   app.use(gzipResponseMiddleware);
@@ -282,7 +266,7 @@ async function startServer() {
 
     const unsubscribe = subscribeCrmEvents((ev) => {
       if (res.writableEnded) return;
-      if (!isSseEventAllowedForSession(ev, authedSession)) return;
+      if (authedSession && !isSseEventAllowedForSession(ev, authedSession)) return;
       const seqVal = Number(ev.seq || ev.version || 0) || 0;
       if (seqVal > lastSeq) lastSeq = seqVal;
       const enriched = {

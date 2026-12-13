@@ -514,6 +514,9 @@
   var sseEventDedupState = { ids: {}, order: [] };
   var pendingDeltaTriggerAt = 0;
   var lastDeltaLatencySamples = [];
+  var lastDeltaDurationMs = 0;
+  var lastSseLatencyMs = 0;
+  var avgSseLatencyMs = 0;
   var lastConflictModalOpenAt = 0;
   var syncBroadcastChannel = null;
   var BC_PING_KEY = 'rg_crm_bc_ping';
