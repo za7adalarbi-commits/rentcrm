@@ -1054,6 +1054,7 @@ export async function getSheetsSyncControlStatus(
   };
 }
 
+
 export async function setSheetsMirrorPausedState(
   executor: DbExecutor,
   session: AuthSession,
@@ -1062,7 +1063,13 @@ export async function setSheetsMirrorPausedState(
 ) {
   assertDeveloperPreviewAccess(session);
 
-  const actorName = str(session.user?.name || session.user?.username || session.user?.id || 'DEVELOPER');
+  const actorName = str(
+    session.user?.name ||
+    session.user?.username ||
+    session.user?.id ||
+    'DEVELOPER'
+  );
+
   const nowIso = new Date().toISOString();
   const cleanReason = str(reason).slice(0, 240);
 
@@ -1073,6 +1080,7 @@ export async function setSheetsMirrorPausedState(
       ['sheets_mirror_paused_by', paused ? actorName : ''],
       ['sheets_mirror_pause_reason', paused ? cleanReason : '']
     ];
+
     for (const [k, v] of entries) {
       await tx.query(
         `INSERT INTO settings (key, value, updated_by, updated_at)
@@ -1088,8 +1096,11 @@ export async function setSheetsMirrorPausedState(
     await tx.query(
       `INSERT INTO activity_log (
          id, user_id, user_name, user_role, action_type, entity_type, entity_id,
-         details, changes, log_date, log_time, created_at
-       ) VALUES ($1,$2,$3,$4,$5,'Settings','sheets_mirror_paused',$6,'[]'::jsonb,$7,$8,$9::timestamptz)`,
+         details, changes, operation_source, log_date, log_time, created_at
+       ) VALUES (
+         $1, $2, $3, $4, $5, 'Settings', 'sheets_mirror_paused',
+         $6, '[]'::jsonb, 'ui', $7, $8, $9::timestamptz
+       )`,
       [
         `ACT_${Date.now().toString(36).toUpperCase()}_${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
         str(session.user?.id),
@@ -1103,13 +1114,13 @@ export async function setSheetsMirrorPausedState(
         nowIso.slice(11, 19),
         nowIso
       ]
-    ).catch(() => undefined);
+    );
   });
 
   const controlStatus = await getSheetsSyncControlStatus(executor, session);
+
   return {
     paused,
     controlStatus
   };
 }
-

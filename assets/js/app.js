@@ -512,8 +512,10 @@
       };
   var lastUpdateManifest = null;
   var sseEventDedupState = { ids: {}, order: [] };
-  var pendingDeltaTriggerAt = 0;
   var lastDeltaLatencySamples = [];
+  var lastDeltaDurationMs = 0;
+  var lastSseLatencyMs = 0;
+  var avgSseLatencyMs = 0;
   var lastConflictModalOpenAt = 0;
   var syncBroadcastChannel = null;
   var BC_PING_KEY = 'rg_crm_bc_ping';
@@ -6680,14 +6682,6 @@
 
       lastDeltaDurationMs = Math.max(1, Date.now() - deltaStartedAtMs);
       processedEventsCount += totalProcessedThisRun;
-      if (pendingDeltaTriggerAt > 0) {
-        var triggerLat = Math.max(1, Date.now() - pendingDeltaTriggerAt);
-        pendingDeltaTriggerAt = 0;
-        lastSseLatencyMs = triggerLat;
-        lastDeltaLatencySamples.push(triggerLat);
-        if (lastDeltaLatencySamples.length > 20) lastDeltaLatencySamples.shift();
-        avgSseLatencyMs = Math.round(lastDeltaLatencySamples.reduce(function (a, b) { return a + b; }, 0) / lastDeltaLatencySamples.length);
-      }
 
       setRealtimeFsmState('SYNCED', {
         transport: sseConnected ? 'sse' : 'polling',
@@ -6819,7 +6813,6 @@
     }
 
     receivedEventsCount += 1;
-    pendingDeltaTriggerAt = (evData && Number(evData.emittedAtMs || 0) > 0) ? Number(evData.emittedAtMs) : Date.now();
     if (evData && Number(evData.emittedAtMs || 0) > 0) {
       var directSseLat = Math.max(1, Date.now() - Number(evData.emittedAtMs));
       if (directSseLat < 120000) {

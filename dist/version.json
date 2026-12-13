@@ -1,10 +1,10 @@
 {
-  "version": "202612120427-6514c7",
-  "buildId": "202612120427-6514c7",
-  "builtAt": "2026-12-12T04:27:41.511Z",
-  "releaseDate": "2026-12-12T04:27:41.511Z",
-  "currentVersion": "202612120427-6514c7",
-  "latestVersion": "202612120427-6514c7",
+  "version": "202612131345-f89776",
+  "buildId": "202612131345-f89776",
+  "builtAt": "2026-12-13T13:45:26.311Z",
+  "releaseDate": "2026-12-13T13:45:26.311Z",
+  "currentVersion": "202612131345-f89776",
+  "latestVersion": "202612131345-f89776",
   "minSupportedVersion": "2026.01.0",
   "changelog": [
     "Silent background asset prefetching with SHA-256 verification and safe update activation guard",
@@ -12,8 +12,8 @@
     "Transactional PostgreSQL change_events stream with OCC row_version conflict resolution and 13-module delta sync"
   ],
   "packageUrl": "/version.json",
-  "bundleSizeBytes": 5848419,
-  "integrityHash": "b77d89913863dfdd7652efdd10d43c11977d1c7cb694b51ec1bb0965ec6b5b35",
+  "bundleSizeBytes": 5848073,
+  "integrityHash": "bd7a8b7db91d6dbce9ff86d7153aac0180cbde75bff0ec563b5174e3e07545a5",
   "assets": {
     "/assets/css/dashboard.css": {
       "size": 71356,
@@ -44,8 +44,8 @@
       "sha256": "7f106bcc47caf39ae52e76cafecd1cdc30b981303d6139f9134a2c2ba5be5ead"
     },
     "/assets/js/app.js": {
-      "size": 245953,
-      "sha256": "5cb37c627ec99a843607dc350c390dae06c2d39f6c426bf6638c002d3366801a"
+      "size": 245607,
+      "sha256": "993feb4d9f7a39c10b284254ecf4f5f0352945397e01109485f98c1587c66c82"
     },
     "/assets/js/auth.js": {
       "size": 3549,
@@ -157,7 +157,7 @@
     },
     "/index.html": {
       "size": 8139,
-      "sha256": "47fd3df0f32d61380bb2d2a841d10c3eb502cafd97bbf240bbe0f28437fe15c7"
+      "sha256": "d41dd4a1e5bdd4794d15a449bb7b2fd5b23ad0c645ca4ba5c9cc1bd8882813b8"
     }
   },
   "env": "production"
