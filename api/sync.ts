@@ -70,7 +70,11 @@ export default async function handler(req: any, res: any) {
     const body = parseBody(req.body);
     const providedSecret = extractProvidedSecret(req, body);
 
-    if (!expectedSecret || !verifySharedSecret(providedSecret, expectedSecret)) {
+    const cronSecret = sanitizeSecretToken(process.env.CRON_SECRET);
+    const authValidForSync = Boolean(expectedSecret && verifySharedSecret(providedSecret, expectedSecret));
+    const authValidForCron = Boolean(cronSecret && verifySharedSecret(providedSecret, cronSecret));
+
+    if (!authValidForSync && !authValidForCron) {
       res.status(401).json({
         success: false,
         message: 'UNAUTHORIZED: مفتاح المزامنة SYNC_API_SECRET غير صالح.',
@@ -81,6 +85,27 @@ export default async function handler(req: any, res: any) {
     }
 
     if (req.method === 'GET') {
+      const getAction = String(req.query?.action || '').trim();
+      if (getAction === 'runAutoSyncTick') {
+        const cycleResult = await runAutoSyncCycle(executor, { forceDue: String(req.query?.forceDue || '') === 'true' });
+        const mirrorResult = await flushSheetsMirrorOutbox(executor).catch(() => ({ sent: 0, failed: 0, skipped: true }));
+        res.status(200).json({
+          success: true,
+          message: 'تم تنفيذ دورة المزامنة التلقائية الخلفية ومعالجة Outbox.',
+          data: { cycle: cycleResult, mirrorOutbox: mirrorResult },
+          error: null
+        });
+        return;
+      }
+      if (!authValidForSync) {
+        res.status(401).json({
+          success: false,
+          message: 'UNAUTHORIZED: مفتاح المزامنة SYNC_API_SECRET غير صالح.',
+          data: null,
+          error: 'UNAUTHORIZED'
+        });
+        return;
+      }
       const source = String(req.query?.source || 'google_apps_script').trim();
       const ck = await executor.query(
         `SELECT * FROM sync_checkpoints WHERE source = $1 LIMIT 1`,
@@ -91,6 +116,16 @@ export default async function handler(req: any, res: any) {
         message: 'تم جلب حالة نقطة المزامنة.',
         data: ck.rows[0] || null,
         error: null
+      });
+      return;
+    }
+
+    if (!authValidForSync) {
+      res.status(401).json({
+        success: false,
+        message: 'UNAUTHORIZED: مفتاح المزامنة SYNC_API_SECRET غير صالح.',
+        data: null,
+        error: 'UNAUTHORIZED'
       });
       return;
     }

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { DbClient, DbExecutor } from './db.js';
-import { isDatabaseConfigured } from './db.js';
+import { getDatabaseUrl, isDatabaseConfigured, isSupabaseHostUrl } from './db.js';
 import { FIXED_SERVER_CONFIG, type FixedConnectionMode } from './fixedConfig.js';
 import {
   buildRentalGateEndpointUrl,
@@ -8,6 +8,23 @@ import {
   normalizeMode,
   normalizeRgApiBaseUrl
 } from './coreBinding.js';
+
+function resolveEffectivePostgresOrAppMode(
+  dbMode: FixedConnectionMode,
+  fixedMode: FixedConnectionMode,
+  envMode: FixedConnectionMode,
+  fallbackIfUnconfigured: FixedConnectionMode
+): FixedConnectionMode {
+  if (dbMode === 'sandbox' || dbMode === 'gas') return dbMode;
+  if (isDatabaseConfigured()) {
+    const isSupa = isSupabaseHostUrl(getDatabaseUrl());
+    if (isSupa && envMode !== 'gas' && envMode !== 'sandbox') {
+      return 'supabase';
+    }
+    return dbMode || envMode || fixedMode || (isSupa ? 'supabase' : 'neon');
+  }
+  return dbMode || envMode || fixedMode || fallbackIfUnconfigured;
+}
 
 export { buildRentalGateEndpointUrl, DEFAULT_RG_API_BASE_URL, normalizeRgApiBaseUrl };
 
@@ -533,7 +550,12 @@ export async function getGasAuthFlowDiagnostics(executor?: DbClient): Promise<Ga
         vercelEnv: resolvedEnvLabel,
         region: String(process.env.VERCEL_REGION || process.env.CLOUD_RUN_REGION || process.env.FUNCTION_REGION || '').trim(),
         hasRgEncryptionKey: Boolean(String(process.env.RG_ENCRYPTION_KEY || '').trim()),
-        resolvedMode: dbMode || normalizeMode(FIXED_SERVER_CONFIG.mode || process.env.CONNECTION_MODE) || (isDatabaseConfigured() ? 'neon' : '')
+        resolvedMode: resolveEffectivePostgresOrAppMode(
+          dbMode,
+          normalizeMode(FIXED_SERVER_CONFIG.mode),
+          normalizeMode(process.env.CONNECTION_MODE),
+          ''
+        )
       };
     })(),
     requestContract: {
@@ -650,7 +672,12 @@ export async function resolveServerConfig(executor: DbClient): Promise<ResolvedS
   const dbBaseUrl = rawDbBase ? normalizeRgApiBaseUrl(rawDbBase) : '';
 
   const gasWebAppUrl = dbMode === 'sandbox' ? '' : (dbGasUrl || envGasUrl || fixedGasUrl);
-  const mode = dbMode || fixedMode || envMode || (isDatabaseConfigured() ? 'neon' : (gasWebAppUrl ? 'gas' : 'sandbox'));
+  const mode = resolveEffectivePostgresOrAppMode(
+    dbMode,
+    fixedMode,
+    envMode,
+    gasWebAppUrl ? 'gas' : 'sandbox'
+  );
 
   return {
     mode,
@@ -691,7 +718,12 @@ export async function readPublicHealthAutoBind(
   }
 
   const resolvedGasUrl = dbMode === 'sandbox' ? '' : (dbGasUrl || envGasUrl || fixedGasUrl);
-  const resolvedMode = dbMode || fixedMode || (isDatabaseConfigured() ? 'neon' : (resolvedGasUrl ? 'gas' : ''));
+  const resolvedMode = resolveEffectivePostgresOrAppMode(
+    dbMode,
+    normalizeMode(FIXED_SERVER_CONFIG.mode),
+    normalizeMode(process.env.CONNECTION_MODE),
+    resolvedGasUrl ? 'gas' : ''
+  );
   return {
     mode: resolvedMode,
     gasWebAppUrl: resolvedMode === 'sandbox' ? '' : resolvedGasUrl

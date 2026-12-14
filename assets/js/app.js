@@ -517,6 +517,9 @@
   var lastDeltaDurationMs = 0;
   var lastSseLatencyMs = 0;
   var avgSseLatencyMs = 0;
+  var receivedEventsCount = 0;
+  var processedEventsCount = 0;
+  var failedEventsCount = 0;
   var lastConflictModalOpenAt = 0;
   var syncBroadcastChannel = null;
   var BC_PING_KEY = 'rg_crm_bc_ping';

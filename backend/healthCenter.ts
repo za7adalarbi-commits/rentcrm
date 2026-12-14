@@ -413,7 +413,8 @@ export function diffSchemaManifest(
   liveIndexes: LiveIndexRecord[],
   appliedMigrations: Array<{ id: string; description?: string; applied_at?: any }>,
   liveFkDetails: LiveFkDetailRecord[] = [],
-  liveTriggers: LiveTriggerRecord[] = []
+  liveTriggers: LiveTriggerRecord[] = [],
+  options: { triggersChecked?: boolean } = {}
 ) {
   const liveTableSet = new Set(liveTableNames.map((t) => str(t).toLowerCase()).filter(Boolean));
   const liveColsByTable = new Map<string, Map<string, { dataType: string; isNullable: boolean }>>();
@@ -524,7 +525,7 @@ export function diffSchemaManifest(
       extraTables.push({
         table: lt,
         isSampleTable: isSample,
-        note: isSample ? 'جدول تجريبي افتراضي من Neon — لا يؤثر على التشغيل ولا يُحذف تلقائياً' : 'جدول غير معرّف في schemaSql.ts'
+        note: isSample ? 'جدول تجريبي افتراضي — لا يؤثر على التشغيل ولا يُحذف تلقائياً' : 'جدول غير معرّف في schemaSql.ts'
       });
     }
   }
@@ -555,9 +556,9 @@ export function diffSchemaManifest(
     }
   }
 
-  // Verify database triggers when trigger inspection rows are provided
+  // Verify database triggers when trigger inspection ran or trigger rows are provided
   const missingTriggers: Array<{ trigger: string; table: string; codeRefs: string[] }> = [];
-  if (Array.isArray(liveTriggers) && liveTriggers.length > 0) {
+  if (options?.triggersChecked || (Array.isArray(liveTriggers) && liveTriggers.length > 0)) {
     const liveTrigKeys = new Set(
       liveTriggers.map((tr) => `${str(tr.table_name).toLowerCase()}:${str(tr.trigger_name).toLowerCase()}`)
     );
@@ -1055,16 +1056,18 @@ async function collectDatabaseHealth(executor: DbExecutor) {
   const dbSessionUtilizationPct = maxConnections > 0
     ? Math.min(100, Math.round((activityStats.total / maxConnections) * 100))
     : 0;
+  const activeAcqTimeouts = Number(poolMetrics.activeAcquisitionTimeouts ?? 0);
   const nearConnectionLimit = Boolean(
     poolMetrics.poolExhausted ||
     poolMetrics.poolNearLimit ||
+    activeAcqTimeouts > 0 ||
     dbSessionUtilizationPct >= 80 ||
     activityStats.waiting > 0
   );
   const connectionWarning = !connected
     ? ''
-    : (poolMetrics.poolExhausted
-      ? `تحذير حرج: تشبع في Connection Pool (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · انتظار: ${poolMetrics.waitingCount} · أخطاء انتهاء مهلة: ${poolMetrics.connectionAcquisitionTimeouts}).`
+    : ((poolMetrics.poolExhausted || activeAcqTimeouts > 0)
+      ? `تحذير حرج: تشبع في Connection Pool (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · انتظار: ${poolMetrics.waitingCount} · مهل نشطة: ${activeAcqTimeouts}).`
       : (dbSessionUtilizationPct >= 80
         ? `تحذير: جلسات قاعدة البيانات النشطة تقترب من الحد الآمن (${activityStats.total}/${maxConnections} — ${dbSessionUtilizationPct}%).`
         : (poolMetrics.poolNearLimit
@@ -1080,12 +1083,12 @@ async function collectDatabaseHealth(executor: DbExecutor) {
       detail: probeError || 'DATABASE_PING_FAILED'
     });
   } else {
-    if (poolMetrics.poolExhausted || poolMetrics.connectionAcquisitionTimeouts > 0 || dbSessionUtilizationPct >= 95) {
+    if (poolMetrics.poolExhausted || activeAcqTimeouts > 0 || dbSessionUtilizationPct >= 95) {
       dbStatusReasons.push({
         severity: 'critical',
         checkKey: 'pool_exhaustion',
         summary: `تشبع حرج في اتصالات قاعدة البيانات (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · إشغال الخادم ${dbSessionUtilizationPct}%)`,
-        detail: connectionWarning || `timeouts=${poolMetrics.connectionAcquisitionTimeouts}`
+        detail: connectionWarning || `activeTimeouts=${activeAcqTimeouts} (historical=${poolMetrics.connectionAcquisitionTimeouts})`
       });
     } else if (poolMetrics.poolNearLimit || poolMetrics.waitingCount > 0 || dbSessionUtilizationPct >= 80) {
       dbStatusReasons.push({
@@ -1093,6 +1096,13 @@ async function collectDatabaseHealth(executor: DbExecutor) {
         checkKey: 'pool_pressure',
         summary: `ضغط مرتفع على Connection Pool (${poolMetrics.totalCount}/${poolMetrics.maxPoolSize} · انتظار ${poolMetrics.waitingCount})`,
         detail: connectionWarning || undefined
+      });
+    } else if (poolMetrics.connectionAcquisitionTimeouts > 0) {
+      dbStatusReasons.push({
+        severity: 'info',
+        checkKey: 'pool_exhaustion_historical',
+        summary: `تم تسجيل ${poolMetrics.connectionAcquisitionTimeouts} مهلة اتصال سابقة وتعافى الـ Pool حالياً`,
+        detail: poolMetrics.lastAcquisitionTimeoutAt ? `آخر مهلة: ${poolMetrics.lastAcquisitionTimeoutAt}` : undefined
       });
     }
     if (dbStats.deadlocks > 0) {
@@ -1162,7 +1172,7 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     : (recentUnresolvedErrors[0] || (lastSqlError ? { message: lastSqlError.message, at: lastSqlError.createdAt || checkedAt, category: 'sql' } : null));
   const errorCategory = !connected
     ? 'connection'
-    : (poolMetrics.connectionAcquisitionTimeouts > 0 || poolMetrics.poolExhausted || poolMetrics.poolErrorsCount > 0
+    : (activeAcqTimeouts > 0 || poolMetrics.poolExhausted || poolMetrics.poolErrorsCount > 0
       ? 'connection'
       : (activeTxErrors > 0
         ? 'transaction'
@@ -1231,12 +1241,14 @@ async function collectDatabaseHealth(executor: DbExecutor) {
     latestFailure,
     errorCategory,
     affectedComponent:
-      providerInfo.provider === 'layerbase'
-        ? 'layerbase_postgresql'
-        : providerInfo.provider === 'neon'
-          ? 'neon_postgresql'
-          : 'postgresql',
-    errorCount: active24hCount + queryErrors.length + poolMetrics.sqlErrorsCount + poolMetrics.connectionAcquisitionTimeouts + (probeError ? 1 : 0),
+      providerInfo.provider === 'supabase'
+        ? 'supabase_postgresql'
+        : providerInfo.provider === 'layerbase'
+          ? 'layerbase_postgresql'
+          : providerInfo.provider === 'neon'
+            ? 'neon_postgresql'
+            : 'postgresql',
+    errorCount: active24hCount + queryErrors.length + poolMetrics.sqlErrorsCount + activeAcqTimeouts + (probeError ? 1 : 0),
     recommendedAction,
     repairHistory: []
   };
@@ -1318,7 +1330,8 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
     idxQ.rows || [],
     migQ.rows || [],
     fkQ.rows || [],
-    trigQ.rows || []
+    trigQ.rows || [],
+    { triggersChecked: !queryErrors.some((e) => e.step === 'triggers') }
   );
 
   let finalStatus: HealthStatus = diff.status;
@@ -1378,6 +1391,14 @@ async function collectSchemaIntegrity(executor: DbExecutor) {
   }
   if (diff.missingIndexes.length > 0) {
     schemaStatusReasons.push({ severity: 'warning', checkKey: 'missing_indexes', summary: `يوجد ${diff.missingIndexes.length} فهرس (Index) غير منشأ` });
+  }
+  if (diff.missingTriggers.length > 0) {
+    schemaStatusReasons.push({
+      severity: 'warning',
+      checkKey: 'missing_triggers',
+      summary: `يوجد ${diff.missingTriggers.length} Trigger مفقود لتحديث row_version تلقائياً`,
+      detail: diff.missingTriggers.slice(0, 6).map((t) => `${t.table}.${t.trigger}`).join(', ')
+    });
   }
 
   return {
@@ -1929,7 +1950,7 @@ async function collectSyncHealth(
 
   const [workerQ, outboxLeaseQ, logsQ, cpQ, outboxCountsQ, outboxErrBreakdownQ, outboxCatStatsQ, outboxRecentErrQ, lastOutboxSentQ, lastUpsertQ, syncSecretDiag, rgTokenDiag, gasFlowDiag, serverCfg] = await runBoundedPromises([
     () => capSync('sync_worker_state', () => executor.query(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`)),
-    () => capSync('outbox_worker_lease', () => executor.query(`SELECT status, is_syncing, last_trigger_type, worker_heartbeat_at FROM sync_worker_state WHERE id = 'outbox_mirror' LIMIT 1`)),
+    () => capSync('outbox_worker_lease', () => executor.query(`SELECT status, is_syncing, last_trigger_type, worker_heartbeat_at, lock_expires_at, lock_owner FROM sync_worker_state WHERE id = 'outbox_mirror' LIMIT 1`)),
     () => capSync('sync_log', () => executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 20`)),
     () => capSync('sync_checkpoints', () => executor.query(`SELECT * FROM sync_checkpoints ORDER BY updated_at DESC LIMIT 20`)),
     () => capSync('outbox_counts', () =>
@@ -2306,6 +2327,7 @@ async function collectSyncHealth(
   const lastSuccessBySource = {
     rentalGateApi: rgCp?.lastSuccessfulAt || (w?.last_success_at instanceof Date ? w.last_success_at.toISOString() : str(w?.last_success_at)) || lastSuccessLog?.finishedAt || '',
     primaryPostgres: primaryDbSuccessAt,
+    supabasePostgres: primaryDbSuccessAt,
     layerbasePostgres: primaryDbSuccessAt,
     neonPostgres: primaryDbSuccessAt,
     googleAppsScriptSheets: lastSuccessfulMirrorWrite
@@ -2366,11 +2388,16 @@ async function collectSyncHealth(
       ? gasAuthCp.lastError
       : '');
   const outboxLeaseRow = outboxLeaseQ.rows?.[0] || null;
+  const nowHealthMs = Date.now();
+  const primaryLockExpiresMs = w?.lock_expires_at ? Date.parse(String(w.lock_expires_at)) : NaN;
+  const outboxLockExpiresMs = outboxLeaseRow?.lock_expires_at ? Date.parse(String(outboxLeaseRow.lock_expires_at)) : NaN;
+  const stalePrimaryLease = Boolean(w?.is_syncing && Number.isFinite(primaryLockExpiresMs) && primaryLockExpiresMs < nowHealthMs);
+  const staleOutboxLease = Boolean(outboxLeaseRow?.is_syncing && Number.isFinite(outboxLockExpiresMs) && outboxLockExpiresMs < nowHealthMs);
 
   let status: HealthStatus = 'healthy';
   if (
     consecutiveErrors >= 3 ||
-    (lastSyncFailed && !w?.last_success_at) ||
+    (lastSyncFailed && !w?.last_success_at && w?.auto_sync_enabled !== false) ||
     rgAuthFailedLive ||
     actualFrozenTestPassed === false ||
     liveOutboxAuthValid === false ||
@@ -2385,6 +2412,9 @@ async function collectSyncHealth(
     actualOutboxAuthValid === false ||
     frozenRowsErrorCount > 0 ||
     processingOutbox > 0 ||
+    staleProcessingCnt > 0 ||
+    stalePrimaryLease ||
+    staleOutboxLease ||
     pendingOutbox > 20 ||
     missingIdempotencyTotalCnt > 0 ||
     consecutiveErrors > 0 ||
@@ -2599,6 +2629,13 @@ async function collectSyncHealth(
   }
   if (deploySkewWarning) {
     syncStatusReasons.push({ severity: 'warning', checkKey: 'gas_deploy_skew', summary: deploySkewWarning });
+  }
+  if (stalePrimaryLease || staleOutboxLease) {
+    syncStatusReasons.push({
+      severity: 'warning',
+      checkKey: 'stale_worker_lease',
+      summary: `يوجد قفل عامل مزامنة منتهي الصلاحية (${[stalePrimaryLease ? 'primary' : '', staleOutboxLease ? 'outbox_mirror' : ''].filter(Boolean).join(', ')})`
+    });
   }
   if (queryErrors.length > 0) {
     syncStatusReasons.push({ severity: 'warning', checkKey: 'sync_queries', summary: `تعذر ${queryErrors.length} من استعلامات فحص المزامنة`, detail: queryErrors.map((q) => `${q.step}: ${q.message}`).join(' | ') });

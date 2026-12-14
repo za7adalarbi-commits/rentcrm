@@ -1,7 +1,8 @@
 import { normalizeRgApiBaseUrl } from './coreBinding.js';
+import type { FixedConnectionMode } from './fixedConfig.js';
 
 export interface VercelEnvSyncInput {
-  mode: '' | 'neon' | 'gas' | 'sandbox';
+  mode: FixedConnectionMode;
   gasWebAppUrl?: string;
   databaseUrl?: string;
   directDatabaseUrl?: string;
@@ -40,7 +41,7 @@ function cleanStr(val: unknown): string {
 }
 
 export function buildVercelEnvChecklist(opts: {
-  mode: '' | 'neon' | 'gas' | 'sandbox';
+  mode: FixedConnectionMode;
   gasWebAppUrl?: string;
   databaseUrl?: string;
   directDatabaseUrl?: string;
@@ -49,9 +50,17 @@ export function buildVercelEnvChecklist(opts: {
   syncApiSecret?: string;
 }): VercelEnvChecklistItem[] {
   const items: VercelEnvChecklistItem[] = [];
-  const inferredProvider = cleanStr(opts.pgProvider || process.env.PG_PROVIDER).toLowerCase() ||
-    (/layerbase\.dev|layerbase\.com/i.test(cleanStr(opts.databaseUrl)) ? 'layerbase' : '');
-  const providerDisplay = inferredProvider === 'layerbase' ? 'Layerbase Cloud PostgreSQL 19' : 'PostgreSQL (Layerbase / Neon)';
+  const dbUrlRaw = cleanStr(opts.databaseUrl);
+  const inferredProvider =
+    cleanStr(opts.pgProvider || process.env.PG_PROVIDER).toLowerCase() ||
+    (/supabase\.(?:co|com)/i.test(dbUrlRaw)
+      ? 'supabase'
+      : (/layerbase\.dev|layerbase\.com/i.test(dbUrlRaw) ? 'layerbase' : (opts.mode === 'supabase' ? 'supabase' : '')));
+  const isPgMode = opts.mode === 'neon' || opts.mode === 'supabase';
+  const providerDisplay =
+    inferredProvider === 'supabase' || opts.mode === 'supabase'
+      ? 'Supabase PostgreSQL'
+      : (inferredProvider === 'layerbase' ? 'Layerbase Cloud PostgreSQL 19' : 'PostgreSQL (Supabase / Neon)');
   if (opts.mode) {
     items.push({
       key: 'CONNECTION_MODE',
@@ -61,13 +70,13 @@ export function buildVercelEnvChecklist(opts: {
       note: 'يحدد وضع التشغيل الافتراضي عند إقلاع خادم Vercel.'
     });
   }
-  if (opts.mode === 'neon' && inferredProvider) {
+  if (isPgMode && inferredProvider) {
     items.push({
       key: 'PG_PROVIDER',
       value: inferredProvider,
       maskedValue: inferredProvider,
       sensitive: false,
-      note: 'يحدد مزود PostgreSQL الأساسي (layerbase | neon).'
+      note: 'يحدد مزود PostgreSQL الأساسي (supabase | neon | layerbase).'
     });
   }
   const gasUrl = cleanStr(opts.gasWebAppUrl);
@@ -81,7 +90,7 @@ export function buildVercelEnvChecklist(opts: {
     });
   }
   const dbUrl = cleanStr(opts.databaseUrl);
-  if (opts.mode === 'neon' && dbUrl) {
+  if (isPgMode && dbUrl) {
     items.push({
       key: 'DATABASE_URL',
       value: dbUrl,
@@ -91,7 +100,7 @@ export function buildVercelEnvChecklist(opts: {
     });
   }
   const directDbUrl = cleanStr(opts.directDatabaseUrl);
-  if (opts.mode === 'neon' && directDbUrl && directDbUrl !== dbUrl) {
+  if (isPgMode && directDbUrl && directDbUrl !== dbUrl) {
     items.push({
       key: 'DIRECT_DATABASE_URL',
       value: directDbUrl,
@@ -168,16 +177,22 @@ export async function syncEnvVarsToVercel(
   if (baseUrl) {
     entries.push({ key: 'RG_API_BASE_URL', value: baseUrl, type: 'plain' });
   }
+  const isInputPgMode = input.mode === 'neon' || input.mode === 'supabase';
   const dbUrl = cleanStr(input.databaseUrl);
-  if (dbUrl && (input.includeDatabaseUrl !== false || input.mode === 'neon')) {
+  if (dbUrl && (input.includeDatabaseUrl !== false || isInputPgMode)) {
     entries.push({ key: 'DATABASE_URL', value: dbUrl, type: 'encrypted' });
   }
   const directDbUrl = cleanStr(input.directDatabaseUrl);
-  if (directDbUrl && directDbUrl !== dbUrl && (input.includeDatabaseUrl !== false || input.mode === 'neon')) {
+  if (directDbUrl && directDbUrl !== dbUrl && (input.includeDatabaseUrl !== false || isInputPgMode)) {
     entries.push({ key: 'DIRECT_DATABASE_URL', value: directDbUrl, type: 'encrypted' });
   }
-  const pgProv = cleanStr(input.pgProvider || (/layerbase\.dev|layerbase\.com/i.test(dbUrl) ? 'layerbase' : ''));
-  if (pgProv && input.mode === 'neon') {
+  const pgProv = cleanStr(
+    input.pgProvider ||
+    (/supabase\.(?:co|com)/i.test(dbUrl)
+      ? 'supabase'
+      : (/layerbase\.dev|layerbase\.com/i.test(dbUrl) ? 'layerbase' : (input.mode === 'supabase' ? 'supabase' : '')))
+  );
+  if (pgProv && isInputPgMode) {
     entries.push({ key: 'PG_PROVIDER', value: pgProv.toLowerCase(), type: 'plain' });
   }
   const rgToken = cleanStr(input.rgToken).replace(/^Bearer\s+/i, '');

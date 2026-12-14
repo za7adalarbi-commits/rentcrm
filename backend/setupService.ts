@@ -81,7 +81,7 @@ export async function getSetupCapabilities(
   const mode =
     (resolved?.mode) ||
     normalizeMode(FIXED_SERVER_CONFIG.mode || process.env.CONNECTION_MODE) ||
-    (isDatabaseConfigured() ? 'neon' : ((process.env.GAS_WEBAPP_URL || FIXED_SERVER_CONFIG.gasWebAppUrl) ? 'gas' : 'sandbox'));
+    (isDatabaseConfigured() ? (isSupabaseHostUrl(dbUrl) ? 'supabase' : 'neon') : ((process.env.GAS_WEBAPP_URL || FIXED_SERVER_CONFIG.gasWebAppUrl) ? 'gas' : 'sandbox'));
 
   const gasWebAppUrl =
     (resolved?.gasWebAppUrl) ||
@@ -159,8 +159,9 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
 
   let mode = normalizeMode(payload.mode);
   if (!mode) {
-    if (str(payload.databaseUrl) || isDatabaseConfigured()) mode = 'neon';
-    else if (str(payload.gasWebAppUrl || payload.gasUrl)) mode = 'gas';
+    if (str(payload.databaseUrl) || isDatabaseConfigured()) {
+      mode = isSupabaseHostUrl(str(payload.databaseUrl) || getDatabaseUrl()) ? 'supabase' : 'neon';
+    } else if (str(payload.gasWebAppUrl || payload.gasUrl)) mode = 'gas';
     else mode = 'sandbox';
   }
 
@@ -189,15 +190,16 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
   if (inputDbUrl && /(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(inputDbUrl)) {
     throw new Error('VALIDATION_ERROR: يرجى استبدال [YOUR-DATABASE-PASSWORD] بكلمة مرور قاعدة البيانات الفعلية (مع ترميز الرموز الخاصة عبر percent-encoding إن وُجدت).');
   }
-  if (inputDbUrl && !isSupabaseApproved() && isSupabaseHostUrl(inputDbUrl)) {
-    throw new Error('VALIDATION_ERROR: روابط Supabase غير معتمدة لهذا النظام — يرجى استخدام رابط Neon PostgreSQL.');
-  }
   const existingDbUrl = getDatabaseUrl();
   const nextDbUrl = payload.clearDatabaseUrl === true
     ? ''
     : (inputDbUrl || existingDbUrl);
 
-  if (mode === 'neon' && !nextDbUrl && !isGatewayConfigured()) {
+  if (isSupabaseHostUrl(nextDbUrl) && mode === 'neon') {
+    mode = 'supabase';
+  }
+
+  if ((mode === 'neon' || mode === 'supabase') && !nextDbUrl && !isGatewayConfigured()) {
     throw new Error('VALIDATION_ERROR: يرجى إدخال رابط قاعدة بيانات PostgreSQL (DATABASE_URL) أو ضبط بوابة PostgreSQL (DB_GATEWAY_URL).');
   }
 
@@ -223,8 +225,8 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
   let activeExecutor: DbExecutor | undefined = opts.executor;
   let databaseConnected = false;
 
-  // Test & bind PostgreSQL (direct or HTTPS Gateway) when mode === 'neon' (or a new databaseUrl was explicitly provided)
-  if ((mode === 'neon' || inputDbUrl) && (nextDbUrl || isGatewayConfigured())) {
+  // Test & bind PostgreSQL (direct or HTTPS Gateway) when mode is PostgreSQL ('supabase' or 'neon') or a new databaseUrl was explicitly provided
+  if ((mode === 'neon' || mode === 'supabase' || inputDbUrl) && (nextDbUrl || isGatewayConfigured())) {
     const dbUrlChanged = Boolean(inputDbUrl && inputDbUrl !== existingDbUrl);
     if (!opts.skipLiveDbTest) {
       if (nextDbUrl) {
@@ -274,7 +276,8 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
   const explicitOrigin = str(payload.siteOrigin).replace(/\/+$/, '');
   const vercelHost = str(process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL).replace(/^https?:\/\//i, '').replace(/\/+$/, '');
   const rawOrigin = (explicitOrigin && /^https?:\/\//i.test(explicitOrigin)) ? explicitOrigin : (vercelHost ? `https://${vercelHost}` : '');
-  const neonSyncUrl = mode === 'neon' && rawOrigin
+  const isPgPrimaryMode = mode === 'neon' || mode === 'supabase';
+  const neonSyncUrl = isPgPrimaryMode && rawOrigin
     ? `${rawOrigin}/api/sync`
     : '';
 
@@ -290,7 +293,7 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
             syncSecret: nextSyncSecret,
             neonSyncUrl,
             rgToken: nextRgToken,
-            autoEveryMinute: mode === 'neon'
+            autoEveryMinute: isPgPrimaryMode
           }
         },
         fetchFn,
@@ -342,7 +345,12 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
   };
 
   const inputDirectDbUrl = str(payload.directDatabaseUrl);
-  const inputPgProvider = str(payload.pgProvider || (/layerbase\.dev|layerbase\.com/i.test(nextDbUrl) ? 'layerbase' : process.env.PG_PROVIDER));
+  const inputPgProvider = str(
+    payload.pgProvider ||
+    (/supabase\.(?:co|com)/i.test(nextDbUrl)
+      ? 'supabase'
+      : (/layerbase\.dev|layerbase\.com/i.test(nextDbUrl) ? 'layerbase' : (mode === 'supabase' ? 'supabase' : process.env.PG_PROVIDER)))
+  );
   const nextDirectDbUrl = inputDirectDbUrl || str(process.env.DIRECT_DATABASE_URL);
 
   if (payload.syncToVercel !== false) {
@@ -361,7 +369,7 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
         vercelTeamId: str(payload.vercelTeamId),
         vercelDeployHookUrl: str(payload.vercelDeployHookUrl),
         triggerDeploy: payload.vercelTriggerDeploy !== false,
-        includeDatabaseUrl: mode === 'neon'
+        includeDatabaseUrl: isPgPrimaryMode
       },
       fetchFn
     );
@@ -382,7 +390,7 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
   const hadDbBeforeCall = opts.wasDatabaseConfiguredBeforeRequest ?? isDatabaseConfigured();
   const vercelSyncedGas = vercelSync.synced && vercelSync.syncedKeys.includes('GAS_WEBAPP_URL');
   const vercelSyncedDb = vercelSync.synced && vercelSync.syncedKeys.includes('DATABASE_URL');
-  const needsNeonEnv = Boolean(mode === 'neon' && isServerlessEnv && !hadDbBeforeCall && !vercelSyncedDb);
+  const needsNeonEnv = Boolean(isPgPrimaryMode && isServerlessEnv && !hadDbBeforeCall && !vercelSyncedDb);
   const needsGasEnv = Boolean(
     mode === 'gas' &&
     isServerlessEnv &&
@@ -395,8 +403,8 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
     ? buildVercelEnvChecklist({
         mode,
         gasWebAppUrl: mode === 'sandbox' ? '' : gasUrl,
-        databaseUrl: mode === 'neon' ? nextDbUrl : '',
-        directDatabaseUrl: mode === 'neon' ? nextDirectDbUrl : '',
+        databaseUrl: isPgPrimaryMode ? nextDbUrl : '',
+        directDatabaseUrl: isPgPrimaryMode ? nextDirectDbUrl : '',
         pgProvider: inputPgProvider,
         rgToken: nextRgToken,
         syncApiSecret: nextSyncSecret
@@ -405,7 +413,7 @@ export async function applyUnifiedConnectionSetup(opts: UnifiedSetupOptions) {
 
   const targetDbInfo = getDatabaseProviderInfo(nextDbUrl);
   const summaryParts: string[] = [];
-  if (mode === 'neon') {
+  if (isPgPrimaryMode) {
     summaryParts.push(`تم الربط بقاعدة البيانات السحابية ${targetDbInfo.label}`);
   } else if (mode === 'gas') {
     summaryParts.push('تم التبديل إلى وضع Google Apps Script & Google Sheets عبر Vercel');

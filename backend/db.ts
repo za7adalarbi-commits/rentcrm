@@ -216,6 +216,8 @@ interface GlobalPgPoolState {
   transactionFailures: number;
   poolRecoveryCount: number;
   connectionAcquisitionTimeouts: number;
+  activeAcquisitionTimeouts: number;
+  consecutiveHealthyQueriesSinceAcqTimeout: number;
   lastAcquisitionTimeoutAt: string;
   poolExhaustionCount: number;
   lastPoolExhaustionAt: string;
@@ -263,6 +265,8 @@ function getPgSingletonState(): GlobalPgPoolState {
       transactionFailures: 0,
       poolRecoveryCount: 0,
       connectionAcquisitionTimeouts: 0,
+      activeAcquisitionTimeouts: 0,
+      consecutiveHealthyQueriesSinceAcqTimeout: 0,
       lastAcquisitionTimeoutAt: '',
       poolExhaustionCount: 0,
       lastPoolExhaustionAt: '',
@@ -288,6 +292,8 @@ function getPgSingletonState(): GlobalPgPoolState {
   if (typeof s.lastConnectionErrorAt !== 'string') s.lastConnectionErrorAt = '';
   if (typeof s.transactionFailures !== 'number') s.transactionFailures = 0;
   if (typeof s.poolRecoveryCount !== 'number') s.poolRecoveryCount = 0;
+  if (typeof s.activeAcquisitionTimeouts !== 'number') s.activeAcquisitionTimeouts = 0;
+  if (typeof s.consecutiveHealthyQueriesSinceAcqTimeout !== 'number') s.consecutiveHealthyQueriesSinceAcqTimeout = 0;
   if (!Array.isArray(s.recentSlowQueries)) s.recentSlowQueries = [];
   return s;
 }
@@ -382,6 +388,8 @@ function recordPgPoolError(state: GlobalPgPoolState, err: any, phase: 'idle' | '
     );
   if (isAcqTimeout) {
     state.connectionAcquisitionTimeouts += 1;
+    state.activeAcquisitionTimeouts += 1;
+    state.consecutiveHealthyQueriesSinceAcqTimeout = 0;
     state.lastAcquisitionTimeoutAt = nowIso;
     state.poolExhaustionCount += 1;
     state.lastPoolExhaustionAt = nowIso;
@@ -394,7 +402,15 @@ function recordQueryTiming(state: GlobalPgPoolState, sql: string, durationMs: nu
   if (dur > state.maxQueryTimeMs) {
     state.maxQueryTimeMs = dur;
   }
-  if (!ok) {
+  if (ok) {
+    const waitingNow = Number((state.pool as any)?.waitingCount ?? 0);
+    if (state.activeAcquisitionTimeouts > 0 && waitingNow === 0) {
+      state.consecutiveHealthyQueriesSinceAcqTimeout += 1;
+      if (state.consecutiveHealthyQueriesSinceAcqTimeout >= 3) {
+        state.activeAcquisitionTimeouts = 0;
+      }
+    }
+  } else {
     state.failedRequests += 1;
   }
   const slowThreshold = parsePositiveIntEnv('PG_SLOW_QUERY_MS') ?? 500;
@@ -450,7 +466,7 @@ export function sanitizePostgresConnectionString(rawUrl: string): string {
 }
 
 export function isSupabaseApproved(): boolean {
-  return String(process.env.PG_ALLOW_SUPABASE || '').trim() === '1';
+  return String(process.env.PG_ALLOW_SUPABASE ?? '1').trim() !== '0';
 }
 
 export function isSupabaseHostUrl(rawUrl: string): boolean {
@@ -470,34 +486,26 @@ export function isSupabaseHostUrl(rawUrl: string): boolean {
   }
 }
 
-let warnedUnapprovedSupabaseUrl = false;
 function selectPreferredPostgresUrl(candidates: Array<string | undefined>): string {
-  let firstBlockedSupabaseUrl = '';
   for (const raw of candidates) {
     const sanitized = sanitizePostgresConnectionString(String(raw || '').trim());
     if (!sanitized) continue;
-    if (!isSupabaseApproved() && isSupabaseHostUrl(sanitized)) {
-      if (!firstBlockedSupabaseUrl) {
-        firstBlockedSupabaseUrl = sanitized;
-      }
-      if (!warnedUnapprovedSupabaseUrl) {
-        warnedUnapprovedSupabaseUrl = true;
-        console.warn(
-          'Ignoring unapproved Supabase PostgreSQL URL in environment variables; Neon PostgreSQL is configured as primary database.'
-        );
-      }
-      continue;
-    }
     return sanitized;
   }
-  return firstBlockedSupabaseUrl;
+  return '';
 }
 
 export function getDatabaseUrl(): string {
-  return selectPreferredPostgresUrl([
+  // Primary DATABASE_URL / SUPABASE_DATABASE_URL never falls back to NEON_DATABASE_URL if Supabase or primary URL is set.
+  const primary = selectPreferredPostgresUrl([
     process.env.DATABASE_URL,
+    process.env.SUPABASE_DATABASE_URL,
+    process.env.POSTGRES_PRISMA_URL,
+    process.env.POSTGRES_URL
+  ]);
+  if (primary) return primary;
+  return selectPreferredPostgresUrl([
     process.env.NEON_DATABASE_URL,
-    process.env.POSTGRES_URL,
     FIXED_SERVER_CONFIG.databaseUrl
   ]);
 }
@@ -505,6 +513,7 @@ export function getDatabaseUrl(): string {
 export function getDirectDatabaseUrl(): string {
   return selectPreferredPostgresUrl([
     process.env.DIRECT_DATABASE_URL,
+    process.env.DIRECT_URL,
     process.env.POSTGRES_URL_NON_POOLING,
     process.env.LAYERBASE_DIRECT_DATABASE_URL,
     getDatabaseUrl()
@@ -583,17 +592,14 @@ export function getDatabaseProviderInfo(connectionString?: string): {
   const urlStr = String(connectionString !== undefined ? connectionString : getDatabaseUrl()).trim();
   const forced = String(process.env.PG_PROVIDER || '').trim().toLowerCase();
   const pooler = isPoolerConnectionString(urlStr);
-  if (!isSupabaseApproved() && isSupabaseHostUrl(urlStr)) {
-    return { provider: 'unapproved_supabase', label: 'Supabase (غير معتمد — يلزم Neon PostgreSQL)', pooler, serverless };
+  if (forced === 'supabase' || isSupabaseHostUrl(urlStr)) {
+    return { provider: 'supabase', label: 'Supabase PostgreSQL', pooler, serverless };
   }
   if (forced === 'layerbase' || /layerbase\.dev|layerbase\.com/i.test(urlStr)) {
     return { provider: 'layerbase', label: 'Layerbase Cloud PostgreSQL', pooler, serverless };
   }
   if (forced === 'neon' || /neon\.tech/i.test(urlStr)) {
     return { provider: 'neon', label: 'Neon PostgreSQL', pooler, serverless };
-  }
-  if (isSupabaseApproved() && (forced === 'supabase' || isSupabaseHostUrl(urlStr))) {
-    return { provider: 'supabase', label: 'Supabase PostgreSQL', pooler, serverless };
   }
   return { provider: urlStr ? 'postgresql' : 'unconfigured', label: urlStr ? 'PostgreSQL' : 'غير مهيأ', pooler, serverless };
 }
@@ -631,11 +637,6 @@ export function buildPgPoolConfig(
   opts: BuildPoolConfigOptions = {}
 ): pg.PoolConfig {
   const sanitized = sanitizePostgresConnectionString(connectionString);
-  if (sanitized && !isSupabaseApproved() && isSupabaseHostUrl(sanitized)) {
-    throw new Error(
-      'UNAPPROVED_DB_PROVIDER: Supabase PostgreSQL connections are disabled unless PG_ALLOW_SUPABASE=1 is explicitly approved. Configure Neon PostgreSQL in DATABASE_URL.'
-    );
-  }
   const envMax = parsePositiveIntEnv('PG_POOL_MAX');
   const max =
     opts.maxPoolSize ??
@@ -644,7 +645,7 @@ export function buildPgPoolConfig(
     opts.idleTimeoutMillis ?? (parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? 10000);
   const connectionTimeoutMillis =
     opts.connectionTimeoutMillis ?? (parsePositiveIntEnv('PG_CONN_TIMEOUT_MS') ?? 10000);
-  // Use client-side query_timeout (never startup parameter statement_timeout) for pooler compatibility (Layerbase, Neon, PgBouncer)
+  // Use client-side query_timeout (never startup parameter statement_timeout) for pooler compatibility (Supabase PgBouncer, Neon, Layerbase)
   const query_timeout =
     opts.queryTimeoutMs ??
     (parsePositiveIntEnv('PG_QUERY_TIMEOUT_MS', 'PG_STATEMENT_TIMEOUT_MS') ?? 30000);
@@ -673,9 +674,6 @@ export async function testDatabaseConnection(connectionString: string): Promise<
   }
   if (/(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(raw) || /(\[|%5B)(?:YOUR-DATABASE-PASSWORD|YOUR_PASSWORD|PASSWORD)(\]|%5D)/i.test(clean)) {
     throw new Error('VALIDATION_ERROR: يرجى استبدال [YOUR-DATABASE-PASSWORD] بكلمة مرور قاعدة البيانات الفعلية قبل الاختبار أو الترحيل.');
-  }
-  if (!isSupabaseApproved() && isSupabaseHostUrl(clean)) {
-    throw new Error('UNAPPROVED_DB_PROVIDER: استخدام قاعدة بيانات Supabase محظور إلا بموافقة صريحة (PG_ALLOW_SUPABASE=1). يجب استخدام Neon PostgreSQL.');
   }
   const state = getPgSingletonState();
   const cleanKey = hashConnectionKey(clean);
@@ -822,6 +820,7 @@ export interface PoolMetricsSnapshot {
   transactionFailures: number;
   poolRecoveryCount: number;
   connectionAcquisitionTimeouts: number;
+  activeAcquisitionTimeouts: number;
   lastAcquisitionTimeoutAt: string;
   poolExhausted: boolean;
   poolExhaustionCount: number;
@@ -895,6 +894,7 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
       transactionFailures: 0,
       poolRecoveryCount: 0,
       connectionAcquisitionTimeouts: 0,
+      activeAcquisitionTimeouts: 0,
       lastAcquisitionTimeoutAt: '',
       poolExhausted: Boolean(gw.waitingCount > 0 && gw.totalCount >= gw.maxPoolSize),
       poolExhaustionCount: 0,
@@ -912,14 +912,19 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
   const waitingCount = pool ? Number((pool as any).waitingCount ?? 0) : 0;
   const activeCheckedOut = Math.max(0, totalCount - idleCount);
   const poolUtilizationPct = maxPoolSize > 0 ? Math.min(100, Math.round((activeCheckedOut / maxPoolSize) * 100)) : 0;
+  const lastTimeoutMs = state.lastAcquisitionTimeoutAt ? Date.parse(state.lastAcquisitionTimeoutAt) : 0;
+  const cooldownExpired = !lastTimeoutMs || (Date.now() - lastTimeoutMs > 120_000);
+  if (state.activeAcquisitionTimeouts > 0 && cooldownExpired && waitingCount === 0 && activeCheckedOut < maxPoolSize) {
+    state.activeAcquisitionTimeouts = 0;
+  }
   const poolExhausted = Boolean(
     (pool && maxPoolSize > 0 && totalCount >= maxPoolSize && waitingCount >= maxPoolSize * 2) ||
-      (state.connectionAcquisitionTimeouts > 0 && waitingCount > 0)
+      (state.activeAcquisitionTimeouts > 0 && waitingCount > 0)
   );
   const poolNearLimit = Boolean(
     poolExhausted ||
       waitingCount > 0 ||
-      state.connectionAcquisitionTimeouts > 0 ||
+      (state.activeAcquisitionTimeouts > 0 && poolUtilizationPct >= 80) ||
       (maxPoolSize > 4 && poolUtilizationPct >= 80)
   );
 
@@ -966,6 +971,7 @@ export function getPoolMetrics(): PoolMetricsSnapshot {
     transactionFailures: state.transactionFailures,
     poolRecoveryCount: state.poolRecoveryCount,
     connectionAcquisitionTimeouts: state.connectionAcquisitionTimeouts,
+    activeAcquisitionTimeouts: state.activeAcquisitionTimeouts,
     lastAcquisitionTimeoutAt: state.lastAcquisitionTimeoutAt,
     poolExhausted,
     poolExhaustionCount: state.poolExhaustionCount,
@@ -1041,9 +1047,8 @@ export async function runWithSavepoint<T>(
     hasSavepoint = true;
   } catch (spErr: any) {
     // 25P01 = SAVEPOINT can only be used in transaction blocks (safe to execute directly).
-    // 25P02 = current transaction is aborted (cannot recover inside this tx).
-    if (String(spErr?.code || '') === '25P02') {
-      if (arguments.length >= 4) return fallback as T;
+    // 25P02 = current transaction is ALREADY aborted — never swallow with fallback or mask the root error.
+    if (String(spErr?.code || '') === '25P02' || /TRANSACTION_ABORTED/i.test(String(spErr?.message || ''))) {
       throw spErr;
     }
     hasSavepoint = false;
@@ -1057,7 +1062,12 @@ export async function runWithSavepoint<T>(
     return out;
   } catch (err) {
     if (hasSavepoint) {
-      await client.query(`ROLLBACK TO SAVEPOINT ${safeSp}`).catch(() => undefined);
+      try {
+        await client.query(`ROLLBACK TO SAVEPOINT ${safeSp}`);
+      } catch (rbSpErr: any) {
+        // Savepoint rollback failed — transaction cannot safely proceed with fallback
+        throw rbSpErr || err;
+      }
     }
     if (arguments.length >= 4) {
       return fallback as T;
@@ -1195,7 +1205,23 @@ function createExecutorFromPoolResolver(
           }
           let inTx = false;
           let txAborted = false;
+          let firstTxError: { message: string; code: string; sqlSnippet: string; originalError: any } | null = null;
           let releaseErr: Error | undefined;
+          const buildTxAbortedError = (contextMsg: string) => {
+            const rootSuffix = firstTxError
+              ? ` | السبب الجذري [${firstTxError.code || 'SQL'}]: ${firstTxError.message}${firstTxError.sqlSnippet ? ` (SQL: ${firstTxError.sqlSnippet})` : ''}`
+              : '';
+            const abortedErr: any = new Error(`${contextMsg}${rootSuffix}`);
+            if (firstTxError) {
+              abortedErr.code = firstTxError.code || '25P02';
+              abortedErr.pgSqlSnippet = firstTxError.sqlSnippet;
+              abortedErr.rootCauseMessage = firstTxError.message;
+              abortedErr.cause = firstTxError.originalError;
+            } else {
+              abortedErr.code = '25P02';
+            }
+            return abortedErr;
+          };
           try {
             await client.query('BEGIN');
             inTx = true;
@@ -1203,7 +1229,9 @@ function createExecutorFromPoolResolver(
               async query<R extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<R>> {
                 const control = isSavepointControlSql(text);
                 if (txAborted && !control) {
-                  throw new Error('TRANSACTION_ABORTED: لا يمكن تنفيذ استعلام بعد فشل استعلام سابق داخل نفس المعاملة؛ تم إيقاف المعاملة لتنفيذ ROLLBACK.');
+                  throw buildTxAbortedError(
+                    'TRANSACTION_ABORTED: لا يمكن تنفيذ استعلام بعد فشل استعلام سابق داخل نفس المعاملة؛ تم إيقاف المعاملة لتنفيذ ROLLBACK.'
+                  );
                 }
                 const qStart = Date.now();
                 if (telemetryState) {
@@ -1223,6 +1251,14 @@ function createExecutorFromPoolResolver(
                   const isSpAttemptOutsideTx = /^\s*SAVEPOINT\b/i.test(String(text || '')) && String(qErr?.code || '') === '25P01';
                   if (!isSpAttemptOutsideTx && !/^\s*(SAVEPOINT|RELEASE\s+SAVEPOINT)\b/i.test(String(text || ''))) {
                     txAborted = true;
+                    if (!firstTxError) {
+                      firstTxError = {
+                        message: redactPgErrorMessage(qErr),
+                        code: String(qErr?.code || ''),
+                        sqlSnippet: redactSqlForLog(text),
+                        originalError: qErr
+                      };
+                    }
                     if (telemetryState) {
                       recordPgPoolError(telemetryState, qErr, 'query', text);
                     }
@@ -1243,7 +1279,9 @@ function createExecutorFromPoolResolver(
             try {
               const out = await fn(txClient);
               if (txAborted) {
-                throw new Error('TRANSACTION_ABORTED: المعاملة في حالة فشل ويجب التراجع عنها (ROLLBACK) بدلاً من الحفظ (COMMIT).');
+                throw buildTxAbortedError(
+                  'TRANSACTION_ABORTED: المعاملة في حالة فشل ويجب التراجع عنها (ROLLBACK) بدلاً من الحفظ (COMMIT).'
+                );
               }
               await client.query('COMMIT');
               inTx = false;
@@ -2566,73 +2604,67 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
       await tx.query(`ALTER TABLE customers ADD COLUMN IF NOT EXISTS last_contact_ts TIMESTAMPTZ DEFAULT NULL;`);
 
       // Ensure customers.last_contact_ts is TIMESTAMPTZ even if created earlier as TEXT
-      await runWithSavepoint(tx, 'mig006_last_contact_ts_type', async () => {
-        const colQ = await tx.query<{ data_type: string }>(
-          `SELECT data_type FROM information_schema.columns
-           WHERE table_schema = 'public' AND table_name = 'customers' AND column_name = 'last_contact_ts'
-           LIMIT 1`
+      const colQ = await tx.query<{ data_type: string }>(
+        `SELECT data_type FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'customers' AND column_name = 'last_contact_ts'
+         LIMIT 1`
+      );
+      const dt = String(colQ?.rows?.[0]?.data_type || '').toLowerCase();
+      if (dt && dt !== 'timestamp with time zone') {
+        await tx.query(
+          `ALTER TABLE customers
+           ALTER COLUMN last_contact_ts TYPE TIMESTAMPTZ
+           USING CASE
+             WHEN BTRIM(COALESCE(last_contact_ts::text, '')) ~ '^\\d{4}-\\d{2}-\\d{2}'
+               THEN last_contact_ts::timestamptz
+             ELSE NULL::timestamptz
+           END;`
         );
-        const dt = String(colQ?.rows?.[0]?.data_type || '').toLowerCase();
-        if (dt && dt !== 'timestamp with time zone') {
-          await tx.query(
-            `ALTER TABLE customers
-             ALTER COLUMN last_contact_ts TYPE TIMESTAMPTZ
-             USING CASE
-               WHEN BTRIM(COALESCE(last_contact_ts::text, '')) ~ '^\\d{4}-\\d{2}-\\d{2}'
-                 THEN last_contact_ts::timestamptz
-               ELSE NULL::timestamptz
-             END;`
-          );
-        }
-      }, undefined);
+      }
 
       // Ensure notifications deduplication & event_key partial unique index exist
-      await runWithSavepoint(tx, 'mig006_notifications_idx', async () => {
-        await ensureNotificationsSchemaAndIndexes(tx);
-      }, undefined);
+      await ensureNotificationsSchemaAndIndexes(tx);
 
       // Enforce ON DELETE RESTRICT FK on customer_note_history.note_id -> customer_notes(id) non-destructively
-      await runWithSavepoint(tx, 'mig006_cnh_fk_restrict', async () => {
-        const fkQ = await tx.query<{ conname: string; condef: string }>(
-          `SELECT c.conname, pg_get_constraintdef(c.oid) AS condef
-           FROM pg_constraint c
-           JOIN pg_class tbl ON tbl.oid = c.conrelid
-           JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-           WHERE ns.nspname = 'public'
-             AND tbl.relname = 'customer_note_history'
-             AND c.contype = 'f'`
+      const fkQ = await tx.query<{ conname: string; condef: string }>(
+        `SELECT c.conname, pg_get_constraintdef(c.oid) AS condef
+         FROM pg_constraint c
+         JOIN pg_class tbl ON tbl.oid = c.conrelid
+         JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+         WHERE ns.nspname = 'public'
+           AND tbl.relname = 'customer_note_history'
+           AND c.contype = 'f'`
+      );
+      let hasRestrictFk = false;
+      for (const fk of fkQ?.rows || []) {
+        const def = String(fk.condef || '');
+        const name = String(fk.conname || '');
+        if (/REFERENCES\s+customer_notes\s*\(/i.test(def)) {
+          if (/ON\s+DELETE\s+CASCADE/i.test(def)) {
+            const safeIdent = `"${name.replace(/"/g, '""')}"`;
+            await tx.query(`ALTER TABLE customer_note_history DROP CONSTRAINT IF EXISTS ${safeIdent};`);
+          } else {
+            hasRestrictFk = true;
+          }
+        }
+      }
+      if (!hasRestrictFk) {
+        const orphanQ = await tx.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt
+           FROM customer_note_history h
+           LEFT JOIN customer_notes n ON n.id = h.note_id
+           WHERE n.id IS NULL`
         );
-        let hasRestrictFk = false;
-        for (const fk of fkQ?.rows || []) {
-          const def = String(fk.condef || '');
-          const name = String(fk.conname || '');
-          if (/REFERENCES\s+customer_notes\s*\(/i.test(def)) {
-            if (/ON\s+DELETE\s+CASCADE/i.test(def)) {
-              const safeIdent = `"${name.replace(/"/g, '""')}"`;
-              await tx.query(`ALTER TABLE customer_note_history DROP CONSTRAINT IF EXISTS ${safeIdent};`);
-            } else {
-              hasRestrictFk = true;
-            }
-          }
+        const orphanCount = Number(orphanQ?.rows?.[0]?.cnt || 0);
+        await tx.query(
+          `ALTER TABLE customer_note_history
+           ADD CONSTRAINT fk_customer_note_history_note_id
+           FOREIGN KEY (note_id) REFERENCES customer_notes(id) ON DELETE RESTRICT NOT VALID;`
+        );
+        if (orphanCount === 0) {
+          await tx.query(`ALTER TABLE customer_note_history VALIDATE CONSTRAINT fk_customer_note_history_note_id;`);
         }
-        if (!hasRestrictFk) {
-          const orphanQ = await tx.query<{ cnt: number }>(
-            `SELECT COUNT(*)::int AS cnt
-             FROM customer_note_history h
-             LEFT JOIN customer_notes n ON n.id = h.note_id
-             WHERE n.id IS NULL`
-          );
-          const orphanCount = Number(orphanQ?.rows?.[0]?.cnt || 0);
-          await tx.query(
-            `ALTER TABLE customer_note_history
-             ADD CONSTRAINT fk_customer_note_history_note_id
-             FOREIGN KEY (note_id) REFERENCES customer_notes(id) ON DELETE RESTRICT NOT VALID;`
-          );
-          if (orphanCount === 0) {
-            await tx.query(`ALTER TABLE customer_note_history VALIDATE CONSTRAINT fk_customer_note_history_note_id;`);
-          }
-        }
-      }, undefined);
+      }
 
       // Align sheets_mirror_outbox operational columns and claim index
       await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS synced_at TIMESTAMPTZ DEFAULT NULL;`);
@@ -2655,29 +2687,22 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     description: 'Backfill unlinked reservations to customers safely, normalize empty phone/id_type metadata, and add outbox error_history_json & idempotency index',
     run: async (tx) => {
       await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS error_history_json JSONB NOT NULL DEFAULT '[]'::jsonb;`);
-      await runWithSavepoint(
-        tx,
-        'mig007_outbox_idemp_idx',
-        async () => {
-          await tx.query(
-            `UPDATE sheets_mirror_outbox o
-             SET idempotency_key = NULL
-             WHERE COALESCE(o.idempotency_key, '') <> ''
-               AND o.id IN (
-                 SELECT id FROM (
-                   SELECT id, ROW_NUMBER() OVER (PARTITION BY idempotency_key ORDER BY created_at DESC, id DESC) AS rn
-                   FROM sheets_mirror_outbox
-                   WHERE COALESCE(idempotency_key, '') <> ''
-                 ) dup WHERE dup.rn > 1
-               )`
-          );
-          await tx.query(
-            `CREATE UNIQUE INDEX IF NOT EXISTS idx_sheets_outbox_idempotency_key
-             ON sheets_mirror_outbox (idempotency_key)
-             WHERE COALESCE(idempotency_key, '') <> '';`
-          );
-        },
-        undefined
+      await tx.query(
+        `UPDATE sheets_mirror_outbox o
+         SET idempotency_key = NULL
+         WHERE COALESCE(o.idempotency_key, '') <> ''
+           AND o.id IN (
+             SELECT id FROM (
+               SELECT id, ROW_NUMBER() OVER (PARTITION BY idempotency_key ORDER BY created_at DESC, id DESC) AS rn
+               FROM sheets_mirror_outbox
+               WHERE COALESCE(idempotency_key, '') <> ''
+             ) dup WHERE dup.rn > 1
+           )`
+      );
+      await tx.query(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_sheets_outbox_idempotency_key
+         ON sheets_mirror_outbox (idempotency_key)
+         WHERE COALESCE(idempotency_key, '') <> '';`
       );
 
       // Idempotently normalize customers.normalized_phone only when currently empty and phone has digits
@@ -2711,27 +2736,20 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     id: '2026_11_27_008_outbox_attempt_and_error_category',
     description: 'Add last_attempt_at and error_category columns + index to sheets_mirror_outbox',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig008_outbox_cols',
-        async () => {
-          await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS error_category TEXT NOT NULL DEFAULT '';`);
-          await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ DEFAULT NULL;`);
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET error_category = CASE
-               WHEN COALESCE(last_error, '') ~* 'UNAUTHORIZED|SYNC_API_SECRET|FORBIDDEN|HTTP_401|HTTP_403' THEN 'auth'
-               WHEN COALESCE(last_error, '') ~* 'non-frozen' THEN 'sheet_frozen'
-               WHEN COALESCE(last_error, '') ~* 'VALIDATION_ERROR|INVALID_GAS_URL|BLOCKED_BULK_DELETE|HTTP_400' THEN 'validation'
-               WHEN COALESCE(last_error, '') ~* 'AbortError|timeout|ETIMEDOUT|aborted' THEN 'timeout'
-               WHEN COALESCE(last_error, '') ~* '429|RATE_LIMIT' THEN 'rate_limit'
-               WHEN COALESCE(last_error, '') ~* 'GAS HTTP 5' THEN 'upstream_5xx'
-               ELSE error_category
-             END
-             WHERE status IN ('failed', 'retry') AND COALESCE(error_category, '') = '' AND COALESCE(last_error, '') <> ''`
-          );
-        },
-        undefined
+      await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS error_category TEXT NOT NULL DEFAULT '';`);
+      await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ DEFAULT NULL;`);
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET error_category = CASE
+           WHEN COALESCE(last_error, '') ~* 'UNAUTHORIZED|SYNC_API_SECRET|FORBIDDEN|HTTP_401|HTTP_403' THEN 'auth'
+           WHEN COALESCE(last_error, '') ~* 'non-frozen' THEN 'sheet_frozen'
+           WHEN COALESCE(last_error, '') ~* 'VALIDATION_ERROR|INVALID_GAS_URL|BLOCKED_BULK_DELETE|HTTP_400' THEN 'validation'
+           WHEN COALESCE(last_error, '') ~* 'AbortError|timeout|ETIMEDOUT|aborted' THEN 'timeout'
+           WHEN COALESCE(last_error, '') ~* '429|RATE_LIMIT' THEN 'rate_limit'
+           WHEN COALESCE(last_error, '') ~* 'GAS HTTP 5' THEN 'upstream_5xx'
+           ELSE error_category
+         END
+         WHERE status IN ('failed', 'retry') AND COALESCE(error_category, '') = '' AND COALESCE(last_error, '') <> ''`
       );
     }
   },
@@ -2739,26 +2757,19 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     id: '2026_11_27_009_reclassify_outbox_auth_and_quarantine_bulk_delete',
     description: 'Reclassify historical outbox auth/frozen/bulk-delete errors cleanly without losing error text or timestamps',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig009_outbox_reclassify',
-        async () => {
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET error_category = CASE
-               WHEN COALESCE(last_error, '') ~* 'UNAUTHORIZED|SYNC_API_SECRET|FORBIDDEN|GAS_AUTH_REQUIRED|GAS_FORBIDDEN|HTTP_401|HTTP_403|INVALID_SECRET|غير صالح|غير متطابق|مفتاح المزامنة|accounts\\.google\\.com|ServiceLogin' THEN 'auth'
-               WHEN COALESCE(last_error, '') ~* 'non-frozen|delete all non-frozen|الصفوف المجمدة|cannot delete all' THEN 'sheet_frozen'
-               WHEN COALESCE(action, '') = 'deleteAllReservations' OR COALESCE(last_error, '') ~* 'VALIDATION_ERROR|INVALID_GAS_URL|BLOCKED_BULK_DELETE|QUARANTINED_BULK_DELETE|GAS_NOT_FOUND|HTTP_400|HTTP_404|HTTP_422' THEN 'validation'
-               WHEN COALESCE(last_error, '') ~* 'AbortError|timeout|ETIMEDOUT|aborted' THEN 'timeout'
-               WHEN COALESCE(last_error, '') ~* '429|RATE_LIMIT|TOO MANY REQUESTS' THEN 'rate_limit'
-               WHEN COALESCE(last_error, '') ~* 'GAS HTTP 5' THEN 'upstream_5xx'
-               WHEN COALESCE(last_error, '') ~* 'ECONN|ENOTFOUND|FETCH|NETWORK' THEN 'network'
-               ELSE COALESCE(NULLIF(TRIM(error_category), ''), 'unknown')
-             END
-             WHERE status IN ('failed', 'retry')`
-          );
-        },
-        undefined
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET error_category = CASE
+           WHEN COALESCE(last_error, '') ~* 'UNAUTHORIZED|SYNC_API_SECRET|FORBIDDEN|GAS_AUTH_REQUIRED|GAS_FORBIDDEN|HTTP_401|HTTP_403|INVALID_SECRET|غير صالح|غير متطابق|مفتاح المزامنة|accounts\\.google\\.com|ServiceLogin' THEN 'auth'
+           WHEN COALESCE(last_error, '') ~* 'non-frozen|delete all non-frozen|الصفوف المجمدة|cannot delete all' THEN 'sheet_frozen'
+           WHEN COALESCE(action, '') = 'deleteAllReservations' OR COALESCE(last_error, '') ~* 'VALIDATION_ERROR|INVALID_GAS_URL|BLOCKED_BULK_DELETE|QUARANTINED_BULK_DELETE|GAS_NOT_FOUND|HTTP_400|HTTP_404|HTTP_422' THEN 'validation'
+           WHEN COALESCE(last_error, '') ~* 'AbortError|timeout|ETIMEDOUT|aborted' THEN 'timeout'
+           WHEN COALESCE(last_error, '') ~* '429|RATE_LIMIT|TOO MANY REQUESTS' THEN 'rate_limit'
+           WHEN COALESCE(last_error, '') ~* 'GAS HTTP 5' THEN 'upstream_5xx'
+           WHEN COALESCE(last_error, '') ~* 'ECONN|ENOTFOUND|FETCH|NETWORK' THEN 'network'
+           ELSE COALESCE(NULLIF(TRIM(error_category), ''), 'unknown')
+         END
+         WHERE status IN ('failed', 'retry')`
       );
     }
   },
@@ -2766,45 +2777,38 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     id: '2026_11_28_010_outbox_lifecycle_and_classification_repair',
     description: 'Add Outbox lifecycle columns (started_at, finished_at, last_success_at, last_error_details_json), fix timeout misclassified as validation, and annotate empty stale-lock retries',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig010_outbox_lifecycle_cols',
-        async () => {
-          await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ DEFAULT NULL;`);
-          await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ DEFAULT NULL;`);
-          await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS last_success_at TIMESTAMPTZ DEFAULT NULL;`);
-          await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS last_error_details_json JSONB NOT NULL DEFAULT '{}'::jsonb;`);
-          // Fix rows where AbortError / 'This operation was aborted' was misclassified as validation
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET error_category = 'timeout',
-                 updated_at = NOW()
-             WHERE status IN ('failed', 'dead_letter', 'retry')
-               AND COALESCE(last_error, '') ~* 'AbortError|timeout|ETIMEDOUT|aborted|TimeoutError|LOCK_TIMEOUT_RECOVERED|operation was aborted'
-               AND COALESCE(error_category, '') <> 'timeout'`
-          );
-          // Backfill last_success_at on already sent/completed rows
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET last_success_at = COALESCE(last_success_at, synced_at, processed_at, updated_at),
-                 finished_at = COALESCE(finished_at, synced_at, processed_at, updated_at)
-             WHERE status IN ('sent', 'completed')
-               AND (last_success_at IS NULL OR finished_at IS NULL)`
-          );
-          // Annotate existing stale-lock 'retry' rows that were recovered with empty last_error & retry_count=0
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET last_error = 'LOCK_TIMEOUT_RECOVERED: تعثرت عملية المعالجة السابقة (انتهاء مهلة الخادم/القفل) قبل تسجيل النتيجة؛ تمت جدولتها لإعادة المحاولة بأمان.',
-                 error_category = 'timeout',
-                 retry_count = GREATEST(COALESCE(retry_count, 0), 1),
-                 last_attempt_at = COALESCE(last_attempt_at, locked_at, updated_at, NOW()),
-                 finished_at = COALESCE(finished_at, updated_at, NOW()),
-                 updated_at = NOW()
-             WHERE status = 'retry'
-               AND COALESCE(TRIM(last_error), '') = ''`
-          );
-        },
-        undefined
+      await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ DEFAULT NULL;`);
+      await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ DEFAULT NULL;`);
+      await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS last_success_at TIMESTAMPTZ DEFAULT NULL;`);
+      await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS last_error_details_json JSONB NOT NULL DEFAULT '{}'::jsonb;`);
+      // Fix rows where AbortError / 'This operation was aborted' was misclassified as validation
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET error_category = 'timeout',
+             updated_at = NOW()
+         WHERE status IN ('failed', 'dead_letter', 'retry')
+           AND COALESCE(last_error, '') ~* 'AbortError|timeout|ETIMEDOUT|aborted|TimeoutError|LOCK_TIMEOUT_RECOVERED|operation was aborted'
+           AND COALESCE(error_category, '') <> 'timeout'`
+      );
+      // Backfill last_success_at on already sent/completed rows
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET last_success_at = COALESCE(last_success_at, synced_at, processed_at, updated_at),
+             finished_at = COALESCE(finished_at, synced_at, processed_at, updated_at)
+         WHERE status IN ('sent', 'completed')
+           AND (last_success_at IS NULL OR finished_at IS NULL)`
+      );
+      // Annotate existing stale-lock 'retry' rows that were recovered with empty last_error & retry_count=0
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET last_error = 'LOCK_TIMEOUT_RECOVERED: تعثرت عملية المعالجة السابقة (انتهاء مهلة الخادم/القفل) قبل تسجيل النتيجة؛ تمت جدولتها لإعادة المحاولة بأمان.',
+             error_category = 'timeout',
+             retry_count = GREATEST(COALESCE(retry_count, 0), 1),
+             last_attempt_at = COALESCE(last_attempt_at, locked_at, updated_at, NOW()),
+             finished_at = COALESCE(finished_at, updated_at, NOW()),
+             updated_at = NOW()
+         WHERE status = 'retry'
+           AND COALESCE(TRIM(last_error), '') = ''`
       );
     }
   },
@@ -2812,41 +2816,34 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     id: '2026_11_28_011_outbox_correlation_batch_and_canonical_status',
     description: 'Add correlation_id and batch_id to sheets_mirror_outbox, canonicalize sent/failed statuses to completed/dead_letter without deleting rows, and quarantine any deleteAllReservations entries',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig011_outbox_corr_canonical',
-        async () => {
-          await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS correlation_id TEXT NOT NULL DEFAULT '';`);
-          await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS batch_id TEXT NOT NULL DEFAULT '';`);
-          await tx.query(`CREATE INDEX IF NOT EXISTS idx_sheets_outbox_corr_id ON sheets_mirror_outbox (correlation_id) WHERE COALESCE(correlation_id, '') <> '';`);
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET status = 'dead_letter',
-                 error_category = 'validation',
-                 locked_at = NULL,
-                 worker_id = '',
-                 last_error = CASE
-                   WHEN COALESCE(NULLIF(TRIM(last_error), ''), '') <> '' THEN last_error
-                   ELSE 'QUARANTINED_BULK_DELETE: عملية deleteAllReservations محظورة لحماية بيانات Google Sheets.'
-                 END,
-                 updated_at = NOW()
-             WHERE COALESCE(action, '') = 'deleteAllReservations'
-               AND status IN ('pending', 'processing', 'retry', 'failed')`
-          );
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET status = 'completed',
-                 updated_at = NOW()
-             WHERE status = 'sent'`
-          );
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET status = 'dead_letter',
-                 updated_at = NOW()
-             WHERE status = 'failed'`
-          );
-        },
-        undefined
+      await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS correlation_id TEXT NOT NULL DEFAULT '';`);
+      await tx.query(`ALTER TABLE sheets_mirror_outbox ADD COLUMN IF NOT EXISTS batch_id TEXT NOT NULL DEFAULT '';`);
+      await tx.query(`CREATE INDEX IF NOT EXISTS idx_sheets_outbox_corr_id ON sheets_mirror_outbox (correlation_id) WHERE COALESCE(correlation_id, '') <> '';`);
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET status = 'dead_letter',
+             error_category = 'validation',
+             locked_at = NULL,
+             worker_id = '',
+             last_error = CASE
+               WHEN COALESCE(NULLIF(TRIM(last_error), ''), '') <> '' THEN last_error
+               ELSE 'QUARANTINED_BULK_DELETE: عملية deleteAllReservations محظورة لحماية بيانات Google Sheets.'
+             END,
+             updated_at = NOW()
+         WHERE COALESCE(action, '') = 'deleteAllReservations'
+           AND status IN ('pending', 'processing', 'retry', 'failed')`
+      );
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET status = 'completed',
+             updated_at = NOW()
+         WHERE status = 'sent'`
+      );
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET status = 'dead_letter',
+             updated_at = NOW()
+         WHERE status = 'failed'`
       );
     }
   },
@@ -2854,23 +2851,16 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     id: '2026_11_28_012_outbox_idempotency_backfill',
     description: 'Backfill deterministic unique idempotency_key on all sheets_mirror_outbox rows with missing keys without altering retry_count or status',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig012_outbox_idempotency_backfill',
-        async () => {
-          await tx.query(
-            `UPDATE sheets_mirror_outbox
-             SET idempotency_key = LEFT(
-                   COALESCE(NULLIF(TRIM(entity_type), ''), 'Record') || ':' ||
-                   COALESCE(NULLIF(TRIM(entity_id), ''), id) || ':' ||
-                   COALESCE(NULLIF(TRIM(action), ''), 'unknown') || ':legacy:' || id,
-                   180
-                 ),
-                 updated_at = NOW()
-             WHERE COALESCE(TRIM(idempotency_key), '') = ''`
-          );
-        },
-        undefined
+      await tx.query(
+        `UPDATE sheets_mirror_outbox
+         SET idempotency_key = LEFT(
+               COALESCE(NULLIF(TRIM(entity_type), ''), 'Record') || ':' ||
+               COALESCE(NULLIF(TRIM(entity_id), ''), id) || ':' ||
+               COALESCE(NULLIF(TRIM(action), ''), 'unknown') || ':legacy:' || id,
+               180
+             ),
+             updated_at = NOW()
+         WHERE COALESCE(TRIM(idempotency_key), '') = ''`
       );
     }
   },
@@ -2878,365 +2868,326 @@ export const AUDIT_AND_HEALTH_MIGRATIONS: SchemaMigrationDef[] = [
     id: '2026_11_28_013_knowledge_base_module',
     description: 'Create Knowledge Base normalized tables (kb_companies, kb_branches, kb_policies, kb_faqs, kb_quick_replies, kb_revisions) and indexes idempotently',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig013_knowledge_base_module',
-        async () => {
-          const ddls = [
-            `CREATE TABLE IF NOT EXISTS kb_companies (
-              id TEXT PRIMARY KEY,
-              name TEXT NOT NULL DEFAULT '',
-              normalized_name TEXT NOT NULL DEFAULT '',
-              logo_url TEXT NOT NULL DEFAULT '',
-              short_description TEXT NOT NULL DEFAULT '',
-              images_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-              phone TEXT NOT NULL DEFAULT '',
-              email TEXT NOT NULL DEFAULT '',
-              website TEXT NOT NULL DEFAULT '',
-              status TEXT NOT NULL DEFAULT 'active',
-              cities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-              service_types_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-              internal_notes TEXT NOT NULL DEFAULT '',
-              created_by_id TEXT NOT NULL DEFAULT '',
-              created_by_name TEXT NOT NULL DEFAULT '',
-              updated_by_id TEXT NOT NULL DEFAULT '',
-              updated_by_name TEXT NOT NULL DEFAULT '',
-              deleted_at TIMESTAMPTZ DEFAULT NULL,
-              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )`,
-            `CREATE TABLE IF NOT EXISTS kb_branches (
-              id TEXT PRIMARY KEY,
-              company_id TEXT NOT NULL REFERENCES kb_companies(id) ON DELETE CASCADE,
-              branch_name TEXT NOT NULL DEFAULT '',
-              normalized_key TEXT NOT NULL DEFAULT '',
-              city TEXT NOT NULL DEFAULT '',
-              district TEXT NOT NULL DEFAULT '',
-              full_address TEXT NOT NULL DEFAULT '',
-              google_maps_url TEXT NOT NULL DEFAULT '',
-              phone TEXT NOT NULL DEFAULT '',
-              working_hours TEXT NOT NULL DEFAULT '',
-              status TEXT NOT NULL DEFAULT 'active',
-              services_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-              notes TEXT NOT NULL DEFAULT '',
-              created_by_id TEXT NOT NULL DEFAULT '',
-              created_by_name TEXT NOT NULL DEFAULT '',
-              updated_by_id TEXT NOT NULL DEFAULT '',
-              updated_by_name TEXT NOT NULL DEFAULT '',
-              deleted_at TIMESTAMPTZ DEFAULT NULL,
-              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )`,
-            `CREATE TABLE IF NOT EXISTS kb_policies (
-              id TEXT PRIMARY KEY,
-              title TEXT NOT NULL DEFAULT '',
-              normalized_key TEXT NOT NULL DEFAULT '',
-              description_html TEXT NOT NULL DEFAULT '',
-              description_text TEXT NOT NULL DEFAULT '',
-              section_key TEXT NOT NULL DEFAULT 'rental_gate_policies',
-              category TEXT NOT NULL DEFAULT 'rental_gate',
-              company_id TEXT NOT NULL DEFAULT '',
-              city TEXT NOT NULL DEFAULT '',
-              keywords_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-              attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-              publish_status TEXT NOT NULL DEFAULT 'published',
-              usage_count INTEGER NOT NULL DEFAULT 0,
-              search_hit_count INTEGER NOT NULL DEFAULT 0,
-              created_by_id TEXT NOT NULL DEFAULT '',
-              created_by_name TEXT NOT NULL DEFAULT '',
-              updated_by_id TEXT NOT NULL DEFAULT '',
-              updated_by_name TEXT NOT NULL DEFAULT '',
-              deleted_at TIMESTAMPTZ DEFAULT NULL,
-              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )`,
-            `CREATE TABLE IF NOT EXISTS kb_faqs (
-              id TEXT PRIMARY KEY,
-              question TEXT NOT NULL DEFAULT '',
-              normalized_key TEXT NOT NULL DEFAULT '',
-              answer_html TEXT NOT NULL DEFAULT '',
-              answer_text TEXT NOT NULL DEFAULT '',
-              category TEXT NOT NULL DEFAULT 'general',
-              company_id TEXT NOT NULL DEFAULT '',
-              keywords_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-              publish_status TEXT NOT NULL DEFAULT 'published',
-              usage_count INTEGER NOT NULL DEFAULT 0,
-              search_hit_count INTEGER NOT NULL DEFAULT 0,
-              created_by_id TEXT NOT NULL DEFAULT '',
-              created_by_name TEXT NOT NULL DEFAULT '',
-              updated_by_id TEXT NOT NULL DEFAULT '',
-              updated_by_name TEXT NOT NULL DEFAULT '',
-              deleted_at TIMESTAMPTZ DEFAULT NULL,
-              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )`,
-            `CREATE TABLE IF NOT EXISTS kb_quick_replies (
-              id TEXT PRIMARY KEY,
-              title TEXT NOT NULL DEFAULT '',
-              normalized_key TEXT NOT NULL DEFAULT '',
-              message_text TEXT NOT NULL DEFAULT '',
-              category TEXT NOT NULL DEFAULT 'greeting',
-              keywords_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-              language TEXT NOT NULL DEFAULT 'ar',
-              company_id TEXT NOT NULL DEFAULT '',
-              status TEXT NOT NULL DEFAULT 'active',
-              usage_count INTEGER NOT NULL DEFAULT 0,
-              created_by_id TEXT NOT NULL DEFAULT '',
-              created_by_name TEXT NOT NULL DEFAULT '',
-              updated_by_id TEXT NOT NULL DEFAULT '',
-              updated_by_name TEXT NOT NULL DEFAULT '',
-              deleted_at TIMESTAMPTZ DEFAULT NULL,
-              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )`,
-            `CREATE TABLE IF NOT EXISTS kb_revisions (
-              id TEXT PRIMARY KEY,
-              entity_type TEXT NOT NULL DEFAULT '',
-              entity_id TEXT NOT NULL DEFAULT '',
-              action_type TEXT NOT NULL DEFAULT '',
-              title_snapshot TEXT NOT NULL DEFAULT '',
-              before_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-              after_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-              actor_id TEXT NOT NULL DEFAULT '',
-              actor_name TEXT NOT NULL DEFAULT '',
-              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )`,
-            `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_companies_norm_name_active ON kb_companies (normalized_name) WHERE deleted_at IS NULL AND normalized_name <> ''`,
-            `CREATE INDEX IF NOT EXISTS idx_kb_companies_status_upd ON kb_companies (status, updated_at DESC) WHERE deleted_at IS NULL`,
-            `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_branches_norm_key_active ON kb_branches (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> ''`,
-            `CREATE INDEX IF NOT EXISTS idx_kb_branches_company_city ON kb_branches (company_id, city, status) WHERE deleted_at IS NULL`,
-            `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_policies_norm_key_active ON kb_policies (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> ''`,
-            `CREATE INDEX IF NOT EXISTS idx_kb_policies_sec_cat ON kb_policies (section_key, category, publish_status, updated_at DESC) WHERE deleted_at IS NULL`,
-            `CREATE INDEX IF NOT EXISTS idx_kb_policies_company ON kb_policies (company_id, city) WHERE deleted_at IS NULL`,
-            `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_faqs_norm_key_active ON kb_faqs (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> ''`,
-            `CREATE INDEX IF NOT EXISTS idx_kb_faqs_cat_usage ON kb_faqs (category, publish_status, usage_count DESC, updated_at DESC) WHERE deleted_at IS NULL`,
-            `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_quick_replies_norm_key_active ON kb_quick_replies (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> ''`,
-            `CREATE INDEX IF NOT EXISTS idx_kb_quick_replies_cat_lang ON kb_quick_replies (category, language, status, usage_count DESC) WHERE deleted_at IS NULL`,
-            `CREATE INDEX IF NOT EXISTS idx_kb_revisions_entity_created ON kb_revisions (entity_type, entity_id, created_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_kb_revisions_created ON kb_revisions (created_at DESC)`
-          ];
-          for (const ddl of ddls) {
-            await tx.query(ddl);
-          }
-        },
-        undefined
-      );
+      const ddls = [
+        `CREATE TABLE IF NOT EXISTS kb_companies (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL DEFAULT '',
+          normalized_name TEXT NOT NULL DEFAULT '',
+          logo_url TEXT NOT NULL DEFAULT '',
+          short_description TEXT NOT NULL DEFAULT '',
+          images_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          phone TEXT NOT NULL DEFAULT '',
+          email TEXT NOT NULL DEFAULT '',
+          website TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          cities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          service_types_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          internal_notes TEXT NOT NULL DEFAULT '',
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          updated_by_id TEXT NOT NULL DEFAULT '',
+          updated_by_name TEXT NOT NULL DEFAULT '',
+          deleted_at TIMESTAMPTZ DEFAULT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE TABLE IF NOT EXISTS kb_branches (
+          id TEXT PRIMARY KEY,
+          company_id TEXT NOT NULL REFERENCES kb_companies(id) ON DELETE CASCADE,
+          branch_name TEXT NOT NULL DEFAULT '',
+          normalized_key TEXT NOT NULL DEFAULT '',
+          city TEXT NOT NULL DEFAULT '',
+          district TEXT NOT NULL DEFAULT '',
+          full_address TEXT NOT NULL DEFAULT '',
+          google_maps_url TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          working_hours TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          services_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          notes TEXT NOT NULL DEFAULT '',
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          updated_by_id TEXT NOT NULL DEFAULT '',
+          updated_by_name TEXT NOT NULL DEFAULT '',
+          deleted_at TIMESTAMPTZ DEFAULT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE TABLE IF NOT EXISTS kb_policies (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT '',
+          normalized_key TEXT NOT NULL DEFAULT '',
+          description_html TEXT NOT NULL DEFAULT '',
+          description_text TEXT NOT NULL DEFAULT '',
+          section_key TEXT NOT NULL DEFAULT 'rental_gate_policies',
+          category TEXT NOT NULL DEFAULT 'rental_gate',
+          company_id TEXT NOT NULL DEFAULT '',
+          city TEXT NOT NULL DEFAULT '',
+          keywords_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          publish_status TEXT NOT NULL DEFAULT 'published',
+          usage_count INTEGER NOT NULL DEFAULT 0,
+          search_hit_count INTEGER NOT NULL DEFAULT 0,
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          updated_by_id TEXT NOT NULL DEFAULT '',
+          updated_by_name TEXT NOT NULL DEFAULT '',
+          deleted_at TIMESTAMPTZ DEFAULT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE TABLE IF NOT EXISTS kb_faqs (
+          id TEXT PRIMARY KEY,
+          question TEXT NOT NULL DEFAULT '',
+          normalized_key TEXT NOT NULL DEFAULT '',
+          answer_html TEXT NOT NULL DEFAULT '',
+          answer_text TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL DEFAULT 'general',
+          company_id TEXT NOT NULL DEFAULT '',
+          keywords_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          publish_status TEXT NOT NULL DEFAULT 'published',
+          usage_count INTEGER NOT NULL DEFAULT 0,
+          search_hit_count INTEGER NOT NULL DEFAULT 0,
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          updated_by_id TEXT NOT NULL DEFAULT '',
+          updated_by_name TEXT NOT NULL DEFAULT '',
+          deleted_at TIMESTAMPTZ DEFAULT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE TABLE IF NOT EXISTS kb_quick_replies (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL DEFAULT '',
+          normalized_key TEXT NOT NULL DEFAULT '',
+          message_text TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL DEFAULT 'greeting',
+          keywords_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+          language TEXT NOT NULL DEFAULT 'ar',
+          company_id TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'active',
+          usage_count INTEGER NOT NULL DEFAULT 0,
+          created_by_id TEXT NOT NULL DEFAULT '',
+          created_by_name TEXT NOT NULL DEFAULT '',
+          updated_by_id TEXT NOT NULL DEFAULT '',
+          updated_by_name TEXT NOT NULL DEFAULT '',
+          deleted_at TIMESTAMPTZ DEFAULT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE TABLE IF NOT EXISTS kb_revisions (
+          id TEXT PRIMARY KEY,
+          entity_type TEXT NOT NULL DEFAULT '',
+          entity_id TEXT NOT NULL DEFAULT '',
+          action_type TEXT NOT NULL DEFAULT '',
+          title_snapshot TEXT NOT NULL DEFAULT '',
+          before_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          after_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          actor_id TEXT NOT NULL DEFAULT '',
+          actor_name TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_companies_norm_name_active ON kb_companies (normalized_name) WHERE deleted_at IS NULL AND normalized_name <> ''`,
+        `CREATE INDEX IF NOT EXISTS idx_kb_companies_status_upd ON kb_companies (status, updated_at DESC) WHERE deleted_at IS NULL`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_branches_norm_key_active ON kb_branches (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> ''`,
+        `CREATE INDEX IF NOT EXISTS idx_kb_branches_company_city ON kb_branches (company_id, city, status) WHERE deleted_at IS NULL`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_policies_norm_key_active ON kb_policies (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> ''`,
+        `CREATE INDEX IF NOT EXISTS idx_kb_policies_sec_cat ON kb_policies (section_key, category, publish_status, updated_at DESC) WHERE deleted_at IS NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_kb_policies_company ON kb_policies (company_id, city) WHERE deleted_at IS NULL`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_faqs_norm_key_active ON kb_faqs (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> ''`,
+        `CREATE INDEX IF NOT EXISTS idx_kb_faqs_cat_usage ON kb_faqs (category, publish_status, usage_count DESC, updated_at DESC) WHERE deleted_at IS NULL`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_quick_replies_norm_key_active ON kb_quick_replies (normalized_key) WHERE deleted_at IS NULL AND normalized_key <> ''`,
+        `CREATE INDEX IF NOT EXISTS idx_kb_quick_replies_cat_lang ON kb_quick_replies (category, language, status, usage_count DESC) WHERE deleted_at IS NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_kb_revisions_entity_created ON kb_revisions (entity_type, entity_id, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_kb_revisions_created ON kb_revisions (created_at DESC)`
+      ];
+      for (const ddl of ddls) {
+        await tx.query(ddl);
+      }
     }
   },
   {
     id: '2026_11_28_015_kb_companies_source_cars',
     description: 'Add source_company_id, cars_json, cars_count, and last_synced_at columns and index on kb_companies',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig015_kb_companies_source_cars',
-        async () => {
-          await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS source_company_id TEXT NOT NULL DEFAULT ''`);
-          await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS cars_json JSONB NOT NULL DEFAULT '[]'::jsonb`);
-          await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS cars_count INTEGER NOT NULL DEFAULT 0`);
-          await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ DEFAULT NULL`);
-          await tx.query(`CREATE INDEX IF NOT EXISTS idx_kb_companies_source_id_active ON kb_companies (source_company_id) WHERE deleted_at IS NULL AND source_company_id <> ''`);
-        },
-        undefined
-      );
+      await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS source_company_id TEXT NOT NULL DEFAULT ''`);
+      await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS cars_json JSONB NOT NULL DEFAULT '[]'::jsonb`);
+      await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS cars_count INTEGER NOT NULL DEFAULT 0`);
+      await tx.query(`ALTER TABLE kb_companies ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ DEFAULT NULL`);
+      await tx.query(`CREATE INDEX IF NOT EXISTS idx_kb_companies_source_id_active ON kb_companies (source_company_id) WHERE deleted_at IS NULL AND source_company_id <> ''`);
     }
   },
   {
     id: '2026_11_29_014_sync_observability_and_control',
     description: 'Add sync run telemetry, performance breakdown, pause/stop control columns to sync_worker_state and sync_log, and align safe 5m default',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig014_sync_observability_control',
-        async () => {
-          const ddls = [
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS current_run_id TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS last_successful_run_id TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS api_response_ms INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS db_processing_ms INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS avg_duration_ms INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS failed_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS remaining_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS paused_by TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ DEFAULT NULL`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS stop_requested_at TIMESTAMPTZ DEFAULT NULL`,
-            `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS concurrent_detected_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_worker_state ALTER COLUMN interval_seconds SET DEFAULT 300`,
-            `ALTER TABLE sync_worker_state ALTER COLUMN interval_value SET DEFAULT 5`,
-            `ALTER TABLE sync_worker_state ALTER COLUMN interval_unit SET DEFAULT 'minutes'`,
-            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS run_id TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS api_response_ms INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS db_processing_ms INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS failed_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS remaining_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS cancelled BOOLEAN NOT NULL DEFAULT FALSE`,
-            `CREATE INDEX IF NOT EXISTS idx_sync_log_run_id ON sync_log (run_id) WHERE COALESCE(run_id, '') <> ''`
-          ];
-          for (const ddl of ddls) {
-            await tx.query(ddl);
-          }
-        },
-        undefined
-      );
+      const ddls = [
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS current_run_id TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS last_successful_run_id TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS api_response_ms INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS db_processing_ms INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS avg_duration_ms INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS failed_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS remaining_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS paused_by TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ DEFAULT NULL`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS stop_requested_at TIMESTAMPTZ DEFAULT NULL`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS concurrent_detected_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_worker_state ALTER COLUMN interval_seconds SET DEFAULT 300`,
+        `ALTER TABLE sync_worker_state ALTER COLUMN interval_value SET DEFAULT 5`,
+        `ALTER TABLE sync_worker_state ALTER COLUMN interval_unit SET DEFAULT 'minutes'`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS run_id TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS api_response_ms INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS db_processing_ms INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS failed_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS remaining_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS cancelled BOOLEAN NOT NULL DEFAULT FALSE`,
+        `CREATE INDEX IF NOT EXISTS idx_sync_log_run_id ON sync_log (run_id) WHERE COALESCE(run_id, '') <> ''`
+      ];
+      for (const ddl of ddls) {
+        await tx.query(ddl);
+      }
     }
   },
   {
     id: '2026_11_29_015_performance_composite_indexes',
     description: 'Add composite indexes for paginated lists, outbox filtered preview, follow-ups, problems, and activity_log',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig015_perf_composite_indexes',
-        async () => {
-          const ddls = [
-            `CREATE INDEX IF NOT EXISTS idx_follow_ups_status_date_created ON follow_ups (status, follow_up_date, created_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_problems_updated_desc ON problems (updated_at DESC, id)`,
-            `CREATE INDEX IF NOT EXISTS idx_activity_log_entity_date_created ON activity_log (entity_type, log_date, created_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_action_created ON sheets_mirror_outbox (status, action, created_at DESC)`
-          ];
-          for (const ddl of ddls) {
-            await tx.query(ddl);
-          }
-        },
-        undefined
-      );
+      const ddls = [
+        `CREATE INDEX IF NOT EXISTS idx_follow_ups_status_date_created ON follow_ups (status, follow_up_date, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_problems_updated_desc ON problems (updated_at DESC, id)`,
+        `CREATE INDEX IF NOT EXISTS idx_activity_log_entity_date_created ON activity_log (entity_type, log_date, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_action_created ON sheets_mirror_outbox (status, action, created_at DESC)`
+      ];
+      for (const ddl of ddls) {
+        await tx.query(ddl);
+      }
     }
   },
   {
     id: '2026_12_09_016_kanban_categories_error_center_and_request_monitor',
     description: 'Add followup_card_orders, api_request_logs, card_type/kanban_position, activity operation_source, and Error Center metadata columns',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig016_kanban_dev_center',
-        async () => {
-          const ddls = [
-            `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS kanban_position INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS operation_source TEXT NOT NULL DEFAULT 'ui'`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'application'`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'error'`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS affected_service TEXT NOT NULL DEFAULT 'backend'`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS occurrences INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS root_cause TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS suggested_fix TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_status TEXT NOT NULL DEFAULT 'open'`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_by_id TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_by_name TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ DEFAULT NULL`,
-            `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_note TEXT NOT NULL DEFAULT ''`,
-            `CREATE TABLE IF NOT EXISTS followup_card_orders (
-              employee_id TEXT NOT NULL,
-              card_id TEXT NOT NULL,
-              status_bucket TEXT NOT NULL DEFAULT 'new',
-              sort_order INTEGER NOT NULL DEFAULT 0,
-              card_type TEXT NOT NULL DEFAULT '',
-              updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-              PRIMARY KEY (employee_id, card_id)
-            )`,
-            `CREATE INDEX IF NOT EXISTS idx_followup_card_orders_emp_bucket ON followup_card_orders (employee_id, status_bucket, sort_order ASC)`,
-            `CREATE TABLE IF NOT EXISTS api_request_logs (
-              id TEXT PRIMARY KEY,
-              request_id TEXT NOT NULL DEFAULT '',
-              correlation_id TEXT NOT NULL DEFAULT '',
-              direction TEXT NOT NULL DEFAULT 'inbound',
-              endpoint TEXT NOT NULL DEFAULT '',
-              method TEXT NOT NULL DEFAULT 'POST',
-              status_code INTEGER NOT NULL DEFAULT 200,
-              duration_ms INTEGER NOT NULL DEFAULT 0,
-              actor_id TEXT NOT NULL DEFAULT '',
-              actor_role TEXT NOT NULL DEFAULT '',
-              error_message TEXT NOT NULL DEFAULT '',
-              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )`,
-            `CREATE INDEX IF NOT EXISTS idx_api_request_logs_created ON api_request_logs (created_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_api_request_logs_status_created ON api_request_logs (status_code, created_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC)`
-          ];
-          for (const ddl of ddls) {
-            await tx.query(ddl);
-          }
-        },
-        undefined
-      );
+      const ddls = [
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS kanban_position INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS card_type TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS operation_source TEXT NOT NULL DEFAULT 'ui'`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'application'`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'error'`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS affected_service TEXT NOT NULL DEFAULT 'backend'`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS occurrences INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS root_cause TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS suggested_fix TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_status TEXT NOT NULL DEFAULT 'open'`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_by_id TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_by_name TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ DEFAULT NULL`,
+        `ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_note TEXT NOT NULL DEFAULT ''`,
+        `CREATE TABLE IF NOT EXISTS followup_card_orders (
+          employee_id TEXT NOT NULL,
+          card_id TEXT NOT NULL,
+          status_bucket TEXT NOT NULL DEFAULT 'new',
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          card_type TEXT NOT NULL DEFAULT '',
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (employee_id, card_id)
+        )`,
+        `CREATE INDEX IF NOT EXISTS idx_followup_card_orders_emp_bucket ON followup_card_orders (employee_id, status_bucket, sort_order ASC)`,
+        `CREATE TABLE IF NOT EXISTS api_request_logs (
+          id TEXT PRIMARY KEY,
+          request_id TEXT NOT NULL DEFAULT '',
+          correlation_id TEXT NOT NULL DEFAULT '',
+          direction TEXT NOT NULL DEFAULT 'inbound',
+          endpoint TEXT NOT NULL DEFAULT '',
+          method TEXT NOT NULL DEFAULT 'POST',
+          status_code INTEGER NOT NULL DEFAULT 200,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          actor_id TEXT NOT NULL DEFAULT '',
+          actor_role TEXT NOT NULL DEFAULT '',
+          error_message TEXT NOT NULL DEFAULT '',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE INDEX IF NOT EXISTS idx_api_request_logs_created ON api_request_logs (created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_api_request_logs_status_created ON api_request_logs (status_code, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_error_logs_res_status_seen ON error_logs (resolution_status, last_seen_at DESC)`
+      ];
+      for (const ddl of ddls) {
+        await tx.query(ddl);
+      }
     }
   },
   {
     id: '2026_12_11_017_row_version_delta_sync_and_checkpoints_integrity',
     description: 'Ensure change_events, row_version columns + BEFORE UPDATE triggers across all 11 versioned tables, reservations.source_updated_at, sync_checkpoints metrics columns, and delta sync indexes',
     async run(tx) {
-      await runWithSavepoint(
-        tx,
-        'mig017_row_version_checkpoints_delta',
-        async () => {
-          const ddls = [
-            `CREATE TABLE IF NOT EXISTS change_events (
-              seq BIGSERIAL UNIQUE,
-              event_id TEXT PRIMARY KEY,
-              entity_type TEXT NOT NULL,
-              entity_id TEXT NOT NULL DEFAULT '',
-              operation_type TEXT NOT NULL DEFAULT 'update',
-              changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
-              payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-              version BIGINT NOT NULL DEFAULT 1,
-              row_version INTEGER NOT NULL DEFAULT 1,
-              created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-              employee_id TEXT NOT NULL DEFAULT '',
-              transaction_id TEXT NOT NULL DEFAULT '',
-              delivered_count INTEGER NOT NULL DEFAULT 0,
-              delivery_status TEXT NOT NULL DEFAULT 'recorded',
-              last_error TEXT NOT NULL DEFAULT ''
-            )`,
-            `CREATE INDEX IF NOT EXISTS idx_change_events_seq_asc ON change_events (seq ASC)`,
-            `CREATE INDEX IF NOT EXISTS idx_change_events_created_desc ON change_events (created_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_change_events_entity_created ON change_events (entity_type, created_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_change_events_tx_id ON change_events (transaction_id) WHERE transaction_id <> ''`,
-            `CREATE INDEX IF NOT EXISTS idx_change_events_delivery_status ON change_events (delivery_status, created_at DESC)`,
-            `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ DEFAULT NULL`,
-            `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE problems ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE issues ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE customers ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE customer_notes ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE employees ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE settings ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE shift_announcements ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE employee_delegations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE extensions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
-            `ALTER TABLE extensions ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS entity_type TEXT NOT NULL DEFAULT 'reservations'`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_updated_at_cursor TIMESTAMPTZ DEFAULT NULL`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_run_id TEXT NOT NULL DEFAULT ''`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_page INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS processed_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS inserted_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS updated_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS skipped_count INTEGER NOT NULL DEFAULT 0`,
-            `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS error_count INTEGER NOT NULL DEFAULT 0`,
-            `CREATE INDEX IF NOT EXISTS idx_reservations_source_updated_desc ON reservations (source_updated_at DESC NULLS LAST) WHERE deleted_at IS NULL`,
-            `CREATE INDEX IF NOT EXISTS idx_customers_updated_desc ON customers (updated_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_customer_notes_updated_desc ON customer_notes (updated_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_follow_up_history_changed_desc ON follow_up_history (changed_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_problem_updates_created_desc ON problem_updates (created_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_extensions_updated_desc ON extensions (updated_at DESC, synced_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_employees_updated_desc ON employees (updated_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_settings_updated_desc ON settings (updated_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_roles_updated_desc ON roles (updated_at DESC)`,
-            `CREATE INDEX IF NOT EXISTS idx_employee_delegations_updated_desc ON employee_delegations (updated_at DESC)`
-          ];
-          for (const ddl of ddls) {
-            await tx.query(ddl);
-          }
+      const ddls = [
+        `CREATE TABLE IF NOT EXISTS change_events (
+          seq BIGSERIAL UNIQUE,
+          event_id TEXT PRIMARY KEY,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL DEFAULT '',
+          operation_type TEXT NOT NULL DEFAULT 'update',
+          changed_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+          payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          version BIGINT NOT NULL DEFAULT 1,
+          row_version INTEGER NOT NULL DEFAULT 1,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          employee_id TEXT NOT NULL DEFAULT '',
+          transaction_id TEXT NOT NULL DEFAULT '',
+          delivered_count INTEGER NOT NULL DEFAULT 0,
+          delivery_status TEXT NOT NULL DEFAULT 'recorded',
+          last_error TEXT NOT NULL DEFAULT ''
+        )`,
+        `CREATE INDEX IF NOT EXISTS idx_change_events_seq_asc ON change_events (seq ASC)`,
+        `CREATE INDEX IF NOT EXISTS idx_change_events_created_desc ON change_events (created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_change_events_entity_created ON change_events (entity_type, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_change_events_tx_id ON change_events (transaction_id) WHERE transaction_id <> ''`,
+        `CREATE INDEX IF NOT EXISTS idx_change_events_delivery_status ON change_events (delivery_status, created_at DESC)`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMPTZ DEFAULT NULL`,
+        `ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE problems ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE issues ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE customers ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE customer_notes ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE employees ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE settings ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE shift_announcements ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE employee_delegations ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE extensions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+        `ALTER TABLE extensions ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS entity_type TEXT NOT NULL DEFAULT 'reservations'`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_updated_at_cursor TIMESTAMPTZ DEFAULT NULL`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_run_id TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS last_page INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS processed_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS inserted_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS updated_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS skipped_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_checkpoints ADD COLUMN IF NOT EXISTS error_count INTEGER NOT NULL DEFAULT 0`,
+        `CREATE INDEX IF NOT EXISTS idx_reservations_source_updated_desc ON reservations (source_updated_at DESC NULLS LAST) WHERE deleted_at IS NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_customers_updated_desc ON customers (updated_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_customer_notes_updated_desc ON customer_notes (updated_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_follow_up_history_changed_desc ON follow_up_history (changed_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_problem_updates_created_desc ON problem_updates (created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_extensions_updated_desc ON extensions (updated_at DESC, synced_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_employees_updated_desc ON employees (updated_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_settings_updated_desc ON settings (updated_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_roles_updated_desc ON roles (updated_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_employee_delegations_updated_desc ON employee_delegations (updated_at DESC)`
+      ];
+      for (const ddl of ddls) {
+        await tx.query(ddl);
+      }
 
-          const triggerFnSql = `CREATE OR REPLACE FUNCTION rg_bump_row_version() RETURNS trigger AS $$
+      const triggerFnSql = `CREATE OR REPLACE FUNCTION rg_bump_row_version() RETURNS trigger AS $$
 BEGIN
   IF NEW.row_version IS NULL THEN
     NEW.row_version := COALESCE(OLD.row_version, 1) + 1;
@@ -3246,28 +3197,25 @@ BEGIN
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql`;
-          await tx.query(triggerFnSql);
+      await tx.query(triggerFnSql);
 
-          const rvTables = [
-            'reservations',
-            'follow_ups',
-            'problems',
-            'issues',
-            'customers',
-            'customer_notes',
-            'employees',
-            'settings',
-            'shift_announcements',
-            'employee_delegations',
-            'extensions'
-          ];
-          for (const tbl of rvTables) {
-            await tx.query(`DROP TRIGGER IF EXISTS trg_rg_bump_rv_${tbl} ON ${tbl}`);
-            await tx.query(`CREATE TRIGGER trg_rg_bump_rv_${tbl} BEFORE UPDATE ON ${tbl} FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version()`);
-          }
-        },
-        undefined
-      );
+      const rvTables = [
+        'reservations',
+        'follow_ups',
+        'problems',
+        'issues',
+        'customers',
+        'customer_notes',
+        'employees',
+        'settings',
+        'shift_announcements',
+        'employee_delegations',
+        'extensions'
+      ];
+      for (const tbl of rvTables) {
+        await tx.query(`DROP TRIGGER IF EXISTS trg_rg_bump_rv_${tbl} ON ${tbl}`);
+        await tx.query(`CREATE TRIGGER trg_rg_bump_rv_${tbl} BEFORE UPDATE ON ${tbl} FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version()`);
+      }
     }
   }
 ];
@@ -4035,6 +3983,8 @@ export function resetPoolTelemetryForTesting(): void {
   state.transactionFailures = 0;
   state.poolRecoveryCount = 0;
   state.connectionAcquisitionTimeouts = 0;
+  state.activeAcquisitionTimeouts = 0;
+  state.consecutiveHealthyQueriesSinceAcqTimeout = 0;
   state.lastAcquisitionTimeoutAt = '';
   state.poolExhaustionCount = 0;
   state.lastPoolExhaustionAt = '';
@@ -4047,6 +3997,10 @@ export function recordPgErrorForTesting(
   sql = ''
 ): void {
   recordPgPoolError(getPgSingletonState(), err, phase, sql);
+}
+
+export function recordQuerySuccessForTesting(sql = 'SELECT 1', durationMs = 5): void {
+  recordQueryTiming(getPgSingletonState(), sql, durationMs, true);
 }
 
 export async function checkDatabaseHealth(): Promise<{

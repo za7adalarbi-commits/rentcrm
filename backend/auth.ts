@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import crmCoreModule from './coreBridge.cjs';
-import type { DbClient, DbExecutor } from './db.js';
+import { ensureUiOverridesColumns, type DbClient, type DbExecutor } from './db.js';
 
 export const crmCore: any = (crmCoreModule as any)?.default || crmCoreModule;
 
@@ -437,17 +437,47 @@ export async function requireAuth(executor: DbExecutor, rawToken: string): Promi
     sesCache.delete(tHash);
   }
 
-  const sesRes = await executor.query(
+  const sessionSql =
     `SELECT s.token_hash, s.employee_id, s.username, s.role, s.expires_at, s.is_revoked, s.last_seen_at,
             e.id AS emp_id, e.name, e.username AS emp_username, e.phone, e.email,
             e.job_title, e.role AS emp_role, e.permissions, e.ui_overrides, e.status AS emp_status,
             e.last_activity, e.created_at, e.updated_at
      FROM sessions s
      JOIN employees e ON e.id = s.employee_id
-     WHERE s.token_hash = $1
-     LIMIT 1`,
-    [tHash]
-  );
+     WHERE s.token_hash = $1::text
+     LIMIT 1`;
+  let sesRes: { rows: any[] };
+  try {
+    sesRes = await executor.query(sessionSql, [tHash]);
+  } catch (sesErr: any) {
+    const code = String(sesErr?.code || '').trim();
+    const msg = String(sesErr?.message || '');
+    if (code === '42703' || /column\s+["']?[a-z0-9_.]*ui_overrides["']?\s+does not exist/i.test(msg)) {
+      await ensureUiOverridesColumns(executor).catch(() => undefined);
+      try {
+        sesRes = await executor.query(sessionSql, [tHash]);
+      } catch (retryErr: any) {
+        const retryMsg = String(retryErr?.message || '');
+        if (String(retryErr?.code || '').trim() === '42703' || /ui_overrides/i.test(retryMsg)) {
+          sesRes = await executor.query(
+            `SELECT s.token_hash, s.employee_id, s.username, s.role, s.expires_at, s.is_revoked, s.last_seen_at,
+                    e.id AS emp_id, e.name, e.username AS emp_username, e.phone, e.email,
+                    e.job_title, e.role AS emp_role, e.permissions, '{}'::jsonb AS ui_overrides, e.status AS emp_status,
+                    e.last_activity, e.created_at, e.updated_at
+             FROM sessions s
+             JOIN employees e ON e.id = s.employee_id
+             WHERE s.token_hash = $1::text
+             LIMIT 1`,
+            [tHash]
+          );
+        } else {
+          throw retryErr;
+        }
+      }
+    } else {
+      throw sesErr;
+    }
+  }
 
   const row = sesRes.rows[0];
   if (!row || row.is_revoked === true) {

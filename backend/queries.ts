@@ -458,7 +458,7 @@ export async function logActivity(
       async () => {
         await client.query(
           `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, changes, operation_source, log_date, log_time, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::timestamptz)`,
+           VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::jsonb,$10::text,$11::text,$12::text,$13::timestamptz)`,
           [
             generateId('ACT'),
             actor.id || 'SYSTEM',
@@ -488,7 +488,7 @@ export async function logActivity(
       async () => {
         await client.query(
           `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, log_date, log_time, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::timestamptz)`,
+           VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::timestamptz)`,
           [
             generateId('ACT'),
             actor.id || 'SYSTEM',
@@ -2285,7 +2285,7 @@ export async function claimReservation(executor: DbExecutor, session: AuthSessio
     if (asnCheck.rows.length === 0) {
       await tx.query(
         `INSERT INTO assignments (id, reservation_id, reservation_number, employee_id, employee_name, assigned_by_id, assigned_by_name, role_type, status, assigned_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$4,$5,'followup','active',$6::timestamptz,$6::timestamptz)`,
+         VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$4::text,$5::text,'followup','active',$6::timestamptz,$6::timestamptz)`,
         [generateId('ASN'), resId, resObj.reservationNumber, session.user.id, session.user.name, nowIso]
       );
     }
@@ -2298,13 +2298,13 @@ export async function claimReservation(executor: DbExecutor, session: AuthSessio
       `UPDATE reservations
        SET assigned_employee_ids = $2::jsonb,
            assigned_employee_names = $3::jsonb,
-           last_update_text = $4,
-           last_updated_by_id = $5,
-           last_updated_by_name = $6,
-           last_updated_at = $7,
+           last_update_text = $4::text,
+           last_updated_by_id = $5::text,
+           last_updated_by_name = $6::text,
+           last_updated_at = $7::text,
            updated_at = $8::timestamptz,
            row_version = COALESCE(row_version, 1) + 1
-       WHERE id = $1`,
+       WHERE id = $1::text`,
       [resId, JSON.stringify(ids), JSON.stringify(names), lastUpdateText, session.user.id, session.user.name, nowIso, nowIso]
     );
 
@@ -2365,7 +2365,7 @@ export async function unclaimReservation(executor: DbExecutor, session: AuthSess
     const nowIso = new Date().toISOString();
     await tx.query(
       `UPDATE assignments SET status = 'inactive', updated_at = $3::timestamptz
-       WHERE reservation_id = $1 AND employee_id = $2 AND status = 'active'`,
+       WHERE reservation_id = $1::text AND employee_id = $2::text AND status = 'active'`,
       [resId, session.user.id, nowIso]
     );
 
@@ -2375,7 +2375,7 @@ export async function unclaimReservation(executor: DbExecutor, session: AuthSess
            assigned_employee_names = $3::jsonb,
            updated_at = $4::timestamptz,
            row_version = COALESCE(row_version, 1) + 1
-       WHERE id = $1`,
+       WHERE id = $1::text`,
       [resId, JSON.stringify(ids), JSON.stringify(names), nowIso]
     );
 
@@ -2499,7 +2499,7 @@ export async function quickUpdateReservationStatus(
 
     await tx.query(
       `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz)`,
+       VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::text,$12::timestamptz)`,
       [fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName, fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes, fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt]
     );
 
@@ -2526,23 +2526,23 @@ export async function quickUpdateReservationStatus(
 
     await tx.query(
       `UPDATE reservations
-       SET internal_status = $2,
-           last_update_text = $3,
-           last_updated_by_id = $4,
-           last_updated_by_name = $5,
-           last_updated_at = $6,
+       SET internal_status = $2::text,
+           last_update_text = $3::text,
+           last_updated_by_id = $4::text,
+           last_updated_by_name = $5::text,
+           last_updated_at = $6::text,
            updated_at = $7::timestamptz,
            status_history = $8::jsonb,
-           rejection_reason = $9,
-           rejected_by_id = $10,
-           rejected_by_name = $11,
-           rejected_at = $12,
-           cancellation_reason = $13,
-           cancelled_by_id = $14,
-           cancelled_by_name = $15,
-           cancelled_at = $16,
+           rejection_reason = $9::text,
+           rejected_by_id = $10::text,
+           rejected_by_name = $11::text,
+           rejected_at = $12::text,
+           cancellation_reason = $13::text,
+           cancelled_by_id = $14::text,
+           cancelled_by_name = $15::text,
+           cancelled_at = $16::text,
            row_version = COALESCE(row_version, 1) + 1
-       WHERE id = $1`,
+       WHERE id = $1::text`,
       [
         resId, newStatus, lastText, session.user.id, session.user.name, nowIso, nowIso, JSON.stringify(nextHistory),
         nextRejectionReason, nextRejectedById, nextRejectedByName, nextRejectedAt,
@@ -2742,7 +2742,7 @@ export async function moveFollowUpCard(
         async () => {
           await tx.query(
             `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, card_type, sort_order, follow_up_date, follow_up_time, created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::timestamptz)`,
+             VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::int,$12::text,$13::text,$14::timestamptz)`,
             [
               fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName,
               fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes,
@@ -2756,7 +2756,7 @@ export async function moveFollowUpCard(
       if (!fuPrimaryOk) {
         await tx.query(
           `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz)`,
+           VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::text,$12::timestamptz)`,
           [
             fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName,
             fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes,
@@ -2775,17 +2775,17 @@ export async function moveFollowUpCard(
       });
       await tx.query(
         `UPDATE reservations
-         SET internal_status = $2,
-             last_update_text = $3,
-             last_updated_by_id = $4,
-             last_updated_by_name = $5,
-             last_updated_at = $6,
+         SET internal_status = $2::text,
+             last_update_text = $3::text,
+             last_updated_by_id = $4::text,
+             last_updated_by_name = $5::text,
+             last_updated_at = $6::text,
              updated_at = $7::timestamptz,
              status_history = $8::jsonb,
-             card_type = CASE WHEN $9 <> '' THEN $9 ELSE card_type END,
-             kanban_position = $10,
+             card_type = CASE WHEN $9::text <> '' THEN $9::text ELSE card_type END,
+             kanban_position = $10::int,
              row_version = COALESCE(row_version, 1) + 1
-         WHERE id = $1`,
+         WHERE id = $1::text`,
         [
           resObj.id, nextStatus, lastText, session.user.id, session.user.name,
           nowIso, nowIso, JSON.stringify(nextHistory), effectiveCardType, nextKanbanPos
@@ -2794,10 +2794,10 @@ export async function moveFollowUpCard(
     } else {
       await tx.query(
         `UPDATE reservations
-         SET card_type = CASE WHEN $2 <> '' THEN $2 ELSE card_type END,
-             kanban_position = $3,
+         SET card_type = CASE WHEN $2::text <> '' THEN $2::text ELSE card_type END,
+             kanban_position = $3::int,
              row_version = COALESCE(row_version, 1) + 1
-         WHERE id = $1`,
+         WHERE id = $1::text`,
         [resObj.id, effectiveCardType, nextKanbanPos]
       );
     }
@@ -2812,7 +2812,7 @@ export async function moveFollowUpCard(
         async () => {
           await tx.query(
             `INSERT INTO followup_card_orders (employee_id, card_id, status_bucket, sort_order, card_type, updated_at)
-             VALUES ($1, $2, $3, $4, $5, NOW())
+             VALUES ($1::text, $2::text, $3::text, $4::int, $5::text, NOW())
              ON CONFLICT (employee_id, card_id) DO UPDATE SET
                status_bucket = EXCLUDED.status_bucket,
                sort_order = EXCLUDED.sort_order,
@@ -3368,7 +3368,7 @@ export async function recordNoAnswerFollowUp(
 
     await tx.query(
       `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz)`,
+       VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::text,$12::timestamptz)`,
       [fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName, fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes, fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt]
     );
 
@@ -3381,14 +3381,14 @@ export async function recordNoAnswerFollowUp(
     const lastText = notes ? `${action} — ${notes}` : action;
     await tx.query(
       `UPDATE reservations
-       SET no_answer_count = $2,
-           last_update_text = $3,
-           last_updated_by_id = $4,
-           last_updated_by_name = $5,
-           last_updated_at = $6,
+       SET no_answer_count = $2::int,
+           last_update_text = $3::text,
+           last_updated_by_id = $4::text,
+           last_updated_by_name = $5::text,
+           last_updated_at = $6::text,
            updated_at = $7::timestamptz,
            row_version = COALESCE(row_version, 1) + 1
-       WHERE id = $1`,
+       WHERE id = $1::text`,
       [resId, nextCount, lastText, session.user.id, session.user.name, nowIso, nowIso]
     );
 

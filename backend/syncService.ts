@@ -2210,20 +2210,20 @@ export async function ingestIncrementalSyncBatch(
         async () => {
           await tx.query(
             `UPDATE sync_checkpoints
-             SET entity_type = COALESCE(NULLIF($2, ''), entity_type, 'reservations'),
+             SET entity_type = COALESCE(NULLIF($2::text, ''), entity_type, 'reservations'),
                  last_updated_at_cursor = CASE
                    WHEN $3::timestamptz IS NOT NULL AND (last_updated_at_cursor IS NULL OR $3::timestamptz >= last_updated_at_cursor)
                      THEN $3::timestamptz
                    ELSE last_updated_at_cursor
                  END,
-                 last_run_id = COALESCE(NULLIF($4, ''), last_run_id),
+                 last_run_id = COALESCE(NULLIF($4::text, ''), last_run_id),
                  last_page = CASE WHEN $5::boolean AND $6::int >= 0 THEN $6::int ELSE last_page END,
                  processed_count = GREATEST(0, $7::int),
                  inserted_count = GREATEST(0, $8::int),
                  updated_count = GREATEST(0, $9::int),
                  skipped_count = GREATEST(0, $10::int),
                  error_count = GREATEST(0, $11::int)
-             WHERE source = $1`,
+             WHERE source = $1::text`,
             [
               sourceName,
               str(payload?.entityType || 'reservations'),
@@ -3401,20 +3401,20 @@ async function upsertSyncCheckpointSafe(
         async () => {
           await executor.query(
             `UPDATE sync_checkpoints
-             SET entity_type = COALESCE(NULLIF($2, ''), entity_type, 'reservations'),
+             SET entity_type = COALESCE(NULLIF($2::text, ''), entity_type, 'reservations'),
                  last_updated_at_cursor = CASE
                    WHEN $3::boolean AND $4::timestamptz IS NOT NULL AND (last_updated_at_cursor IS NULL OR $4::timestamptz >= last_updated_at_cursor)
                      THEN $4::timestamptz
                    ELSE last_updated_at_cursor
                  END,
-                 last_run_id = COALESCE(NULLIF($5, ''), last_run_id),
+                 last_run_id = COALESCE(NULLIF($5::text, ''), last_run_id),
                  last_page = CASE WHEN $3::boolean AND $6::int >= 0 THEN $6::int ELSE last_page END,
                  processed_count = GREATEST(0, $7::int),
                  inserted_count = GREATEST(0, $8::int),
                  updated_count = GREATEST(0, $9::int),
                  skipped_count = GREATEST(0, $10::int),
                  error_count = GREATEST(0, $11::int)
-             WHERE source = $1`,
+             WHERE source = $1::text`,
             [
               source,
               str(phase4.entityType || 'reservations'),
@@ -4004,7 +4004,7 @@ async function flushSheetsMirrorOutboxInternal(
   const shouldVerifyReceiptOnAbort = opts.verifyReceiptOnAbort === true || (opts.verifyReceiptOnAbort !== false && fetchFn === fetch);
   const bulkFilterSql = opts.allowBulkDelete === true ? '' : `AND COALESCE(o.action, '') <> 'deleteAllReservations'`;
   const targetFilterSql = opts.targetOutboxId
-    ? `AND o.id = $3`
+    ? `AND o.id = $3::text`
     : (targetIdsList.length > 0 ? `AND o.id = ANY($3::text[])` : '');
 
   let cumulativeSent = 0;
@@ -4365,14 +4365,14 @@ async function flushSheetsMirrorOutboxInternal(
                        AND (prev.created_at < o.created_at OR (prev.created_at = o.created_at AND prev.id < o.id))
                    )
                  ORDER BY o.created_at ASC, o.id ASC
-                 LIMIT $2
+                 LIMIT $2::int
                  FOR UPDATE SKIP LOCKED
                )
                UPDATE sheets_mirror_outbox o
                SET status = 'processing',
                    started_at = NOW(),
                    locked_at = NOW(),
-                   worker_id = $1,
+                   worker_id = $1::text,
                    updated_at = NOW()
                FROM candidate
                WHERE o.id = candidate.id
@@ -4403,13 +4403,13 @@ async function flushSheetsMirrorOutboxInternal(
                    AND (prev.created_at < o.created_at OR (prev.created_at = o.created_at AND prev.id < o.id))
                )
              ORDER BY o.created_at ASC, o.id ASC
-             LIMIT $2
+             LIMIT $2::int
              FOR UPDATE SKIP LOCKED
            )
            UPDATE sheets_mirror_outbox o
            SET status = 'processing',
                locked_at = NOW(),
-               worker_id = $1,
+               worker_id = $1::text,
                updated_at = NOW()
            FROM candidate
            WHERE o.id = candidate.id
