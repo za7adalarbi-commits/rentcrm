@@ -12209,6 +12209,16 @@ html.rg-dnd-active * {
 }
 
 /* ---------- CREATED RESERVATIONS WORKFLOW UI (NATIVE PARITY) ---------- */
+.rg-filter-primary-row > .rg-created-claim-select {
+  min-width: 176px;
+  flex: 1.2 1 176px;
+}
+
+#myfu-created-adv-panel .rg-res-extra-filter-grid {
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  margin-bottom: 0;
+}
+
 .rg-created-subbar {
   display: flex;
   align-items: center;
@@ -12217,11 +12227,31 @@ html.rg-dnd-active * {
   flex-wrap: wrap;
 }
 
+.rg-created-quick-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rg-created-quick-filters .rg-fu-cat-filter-btn.is-warning.active {
+  background: var(--accent-amber, #d97706);
+  border-color: var(--accent-amber, #d97706);
+  color: #ffffff;
+}
+
+.rg-created-quick-filters .rg-fu-cat-filter-btn.is-success.active {
+  background: var(--accent-emerald, #059669);
+  border-color: var(--accent-emerald, #059669);
+  color: #ffffff;
+}
+
 .rg-created-subbar-actions {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   margin-inline-start: auto;
+  flex-wrap: wrap;
 }
 
 .rg-created-pickup-tools {
@@ -12238,6 +12268,148 @@ html.rg-dnd-active * {
   max-width: 100%;
 }
 
+.rg-created-desktop-table {
+  display: block;
+}
+
+.rg-created-mobile-cards {
+  display: none;
+}
+
+#myfu-created-table th,
+#myfu-created-table td {
+  vertical-align: middle;
+}
+
+#myfu-created-table .cell-car-name {
+  max-width: 185px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#myfu-tabs .segmented-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.rg-tab-cnt {
+  opacity: 0.9;
+}
+
+.rg-created-mobile-customer .cell-phone[dir="ltr"],
+.rg-created-kanban .cell-phone[dir="ltr"] {
+  display: inline-block;
+  width: fit-content;
+  text-align: start;
+}
+
+.rg-created-mobile-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  background: var(--glass-l3);
+  border: 1px solid var(--border-hairline);
+  border-inline-start: 4px solid var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.rg-created-mobile-card.is-unclaimed {
+  border-inline-start-color: var(--accent-amber, #d97706);
+}
+
+.rg-created-mobile-card.is-mine {
+  border-inline-start-color: var(--accent-emerald, #059669);
+}
+
+.rg-created-mobile-card.is-team {
+  border-inline-start-color: var(--brand-primary);
+}
+
+.rg-created-mobile-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rg-created-mobile-id-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rg-created-mobile-customer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.rg-created-mobile-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.rg-created-mobile-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rg-created-mobile-meta-item.is-wide {
+  grid-column: 1 / -1;
+}
+
+.rg-created-meta-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.rg-created-meta-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.rg-created-mobile-update {
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--glass-l2);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.rg-created-mobile-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.rg-created-card-meta-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.rg-created-kanban {
+  margin-top: 2px;
+}
+
 .rg-created-note-row > td {
   background: var(--glass-l1);
   padding: 12px 14px;
@@ -12245,6 +12417,17 @@ html.rg-dnd-active * {
 
 .rg-created-note-form {
   display: block;
+}
+
+.rg-created-note-card-form {
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--glass-l2);
+  border: 1px solid var(--border-hairline);
+}
+
+.rg-created-note-card-form .rg-created-note-form-grid {
+  grid-template-columns: 1fr;
 }
 
 .rg-created-note-form-grid {

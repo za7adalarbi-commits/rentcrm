@@ -5077,7 +5077,12 @@
         var dashStatsCfg = core && core.normalizeStatsControlConfig
           ? core.normalizeStatsControlConfig(db.settings.stats_control_config)
           : { excludedFromStatsEmployeeIds: [] };
-        var metrics = core.computeDashboardMetrics(db.reservations, db.followUps, db.problems, db.employees, { start: start, end: end }, todayStr, { statsControlConfig: dashStatsCfg });
+        var metrics = core.computeDashboardMetrics(db.reservations, db.followUps, db.problems, db.employees, { start: start, end: end }, todayStr, {
+          statsControlConfig: dashStatsCfg,
+          employeeId: session.employeeId,
+          role: session.role,
+          user: session.user
+        });
         var dashTodayRadar = sandboxExecute('getTodayAndRadar', token, { summaryOnly: true, todayDate: todayStr, nowMs: payload.nowMs });
         if (dashTodayRadar && dashTodayRadar.success && dashTodayRadar.data && dashTodayRadar.data.counts) {
           metrics.todayRadarCounts = dashTodayRadar.data.counts;
@@ -5378,18 +5383,24 @@
           if (isPrivFu) return true;
           return !r.createdClaimedById || r.createdClaimedById === session.employeeId;
         });
+        var puCompMap = {};
+        var puBranchMap = {};
         var puUnclaimed = 0;
         var puMine = 0;
         var puTeamClaimed = 0;
         crPickupAll.forEach(function (r) {
+          if (r.companyName) puCompMap[r.companyName] = true;
+          if (r.branchName) puBranchMap[r.branchName] = true;
           if (!r.createdClaimedById) puUnclaimed++;
           else {
             puTeamClaimed++;
             if (r.createdClaimedById === session.employeeId) puMine++;
           }
         });
-        var puFiltered = core.filterCreatedReservations(crPickupAll, Object.assign({}, payload || {}, {
-          restrictAgentPickup: !isPrivFu
+        var puPayload = payload || {};
+        var puFiltered = core.filterCreatedReservations(crPickupAll, Object.assign({}, puPayload, {
+          restrictAgentPickup: !isPrivFu,
+          prioritizeUnclaimed: !puPayload.sortBy
         }), {
           employeeId: session.employeeId,
           role: session.role,
@@ -5402,8 +5413,8 @@
             recentFollowUps: relFus.slice(0, 5)
           });
         });
-        var puPage = Math.max(1, Number((payload || {}).page || 1));
-        var puPageSize = Math.min(200, Math.max(1, Number((payload || {}).pageSize || 50)));
+        var puPage = Math.max(1, Number(puPayload.page || 1));
+        var puPageSize = Math.min(200, Math.max(1, Number(puPayload.pageSize || 50)));
         var puStart = (puPage - 1) * puPageSize;
         var puItems = puFiltered.slice(puStart, puStart + puPageSize);
         if (core && core.redactReservationSensitiveFields) {
@@ -5419,11 +5430,16 @@
             pageSize: puPageSize,
             totalPages: Math.max(1, Math.ceil(puFiltered.length / puPageSize)),
             isPrivilegedViewer: isPrivFu,
+            facets: {
+              companies: Object.keys(puCompMap).sort(),
+              branches: Object.keys(puBranchMap).sort()
+            },
             counts: {
               total: crPickupAll.length,
               unclaimedCount: puUnclaimed,
               myClaimedCount: puMine,
-              teamClaimedCount: puTeamClaimed
+              teamClaimedCount: puTeamClaimed,
+              claimedCount: puTeamClaimed
             }
           },
           error: null

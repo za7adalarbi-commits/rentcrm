@@ -1284,6 +1284,18 @@ export async function getDashboard(
       }
       const prbAggWhere = prbAggClauses.length ? `WHERE ${prbAggClauses.join(' AND ')}` : '';
 
+      const isPrivilegedCreatedViewer =
+        session.user.role === 'developer' ||
+        session.user.role === 'general_manager' ||
+        session.user.role === 'supervisor';
+      const canViewCreatedQueueInDash =
+        typeof crmCore.canUserViewSubSection !== 'function' ||
+        crmCore.canUserViewSubSection(session.user, 'sub_view_myfu_created') ||
+        crmCore.canUserViewSubSection(session.user, 'sub_view_created_tab');
+      const createdQueueScopeClause = isPrivilegedCreatedViewer
+        ? `deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')`
+        : `deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed') AND (COALESCE(created_claimed_by_id, '') = '' OR created_claimed_by_id = $1)`;
+
       const [
         resTotalsQuery,
         resStatusQuery,
@@ -1297,7 +1309,8 @@ export async function getDashboard(
         syncRes,
         todayRadarSummary,
         lbResQuery,
-        lbPrbQuery
+        lbPrbQuery,
+        createdQueueQuery
       ] = await runBoundedPromises([
         () => executor.query<{ total_cnt: number; active_cnt?: number; today_cnt: number; cancelled_cnt?: number; rejected_cnt?: number }>(
           `SELECT COUNT(*)::int AS total_cnt,
@@ -1347,7 +1360,19 @@ export async function getDashboard(
         () => canSync ? executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 1`) : Promise.resolve({ rows: [] as any[], rowCount: 0 }),
         () => getTodayAndRadar(executor, session, { summaryOnly: true, todayDate: today }).catch(() => ({ counts: null })),
         () => runWithHeavyQueryQueue(() => executor.query(`SELECT assigned_employee_ids, internal_status, original_status_code, original_status_ar FROM reservations ${lbResWhere} LIMIT 5000`, lbResParams)),
-        () => runWithHeavyQueryQueue(() => executor.query(`SELECT assigned_employee_ids, created_by_id, status FROM problems ${lbPrbWhere} LIMIT 2000`, lbPrbParams))
+        () => runWithHeavyQueryQueue(() => executor.query(`SELECT assigned_employee_ids, created_by_id, status FROM problems ${lbPrbWhere} LIMIT 2000`, lbPrbParams)),
+        () => canViewCreatedQueueInDash
+          ? executor.query<{ total_cnt: string; unclaimed_cnt: string; my_claimed_cnt: string; team_claimed_cnt: string }>(
+              `SELECT
+                 COUNT(*)::text AS total_cnt,
+                 COUNT(*) FILTER (WHERE COALESCE(created_claimed_by_id, '') = '' AND COALESCE(created_workflow_state, '') = 'created')::text AS unclaimed_cnt,
+                 COUNT(*) FILTER (WHERE created_claimed_by_id = $1)::text AS my_claimed_cnt,
+                 COUNT(*) FILTER (WHERE COALESCE(created_claimed_by_id, '') <> '')::text AS team_claimed_cnt
+               FROM reservations
+               WHERE ${createdQueueScopeClause}`,
+              [session.user.id]
+            ).catch(() => ({ rows: [{ total_cnt: '0', unclaimed_cnt: '0', my_claimed_cnt: '0', team_claimed_cnt: '0' }] }))
+          : Promise.resolve({ rows: [{ total_cnt: '0', unclaimed_cnt: '0', my_claimed_cnt: '0', team_claimed_cnt: '0' }], rowCount: 1 })
       ], 3);
 
   const statusCounts: Record<string, number> = {};
@@ -1412,6 +1437,13 @@ export async function getDashboard(
     assigned: assignedByEmpId.get(str(emp.id)) || 0
   }));
 
+  const createdQueueRow = createdQueueQuery.rows?.[0] || {
+    total_cnt: '0',
+    unclaimed_cnt: '0',
+    my_claimed_cnt: '0',
+    team_claimed_cnt: '0'
+  };
+
   const metrics = {
     kpis: {
       totalReservations: num(resTotalsQuery.rows[0]?.total_cnt),
@@ -1424,6 +1456,10 @@ export async function getDashboard(
       delivered: statusCounts['تم التسليم'] || 0,
       received: statusCounts['تم الاستلام'] || 0,
       created: statusCounts['تم الإنشاء'] || 0,
+      createdQueueCount: num(createdQueueRow.total_cnt),
+      createdUnclaimedCount: num(createdQueueRow.unclaimed_cnt),
+      createdMyClaimedCount: num(createdQueueRow.my_claimed_cnt),
+      createdTeamClaimedCount: num(createdQueueRow.team_claimed_cnt),
       cancelled: resTotalsQuery.rows[0]?.cancelled_cnt !== undefined
         ? num(resTotalsQuery.rows[0]?.cancelled_cnt)
         : ((statusCounts['تم الإلغاء'] || 0) + (statusCounts['ملغي'] || 0)),
@@ -11951,13 +11987,13 @@ export async function getCreatedPickupFollowUps(
     `COALESCE(r.created_workflow_state, '') IN ('created', 'claimed')`
   ];
 
-  const filterMode = str(payload.filterMode || 'all').toLowerCase();
+  const filterMode = str(payload.claimStatus || payload.filterMode || 'all').toLowerCase();
   if (!isPrivilegedViewer) {
     params.push(session.user.id);
     const uIdx = params.length;
     if (filterMode === 'unclaimed') {
       clauses.push(`COALESCE(r.created_claimed_by_id, '') = '' AND COALESCE(r.created_workflow_state, '') = 'created'`);
-    } else if (filterMode === 'mine') {
+    } else if (filterMode === 'mine' || filterMode === 'claimed') {
       clauses.push(`r.created_claimed_by_id = $${uIdx}`);
     } else {
       clauses.push(`(COALESCE(r.created_claimed_by_id, '') = '' OR r.created_claimed_by_id = $${uIdx})`);
@@ -11968,30 +12004,73 @@ export async function getCreatedPickupFollowUps(
     } else if (filterMode === 'mine') {
       params.push(session.user.id);
       clauses.push(`r.created_claimed_by_id = $${params.length}`);
-    } else if (payload.employeeId) {
+    } else if (filterMode === 'claimed') {
+      clauses.push(`(COALESCE(r.created_claimed_by_id, '') <> '' OR COALESCE(r.created_workflow_state, '') = 'claimed')`);
+    }
+    if (payload.employeeId) {
       params.push(str(payload.employeeId));
       clauses.push(`r.created_claimed_by_id = $${params.length}`);
     }
   }
 
+  if (payload.company) {
+    params.push(str(payload.company));
+    clauses.push(`r.company_name = $${params.length}`);
+  }
+
+  if (payload.branch) {
+    params.push(str(payload.branch));
+    clauses.push(`r.branch_name = $${params.length}`);
+  }
+
+  const dateFrom = str(payload.dateFrom).slice(0, 10);
+  const dateTo = str(payload.dateTo).slice(0, 10);
+  if (dateFrom) {
+    params.push(dateFrom);
+    clauses.push(`COALESCE(NULLIF(LEFT(r.start_date, 10), ''), LEFT(r.source_created_at, 10), TO_CHAR(r.created_at, 'YYYY-MM-DD')) >= $${params.length}`);
+  }
+  if (dateTo) {
+    params.push(dateTo);
+    clauses.push(`COALESCE(NULLIF(LEFT(r.start_date, 10), ''), LEFT(r.source_created_at, 10), TO_CHAR(r.created_at, 'YYYY-MM-DD')) <= $${params.length}`);
+  }
+
   if (payload.search) {
-    const cond = buildPgSearchCondition(
-      [
-        'r.reservation_number',
-        'r.source_reservation_id',
-        'r.customer_name',
-        'r.customer_phone',
-        'r.company_name',
-        'r.branch_name',
-        'r.created_claimed_by_name'
-      ],
-      payload.search,
-      params
-    );
+    const canSearchId = typeof crmCore.canUserViewCustomerId === 'function' && crmCore.canUserViewCustomerId(session.user);
+    const cols = [
+      'r.reservation_number',
+      'r.source_reservation_id',
+      'r.reference_number',
+      'r.customer_name',
+      'r.customer_phone',
+      'r.company_name',
+      'r.branch_name',
+      'r.car_name',
+      'r.created_claimed_by_name'
+    ];
+    if (canSearchId) cols.push('r.customer_id_number');
+    const cond = buildPgSearchCondition(cols, payload.search, params);
     if (cond) clauses.push(cond);
   }
 
   const whereSql = `WHERE ${clauses.join(' AND ')}`;
+  const SORT_COLS: Record<string, string> = {
+    sourceCreatedAt: 'r.source_created_at',
+    createdAt: 'r.created_at',
+    updatedAt: 'r.updated_at',
+    startDate: 'r.start_date',
+    totalAmount: 'r.total_amount',
+    reservationNumber: 'r.reservation_number',
+    customerName: 'r.customer_name',
+    companyName: 'r.company_name',
+    claimedAt: 'r.created_claimed_at'
+  };
+  const rawSortBy = str(payload.sortBy);
+  const sortCol = SORT_COLS[rawSortBy] || '';
+  const sortDir = str(payload.sortDir).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+  const orderSql = sortCol
+    ? `${sortCol} ${sortDir} NULLS LAST, r.id DESC`
+    : `(CASE WHEN COALESCE(r.created_claimed_by_id, '') = '' THEN 0 ELSE 1 END) ASC, r.created_at DESC, r.id DESC`;
+
   const page = Math.max(1, num(payload.page, 1));
   const pageSize = Math.min(200, Math.max(1, num(payload.pageSize, 50)));
   const offset = (page - 1) * pageSize;
@@ -12000,9 +12079,9 @@ export async function getCreatedPickupFollowUps(
   const countScopeClause = isPrivilegedViewer
     ? `deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')`
     : `deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed') AND (COALESCE(created_claimed_by_id, '') = '' OR created_claimed_by_id = $1)`;
-  const countScopeParams = isPrivilegedViewer ? [session.user.id] : [session.user.id];
+  const countScopeParams = [session.user.id];
 
-  const [countRes, rowsRes, countsRes] = await runBoundedPromises([
+  const [countRes, rowsRes, countsRes, compRes, branchRes] = await runBoundedPromises([
     () => executor.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM reservations r ${whereSql}`, params),
     () => executor.query(
       `SELECT r.*,
@@ -12010,7 +12089,7 @@ export async function getCreatedPickupFollowUps(
               (SELECT COUNT(*)::int FROM follow_ups fu WHERE fu.reservation_id = r.id) AS followups_count
        FROM reservations r
        ${whereSql}
-       ORDER BY (CASE WHEN r.created_claimed_by_id = '' THEN 0 ELSE 1 END) ASC, r.created_at DESC, r.id DESC
+       ORDER BY ${orderSql}
        LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
       listParams
     ),
@@ -12023,7 +12102,19 @@ export async function getCreatedPickupFollowUps(
        FROM reservations
        WHERE ${countScopeClause}`,
       countScopeParams
-    ).catch(() => ({ rows: [{ total_cnt: '0', unclaimed_cnt: '0', my_claimed_cnt: '0', team_claimed_cnt: '0' }] }))
+    ).catch(() => ({ rows: [{ total_cnt: '0', unclaimed_cnt: '0', my_claimed_cnt: '0', team_claimed_cnt: '0' }] })),
+    () => executor.query<{ company_name: string }>(
+      `SELECT DISTINCT company_name FROM reservations
+       WHERE ${countScopeClause} AND company_name <> ''
+       ORDER BY company_name ASC LIMIT 200`,
+      isPrivilegedViewer ? [] : countScopeParams
+    ).catch(() => ({ rows: [] as Array<{ company_name: string }> })),
+    () => executor.query<{ branch_name: string }>(
+      `SELECT DISTINCT branch_name FROM reservations
+       WHERE ${countScopeClause} AND branch_name <> ''
+       ORDER BY branch_name ASC LIMIT 200`,
+      isPrivilegedViewer ? [] : countScopeParams
+    ).catch(() => ({ rows: [] as Array<{ branch_name: string }> }))
   ], 3);
 
   const items = redactReservationsList(
@@ -12063,11 +12154,16 @@ export async function getCreatedPickupFollowUps(
     pageSize,
     totalPages: Math.max(1, Math.ceil(total / pageSize)),
     isPrivilegedViewer,
+    facets: {
+      companies: (compRes.rows || []).map((x) => x.company_name),
+      branches: (branchRes.rows || []).map((x) => x.branch_name)
+    },
     counts: {
       total: Number(cRow.total_cnt || 0),
       unclaimedCount: Number(cRow.unclaimed_cnt || 0),
       myClaimedCount: Number(cRow.my_claimed_cnt || 0),
-      teamClaimedCount: Number(cRow.team_claimed_cnt || 0)
+      teamClaimedCount: Number(cRow.team_claimed_cnt || 0),
+      claimedCount: Number(cRow.team_claimed_cnt || 0)
     }
   };
 }

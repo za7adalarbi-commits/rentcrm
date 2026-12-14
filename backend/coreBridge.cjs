@@ -3423,6 +3423,51 @@
     return wf === 'created' || wf === 'claimed';
   }
 
+  function computeCreatedQueueStats(reservations, userContext) {
+    var list = Array.isArray(reservations) ? reservations : [];
+    var ctx = (userContext && typeof userContext === 'object') ? userContext : {};
+    var userObj = ctx.user || null;
+    var role = normalizeStr(ctx.role || (userObj && userObj.role)).toLowerCase();
+    var currentUid = normalizeStr(ctx.employeeId || (userObj && userObj.id));
+    var isPrivileged = Boolean(
+      !role ||
+      role === ROLES.DEVELOPER ||
+      role === ROLES.GENERAL_MANAGER ||
+      role === ROLES.SUPERVISOR
+    );
+    var total = 0;
+    var unclaimedCount = 0;
+    var myClaimedCount = 0;
+    var teamClaimedCount = 0;
+    var claimedCount = 0;
+
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      if (!r || r.deletedAt || r.deleted_at || !isCreatedWorkflowPending(r)) continue;
+      var claimerId = normalizeStr(r.createdClaimedById || r.created_claimed_by_id);
+      if (!isPrivileged && currentUid && claimerId && claimerId !== currentUid) {
+        continue;
+      }
+      total++;
+      if (!claimerId) {
+        unclaimedCount++;
+      } else {
+        claimedCount++;
+        teamClaimedCount++;
+        if (currentUid && claimerId === currentUid) {
+          myClaimedCount++;
+        }
+      }
+    }
+    return {
+      total: total,
+      unclaimedCount: unclaimedCount,
+      myClaimedCount: myClaimedCount,
+      teamClaimedCount: teamClaimedCount,
+      claimedCount: claimedCount
+    };
+  }
+
   function filterCreatedReservations(reservations, filters, userContext) {
     var list = Array.isArray(reservations) ? reservations : [];
     var f = filters || {};
@@ -3430,6 +3475,7 @@
     var claimStatus = normalizeStr(f.claimStatus || f.filterMode || 'all').toLowerCase();
     var company = normalizeStr(f.company);
     var branch = normalizeStr(f.branch);
+    var empFilterId = normalizeStr(f.employeeId);
     var dFrom = normalizeStr(f.dateFrom).substring(0, 10);
     var dTo = normalizeStr(f.dateTo).substring(0, 10);
     var canViewCid = Boolean(userContext && userContext.user && canUserViewCustomerId(userContext.user));
@@ -3440,10 +3486,14 @@
       var r = list[i];
       if (!r || !isCreatedWorkflowPending(r)) continue;
       var claimerId = normalizeStr(r.createdClaimedById || r.created_claimed_by_id);
-      if (claimStatus === 'unclaimed' && claimerId) continue;
-      if (claimStatus === 'claimed' && !claimerId) continue;
-      if (claimStatus === 'mine' && (!currentUid || claimerId !== currentUid)) continue;
       if (f.restrictAgentPickup && currentUid && claimerId && claimerId !== currentUid) continue;
+      if (claimStatus === 'unclaimed' && claimerId) continue;
+      if (claimStatus === 'claimed') {
+        if (!claimerId) continue;
+        if (f.restrictAgentPickup && currentUid && claimerId !== currentUid) continue;
+      }
+      if (claimStatus === 'mine' && (!currentUid || claimerId !== currentUid)) continue;
+      if (empFilterId && !f.restrictAgentPickup && claimerId !== empFilterId) continue;
       if (company && normalizeStr(r.companyName) !== company) continue;
       if (branch && normalizeStr(r.branchName) !== branch) continue;
       var effDay = normalizeStr(r.startDate || r.sourceCreatedAt || r.createdAt).substring(0, 10);
@@ -3466,8 +3516,17 @@
     var sortBy = normalizeStr(f.sortBy) || 'createdAt';
     var sortDir = normalizeStr(f.sortDir).toLowerCase() === 'asc' ? 1 : -1;
     out.sort(function (a, b) {
-      var va = a[sortBy] || a.createdAt || '';
-      var vb = b[sortBy] || b.createdAt || '';
+      if (f.prioritizeUnclaimed && !f.sortBy) {
+        var ua = normalizeStr(a.createdClaimedById || a.created_claimed_by_id) ? 1 : 0;
+        var ub = normalizeStr(b.createdClaimedById || b.created_claimed_by_id) ? 1 : 0;
+        if (ua !== ub) return ua - ub;
+      }
+      var va = sortBy === 'claimedAt'
+        ? (a.createdClaimedAt || a.created_claimed_at || a.createdAt || '')
+        : (a[sortBy] || a.createdAt || '');
+      var vb = sortBy === 'claimedAt'
+        ? (b.createdClaimedAt || b.created_claimed_at || b.createdAt || '')
+        : (b[sortBy] || b.createdAt || '');
       if (sortBy === 'totalAmount') {
         return (Number(va || 0) - Number(vb || 0)) * sortDir;
       }
@@ -4103,6 +4162,12 @@
         };
       });
 
+    var createdStats = computeCreatedQueueStats(reservations, {
+      employeeId: opts.employeeId,
+      role: opts.role,
+      user: opts.user
+    });
+
     return {
       kpis: {
         totalReservations: filteredRes.length,
@@ -4112,6 +4177,10 @@
         delivered: statusCounts['تم التسليم'],
         received: statusCounts['تم الاستلام'],
         created: statusCounts['تم الإنشاء'],
+        createdQueueCount: createdStats.total,
+        createdUnclaimedCount: createdStats.unclaimedCount,
+        createdMyClaimedCount: createdStats.myClaimedCount,
+        createdTeamClaimedCount: createdStats.teamClaimedCount,
         cancelled: cancelledCount,
         rejected: rejectedCount,
         extended: statusCounts['تم التمديد'],
@@ -4692,6 +4761,7 @@
     getCreatedReservations: { cacheable: true, ttlMs: 30000, scope: 'reservations' },
     getCreatedPickupFollowUps: { cacheable: true, ttlMs: 30000, scope: 'followUps' },
     claimCreatedReservation: { cacheable: false, ttlMs: 0, scope: 'followUps' },
+    unclaimCreatedReservation: { cacheable: false, ttlMs: 0, scope: 'followUps' },
     updateCreatedReservationFollowUp: { cacheable: false, ttlMs: 0, scope: 'followUps' },
     syncCreatedReservations: { cacheable: false, ttlMs: 0, scope: 'sync' },
     getInactiveReservations: { cacheable: true, ttlMs: 45000, scope: 'reservations' },
@@ -4765,6 +4835,7 @@
     claimReservation: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports'],
     unclaimReservation: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports'],
     claimCreatedReservation: ['reservations', 'followUps', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports', 'sync'],
+    unclaimCreatedReservation: ['reservations', 'followUps', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports', 'sync'],
     updateCreatedReservationFollowUp: ['reservations', 'followUps', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports'],
     syncCreatedReservations: ['reservations', 'followUps', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
     quickUpdateReservationStatus: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
@@ -13526,6 +13597,7 @@
     dedupeRealtimeEventWindow: dedupeRealtimeEventWindow,
     buildConflictResolutionModel: buildConflictResolutionModel,
     isCreatedWorkflowPending: isCreatedWorkflowPending,
+    computeCreatedQueueStats: computeCreatedQueueStats,
     filterCreatedReservations: filterCreatedReservations
   };
 }));

@@ -830,13 +830,23 @@
     ];
   }
 
-  function getStripKpiDefs(t, isEn) {
+  function getStripKpiDefs(t, isEn, k) {
+    var kObj = k || {};
+    var cqTotal = Number(kObj.createdQueueCount || 0);
+    var cqAvail = Number(kObj.createdUnclaimedCount || 0);
+    var cqMine = Number(kObj.createdMyClaimedCount || 0);
+    var cqCls = cqAvail > 0 ? 'kpi-warning' : (cqTotal > 0 ? 'kpi-info' : '');
+    var cqSub = cqTotal > 0
+      ? (isEn
+          ? ('Avail ' + cqAvail + (cqMine > 0 ? (' · Mine ' + cqMine) : ''))
+          : ('متاح ' + cqAvail + (cqMine > 0 ? (' · لك ' + cqMine) : '')))
+      : '';
     return [
       { key: 'todayReservations', label: t('kpi_today'), cls: 'kpi-info', route: 'reservations', status: '', icon: 'M12 8v4l3 3m6-3a9 9 0 1 1-18 0 9 9 0 0 1 18 0z' },
       { key: 'newReservations', label: t('kpi_new'), cls: 'kpi-info', route: 'reservations', status: 'تم الإنشاء', icon: 'M12 5v14M5 12h14' },
       { key: 'booked', label: isEn ? 'Booked' : 'تم الحجز', cls: 'kpi-success', route: 'reservations', status: 'تم الحجز', icon: 'M9 11l3 3L22 4' },
       { key: 'received', label: isEn ? 'Received' : 'تم الاستلام', cls: 'kpi-success', route: 'reservations', status: 'تم الاستلام', icon: 'M20 6L9 17l-5-5' },
-      { key: 'created', label: isEn ? 'Created' : 'تم الإنشاء', cls: '', route: 'reservations', status: 'تم الإنشاء', icon: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' },
+      { key: 'createdQueueCount', label: isEn ? 'Created Pickup' : 'استلام تم الإنشاء', sub: cqSub, cls: cqCls, route: 'my-followups', tab: 'created', status: '', icon: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' },
       { key: 'extended', label: isEn ? 'Extended' : 'تم التمديد', cls: 'kpi-info', route: 'reservations', status: 'تم التمديد', icon: 'M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2z' },
       { key: 'cancelled', label: isEn ? 'Cancelled' : 'تم الإلغاء', cls: 'kpi-warning', route: 'reservations', status: 'تم الإلغاء', icon: 'M18 6L6 18M6 6l12 12' },
       { key: 'notBooked', label: isEn ? 'Not Booked' : 'لم يتم الحجز', cls: 'kpi-warning', route: 'reservations', status: 'لم يتم الحجز', icon: 'M12 9v2m0 4h.01M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z' },
@@ -849,7 +859,7 @@
     var k = kpisData || {};
     var isEn = lang === 'en';
     var heroDefs = getHeroKpiDefs(t, k, chartsData, isEn);
-    var stripDefs = getStripKpiDefs(t, isEn);
+    var stripDefs = getStripKpiDefs(t, isEn, k);
 
     var heroWrap = kpisEl.querySelector('#dash-kpis-hero');
     var stripWrap = kpisEl.querySelector('#dash-kpis-strip');
@@ -901,29 +911,40 @@
     }
 
     if (stripWrap) {
+      var resolveToneCls = function (cls) {
+        return cls === 'kpi-success'
+          ? 'is-success'
+          : (cls === 'kpi-warning'
+            ? 'is-warning'
+            : (cls === 'kpi-danger'
+              ? 'is-danger'
+              : (cls === 'kpi-info' ? 'is-info' : '')));
+      };
       if (stripWrap.children.length === stripDefs.length && stripWrap.querySelector('[data-kpi-key]')) {
         stripDefs.forEach(function (item) {
           var btn = stripWrap.querySelector('[data-kpi-key="' + item.key + '"]');
           if (!btn) return;
+          var nextBtnCls = 'rg-pulse-cell ' + resolveToneCls(item.cls);
+          if (btn.className.trim() !== nextBtnCls.trim()) btn.className = nextBtnCls;
           var valEl = btn.querySelector('.kpi-value');
           var nextText = String(Number(k[item.key] || 0));
           if (valEl && valEl.textContent !== nextText) valEl.textContent = nextText;
+          var subEl = btn.querySelector('.rg-pulse-cell-sub');
+          var nextSub = String(item.sub || '');
+          if (subEl && subEl.textContent !== nextSub) subEl.textContent = nextSub;
         });
       } else {
         stripWrap.innerHTML = stripDefs.map(function (item) {
-          var toneCls = item.cls === 'kpi-success'
-            ? 'is-success'
-            : (item.cls === 'kpi-warning'
-              ? 'is-warning'
-              : (item.cls === 'kpi-danger'
-                ? 'is-danger'
-                : (item.cls === 'kpi-info' ? 'is-info' : '')));
-          return '<button type="button" class="rg-pulse-cell ' + toneCls + '" data-kpi-key="' + item.key + '" data-kpi-route="' + item.route + '" data-kpi-status="' + item.status + '">' +
+          var toneCls = resolveToneCls(item.cls);
+          return '<button type="button" class="rg-pulse-cell ' + toneCls + '" data-kpi-key="' + item.key + '" data-kpi-route="' + item.route + '" data-kpi-tab="' + esc(item.tab || '') + '" data-kpi-status="' + item.status + '">' +
             '<div class="rg-pulse-cell-top">' +
               '<span class="rg-pulse-cell-lbl">' + esc(item.label) + '</span>' +
               renderStripIcon(item.icon) +
             '</div>' +
-            '<span class="rg-pulse-cell-val kpi-value tabular-nums">' + Number(k[item.key] || 0) + '</span>' +
+            '<div class="rg-pulse-cell-val-row">' +
+              '<span class="rg-pulse-cell-val kpi-value tabular-nums">' + Number(k[item.key] || 0) + '</span>' +
+              '<span class="rg-pulse-cell-sub tabular-nums">' + esc(item.sub || '') + '</span>' +
+            '</div>' +
           '</button>';
         }).join('');
       }
@@ -936,10 +957,27 @@
         smartAlerts.push({
           tone: 'is-danger',
           route: 'problems',
+          tab: '',
           status: '',
           title: isEn ? 'High-Priority Escalations' : 'مشكلات ذات أولوية مرتفعة',
           desc: isEn ? (k.highProblems + ' urgent issue(s) need immediate attention') : (k.highProblems + ' مشكلة عاجلة تتطلب معالجة فورية'),
           count: k.highProblems
+        });
+      }
+      if (Number(k.createdQueueCount || 0) > 0) {
+        var cqAlertTotal = Number(k.createdQueueCount || 0);
+        var cqAlertAvail = Number(k.createdUnclaimedCount || 0);
+        var cqAlertMine = Number(k.createdMyClaimedCount || 0);
+        smartAlerts.push({
+          tone: cqAlertAvail > 0 ? 'is-warning' : 'is-info',
+          route: 'my-followups',
+          tab: 'created',
+          status: '',
+          title: isEn ? 'Created Pickup Queue' : 'استلام حجوزات تم الإنشاء',
+          desc: isEn
+            ? (cqAlertAvail + ' available to claim · ' + cqAlertMine + ' claimed by you')
+            : (cqAlertAvail + ' متاح للاستلام · ' + cqAlertMine + ' مستلم بواسطتك'),
+          count: cqAlertTotal
         });
       }
       if (Number(k.notBooked || 0) > 0 || Number(k.newReservations || 0) > 0) {
@@ -947,6 +985,7 @@
         smartAlerts.push({
           tone: 'is-warning',
           route: 'reservations',
+          tab: '',
           status: 'تم الإنشاء',
           title: isEn ? 'Pending Booking Confirmation' : 'حجوزات بانتظار المتابعة والتأكيد',
           desc: isEn ? (pendingCnt + ' booking(s) awaiting agent follow-up') : (pendingCnt + ' حجز جديد أو لم يُحجز بانتظار المتابعة'),
@@ -957,6 +996,7 @@
         smartAlerts.push({
           tone: 'is-info',
           route: 'reservations',
+          tab: '',
           status: '',
           title: isEn ? 'Active Daily Fleet Movement' : 'حركة التسليم والاستلام والتمديد',
           desc: isEn ? (Number(k.todayReservations || 0) + ' today · ' + Number(k.extended || 0) + ' extended') : (Number(k.todayReservations || 0) + ' حجوزات اليوم · ' + Number(k.extended || 0) + ' تمديد نشط'),
@@ -965,7 +1005,7 @@
       }
       alertsHost.innerHTML = smartAlerts.length
         ? ('<div class="rg-smart-alerts-strip">' + smartAlerts.map(function (al) {
-            return '<button type="button" class="rg-smart-alert-card ' + al.tone + '" data-kpi-route="' + al.route + '" data-kpi-status="' + al.status + '">' +
+            return '<button type="button" class="rg-smart-alert-card ' + al.tone + '" data-kpi-route="' + al.route + '" data-kpi-tab="' + esc(al.tab || '') + '" data-kpi-status="' + al.status + '">' +
               '<div style="min-width:0;">' +
                 '<div style="font-size:12.5px;font-weight:700;color:var(--text-primary);">' + esc(al.title) + '</div>' +
                 '<div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">' + esc(al.desc) + '</div>' +
@@ -1754,9 +1794,24 @@
           var cardBtn = ev.target && ev.target.closest ? ev.target.closest('[data-kpi-route]') : null;
           if (!cardBtn) return;
           var rTarget = cardBtn.getAttribute('data-kpi-route');
+          var tabTarget = cardBtn.getAttribute('data-kpi-tab') || '';
           var stFilter = cardBtn.getAttribute('data-kpi-status');
-          if (rTarget === 'reservations') {
+          var coreMod = root.RGCrmCore || {};
+          var uNow = (root.RGAuth && root.RGAuth.getUser) ? root.RGAuth.getUser() : null;
+          if (rTarget === 'my-followups' && tabTarget === 'created') {
+            var canMyFuCreated = !coreMod.canUserViewSubSection || !uNow || coreMod.canUserViewSubSection(uNow, 'sub_view_myfu_created');
+            var canResCreated = !coreMod.canUserViewSubSection || !uNow || coreMod.canUserViewSubSection(uNow, 'sub_view_created_tab');
+            if (canMyFuCreated) {
+              ctx.state.myFollowUps = Object.assign(ctx.state.myFollowUps || {}, { tab: 'created', createdPage: 1 });
+              if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+            } else if (canResCreated) {
+              rTarget = 'reservations';
+              ctx.state.reservations = Object.assign(ctx.state.reservations || {}, { viewMode: 'created', createdPage: 1 });
+              if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+            }
+          } else if (rTarget === 'reservations') {
             ctx.state.reservations = Object.assign(ctx.state.reservations || {}, { status: stFilter || '', viewMode: 'all', page: 1 });
+            if (ctx.saveRouteFilters) ctx.saveRouteFilters();
           }
           var navBtn = document.querySelector('.nav-item[data-route="' + rTarget + '"]');
           if (navBtn) navBtn.click();
