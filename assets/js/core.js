@@ -2497,8 +2497,10 @@
   ];
 
   var EXTRA_SUBSECTION_VIEW_PERMISSION_KEYS = [
+    'sub_view_created_tab',
     'sub_view_rejected_tab',
     'sub_view_cancelled_tab',
+    'sub_view_myfu_created',
     'sub_view_cust_dashboard',
     'sub_view_cust_complaints',
     'sub_view_cust_timeline'
@@ -2574,7 +2576,7 @@
       return ak !== 'act_customer_id_lookup' && ak !== 'act_edit_customer';
     })).concat([
       'view_customers', 'view_knowledge_base', 'view_reservations', 'view_my_followups', 'view_team_followups', 'view_problems', 'view_reports', 'view_activity',
-      'sub_view_today_tab', 'sub_view_radar_tab', 'sub_view_rejected_tab', 'sub_view_cancelled_tab', 'sub_view_myfu_mentions', 'sub_view_myfu_history',
+      'sub_view_today_tab', 'sub_view_radar_tab', 'sub_view_created_tab', 'sub_view_rejected_tab', 'sub_view_cancelled_tab', 'sub_view_myfu_created', 'sub_view_myfu_mentions', 'sub_view_myfu_history',
       'sub_view_prb_rates', 'sub_view_rep_charts', 'sub_view_cust_dashboard', 'sub_view_cust_complaints', 'sub_view_cust_timeline',
       'kb_manage_faqs', 'kb_manage_quick_replies',
       'pull_reservations', 'add_followup', 'add_customer_note', 'claim_reservation', 'unclaim_reservation',
@@ -2596,8 +2598,10 @@
     { key: 'view_settings', label: 'عرض قسم: الإعدادات', group: 'إظهار وإخفاء الأقسام والصفحات' },
     { key: 'sub_view_today_tab', label: 'عرض تبويب: التسليم والاستلام اليوم', group: 'إظهار وإخفاء الأقسام والصفحات' },
     { key: 'sub_view_radar_tab', label: 'عرض تبويب: رادار انتهاء الحجوزات (24 ساعة)', group: 'إظهار وإخفاء الأقسام والصفحات' },
+    { key: 'sub_view_created_tab', label: 'عرض تبويب: تم الإنشاء (Created Reservations)', group: 'إظهار وإخفاء الأقسام والصفحات' },
     { key: 'sub_view_rejected_tab', label: 'عرض تبويب: الحجوزات المرفوضة (داخل الحجوزات)', group: 'إظهار وإخفاء الأقسام والصفحات' },
     { key: 'sub_view_cancelled_tab', label: 'عرض تبويب: الحجوزات الملغاة (داخل الحجوزات)', group: 'إظهار وإخفاء الأقسام والصفحات' },
+    { key: 'sub_view_myfu_created', label: 'عرض تبويب: استلام حجوزات تم الإنشاء في متابعاتي', group: 'إظهار وإخفاء الأقسام والصفحات' },
     { key: 'sub_view_myfu_mentions', label: 'عرض تبويب: إشارات @Mention في متابعاتي', group: 'إظهار وإخفاء الأقسام والصفحات' },
     { key: 'sub_view_myfu_history', label: 'عرض قسم: سجل متابعاتي السابقة', group: 'إظهار وإخفاء الأقسام والصفحات' },
     { key: 'sub_view_prb_rates', label: 'عرض مؤشر: نسبة المشكلات لكل 100 حجز', group: 'إظهار وإخفاء الأقسام والصفحات' },
@@ -2707,7 +2711,7 @@
         'dash_view_recent_activity', 'dash_view_charts_grid', 'dash_view_radar',
         'dash_view_heatmap', 'dash_view_leaderboard', 'dash_view_bottom_bento',
         'view_customers', 'view_knowledge_base', 'view_reservations', 'view_reports', 'view_activity',
-        'sub_view_today_tab', 'sub_view_radar_tab', 'sub_view_rejected_tab', 'sub_view_cancelled_tab',
+        'sub_view_today_tab', 'sub_view_radar_tab', 'sub_view_created_tab', 'sub_view_rejected_tab', 'sub_view_cancelled_tab',
         'sub_view_prb_rates', 'sub_view_rep_charts', 'sub_view_cust_dashboard', 'sub_view_cust_complaints', 'sub_view_cust_timeline',
         'view_all_reservations', 'view_employees', 'view_all_logs', 'export_reports'
       ]
@@ -2800,8 +2804,10 @@
   var UI_SUBSECTION_HIDE_KEYS = {
     sub_view_today_tab: 'hideResTodayTab',
     sub_view_radar_tab: 'hideResRadarTab',
+    sub_view_created_tab: 'hideResCreatedTab',
     sub_view_rejected_tab: 'hideResRejectedTab',
     sub_view_cancelled_tab: 'hideResCancelledTab',
+    sub_view_myfu_created: 'hideMyfuCreatedTab',
     sub_view_myfu_mentions: 'hideMyfuMentionsTab',
     sub_view_myfu_history: 'hideMyfuHistoryCard',
     sub_view_prb_rates: 'hideProblemsRateIndicator',
@@ -2940,8 +2946,10 @@
   var SUBSECTION_KEY_ALIASES = {
     today_tab: 'sub_view_today_tab',
     radar_tab: 'sub_view_radar_tab',
+    created_tab: 'sub_view_created_tab',
     rejected_tab: 'sub_view_rejected_tab',
     cancelled_tab: 'sub_view_cancelled_tab',
+    myfu_created: 'sub_view_myfu_created',
     myfu_mentions: 'sub_view_myfu_mentions',
     myfu_history: 'sub_view_myfu_history',
     prb_rates: 'sub_view_prb_rates',
@@ -3029,8 +3037,10 @@
         { key: 'sub_view_cust_timeline', labelAr: 'السجل الزمني الموحد في ملف العميل', labelEn: 'Customer Profile Activity Timeline' },
         { key: 'sub_view_today_tab', labelAr: 'تبويب التسليم والاستلام اليوم', labelEn: 'Today Pickups & Returns Tab' },
         { key: 'sub_view_radar_tab', labelAr: 'تبويب رادار انتهاء الحجوزات (24 ساعة)', labelEn: '24h Expiry Radar Tab' },
+        { key: 'sub_view_created_tab', labelAr: 'تبويب تم الإنشاء (Created Reservations)', labelEn: 'Created Reservations Tab' },
         { key: 'sub_view_rejected_tab', labelAr: 'تبويب الحجوزات المرفوضة', labelEn: 'Rejected Reservations Tab' },
         { key: 'sub_view_cancelled_tab', labelAr: 'تبويب الحجوزات الملغاة', labelEn: 'Cancelled Reservations Tab' },
+        { key: 'sub_view_myfu_created', labelAr: 'تبويب استلام حجوزات تم الإنشاء في متابعاتي', labelEn: 'My Follow-Ups Created Pickup Tab' },
         { key: 'sub_view_myfu_mentions', labelAr: 'تبويب إشارات @Mention في متابعاتي', labelEn: '@Mentions Tab' },
         { key: 'sub_view_myfu_history', labelAr: 'قسم سجل متابعاتي السابقة', labelEn: 'My Follow-Ups History' },
         { key: 'sub_view_prb_rates', labelAr: 'مؤشر نسبة المشكلات لكل 100 حجز', labelEn: 'Problems Per 100 Bookings' },
@@ -3407,6 +3417,65 @@
     return { assignedEmployeeIds: nextIds, assignedEmployeeNames: nextNames, removed: removed };
   }
 
+  function isCreatedWorkflowPending(rec) {
+    if (!rec || typeof rec !== 'object') return false;
+    var wf = normalizeStr(rec.createdWorkflowState || rec.created_workflow_state).toLowerCase();
+    return wf === 'created' || wf === 'claimed';
+  }
+
+  function filterCreatedReservations(reservations, filters, userContext) {
+    var list = Array.isArray(reservations) ? reservations : [];
+    var f = filters || {};
+    var search = normalizeStr(f.search);
+    var claimStatus = normalizeStr(f.claimStatus || f.filterMode || 'all').toLowerCase();
+    var company = normalizeStr(f.company);
+    var branch = normalizeStr(f.branch);
+    var dFrom = normalizeStr(f.dateFrom).substring(0, 10);
+    var dTo = normalizeStr(f.dateTo).substring(0, 10);
+    var canViewCid = Boolean(userContext && userContext.user && canUserViewCustomerId(userContext.user));
+    var currentUid = normalizeStr(userContext && (userContext.employeeId || (userContext.user && userContext.user.id)));
+    var out = [];
+
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      if (!r || !isCreatedWorkflowPending(r)) continue;
+      var claimerId = normalizeStr(r.createdClaimedById || r.created_claimed_by_id);
+      if (claimStatus === 'unclaimed' && claimerId) continue;
+      if (claimStatus === 'claimed' && !claimerId) continue;
+      if (claimStatus === 'mine' && (!currentUid || claimerId !== currentUid)) continue;
+      if (f.restrictAgentPickup && currentUid && claimerId && claimerId !== currentUid) continue;
+      if (company && normalizeStr(r.companyName) !== company) continue;
+      if (branch && normalizeStr(r.branchName) !== branch) continue;
+      var effDay = normalizeStr(r.startDate || r.sourceCreatedAt || r.createdAt).substring(0, 10);
+      if (dFrom && effDay && effDay < dFrom) continue;
+      if (dTo && effDay && effDay > dTo) continue;
+      if (search) {
+        var hay = [
+          r.reservationNumber, r.sourceReservationId, r.referenceNumber,
+          r.customerName, r.customerPhone, r.companyName, r.branchName,
+          r.carName, r.createdClaimedByName
+        ];
+        if (canViewCid) hay.push(r.customerIdNumber);
+        if (!matchesSearchFields(hay, search)) continue;
+      }
+      var itemOut = Object.assign({}, r);
+      if (userContext && userContext.user && !canViewCid) itemOut.customerIdNumber = '';
+      out.push(itemOut);
+    }
+
+    var sortBy = normalizeStr(f.sortBy) || 'createdAt';
+    var sortDir = normalizeStr(f.sortDir).toLowerCase() === 'asc' ? 1 : -1;
+    out.sort(function (a, b) {
+      var va = a[sortBy] || a.createdAt || '';
+      var vb = b[sortBy] || b.createdAt || '';
+      if (sortBy === 'totalAmount') {
+        return (Number(va || 0) - Number(vb || 0)) * sortDir;
+      }
+      return String(va).localeCompare(String(vb)) * sortDir;
+    });
+    return out;
+  }
+
   function filterReservations(reservations, followUps, filters, userContext) {
     var f = filters || {};
     var search = normalizeStr(f.search);
@@ -3439,14 +3508,18 @@
         if (assignedIds.indexOf(userContext.employeeId) === -1) continue;
       }
 
-      if (lifecycle === 'active') {
-        if (isInactiveReservation(r)) continue;
+      if (lifecycle === 'created') {
+        if (!isCreatedWorkflowPending(r)) continue;
+      } else if (lifecycle === 'active') {
+        if (isCreatedWorkflowPending(r) || isInactiveReservation(r)) continue;
       } else if (lifecycle === 'rejected') {
         if (!isInRejectedTab(r)) continue;
       } else if (lifecycle === 'cancelled') {
         if (!isCancelledStatus(r)) continue;
       } else if (lifecycle === 'inactive') {
         if (!isInactiveReservation(r) && !isInRejectedTab(r)) continue;
+      } else if (lifecycle === 'all' && !f.includeCreatedPending) {
+        if (isCreatedWorkflowPending(r)) continue;
       }
 
       if (reservationNumberQuery && !matchesSearchFields([
@@ -3949,6 +4022,7 @@
     }
 
     var filteredRes = (reservations || []).filter(function (r) {
+      if (isCreatedWorkflowPending(r)) return false;
       var d = normalizeStr(r.startDate || r.createdAt).substring(0, 10);
       if (start && d < start) return false;
       if (end && d > end) return false;
@@ -4615,6 +4689,12 @@
     getShiftHandoverDataset: { cacheable: false, ttlMs: 0, scope: 'reservations' },
     getTodayAndRadar: { cacheable: true, ttlMs: 25000, scope: 'todayRadar' },
     getReservations: { cacheable: true, ttlMs: 60000, scope: 'reservations' },
+    getCreatedReservations: { cacheable: true, ttlMs: 30000, scope: 'reservations' },
+    getCreatedPickupFollowUps: { cacheable: true, ttlMs: 30000, scope: 'followUps' },
+    claimCreatedReservation: { cacheable: false, ttlMs: 0, scope: 'followUps' },
+    unclaimCreatedReservation: { cacheable: false, ttlMs: 0, scope: 'followUps' },
+    updateCreatedReservationFollowUp: { cacheable: false, ttlMs: 0, scope: 'followUps' },
+    syncCreatedReservations: { cacheable: false, ttlMs: 0, scope: 'sync' },
     getInactiveReservations: { cacheable: true, ttlMs: 45000, scope: 'reservations' },
     searchCustomerByNationalId: { cacheable: false, ttlMs: 0, scope: 'reservations' },
     getReservationDetails: { cacheable: true, ttlMs: 60000, scope: 'reservations' },
@@ -4685,6 +4765,10 @@
     retryHealthCenterFailedSync: ['sync', 'activity', 'reservations', 'customers', 'dashboard'],
     claimReservation: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports'],
     unclaimReservation: ['reservations', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports'],
+    claimCreatedReservation: ['reservations', 'followUps', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports', 'sync'],
+    unclaimCreatedReservation: ['reservations', 'followUps', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports', 'sync'],
+    updateCreatedReservationFollowUp: ['reservations', 'followUps', 'customers', 'todayRadar', 'dashboard', 'employees', 'activity', 'reports'],
+    syncCreatedReservations: ['reservations', 'followUps', 'customers', 'todayRadar', 'dashboard', 'employees', 'sync', 'activity', 'reports'],
     quickUpdateReservationStatus: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
     moveFollowUpCard: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
     rejectReservation: ['reservations', 'customers', 'todayRadar', 'followUps', 'dashboard', 'employees', 'activity', 'reports'],
@@ -13442,6 +13526,8 @@
     createRealtimeSyncFsmState: createRealtimeSyncFsmState,
     transitionRealtimeSyncState: transitionRealtimeSyncState,
     dedupeRealtimeEventWindow: dedupeRealtimeEventWindow,
-    buildConflictResolutionModel: buildConflictResolutionModel
+    buildConflictResolutionModel: buildConflictResolutionModel,
+    isCreatedWorkflowPending: isCreatedWorkflowPending,
+    filterCreatedReservations: filterCreatedReservations
   };
 }));

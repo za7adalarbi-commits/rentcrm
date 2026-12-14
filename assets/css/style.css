@@ -2294,14 +2294,25 @@ html[dir="ltr"] .data-table tbody tr:hover td:first-child {
 .data-table.has-sticky-actions td.table-actions-cell {
   position: sticky;
   inset-inline-end: 0;
-  background: var(--bg-sticky);
+  background: #FFFFFF;
+  border-inline-start: 1px solid var(--border-strong);
   z-index: 3;
   box-shadow: 10px 0 22px -12px rgba(41, 41, 41, 0.16);
 }
 
 .data-table.has-sticky-actions thead th:last-child {
-  background: var(--bg-sticky-head);
+  background: #F3F4F6;
   z-index: 4;
+}
+
+html[data-theme="dark"] .data-table.has-sticky-actions td.table-actions-cell,
+html.dark .data-table.has-sticky-actions td.table-actions-cell {
+  background: #18191E;
+}
+
+html[data-theme="dark"] .data-table.has-sticky-actions thead th:last-child,
+html.dark .data-table.has-sticky-actions thead th:last-child {
+  background: #222329;
 }
 
 .cell-primary {
@@ -11195,80 +11206,6 @@ html[data-theme="dark"] .rg-hc-banner {
   flex-shrink: 0;
 }
 
-/* 6. Interactive Reservation Status Stepper Timeline */
-.rg-res-timeline {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  background: var(--glass-l2);
-  border: 1px solid var(--border-hairline);
-}
-
-.rg-res-step {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  border-radius: 10px;
-  background: var(--glass-l3);
-  border: 1px solid var(--border-hairline);
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-muted);
-}
-
-.rg-res-step.is-done {
-  border-color: var(--status-success-border);
-  background: var(--status-success-bg);
-  color: var(--status-success-text);
-}
-
-.rg-res-step.is-current {
-  border-color: var(--brand-primary);
-  background: var(--brand-soft);
-  color: var(--brand-primary);
-  font-weight: 700;
-}
-
-.rg-res-step.is-warn {
-  border-color: var(--status-warning-border);
-  background: var(--status-warning-bg);
-  color: var(--status-warning-text);
-}
-
-.rg-res-step.is-danger {
-  border-color: var(--status-danger-border);
-  background: var(--status-danger-bg);
-  color: var(--status-danger-text);
-}
-
-.rg-res-step-num {
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  background: rgba(128, 128, 128, 0.14);
-  flex-shrink: 0;
-}
-
-.rg-res-step.is-done .rg-res-step-num {
-  background: var(--accent-emerald);
-  color: #ffffff;
-}
-
-.rg-res-step.is-current .rg-res-step-num {
-  background: var(--brand-primary);
-  color: #ffffff;
-}
-
 /* 7. Tabbed Settings Workspace Nav */
 .rg-settings-tabs-bar {
   display: flex;
@@ -12255,9 +12192,6 @@ html.rg-dnd-active * {
 }
 
 @media (max-width: 768px) {
-  .rg-res-timeline {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .rg-activity-summary-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -12274,10 +12208,77 @@ html.rg-dnd-active * {
   }
 }
 
+/* ---------- CREATED RESERVATIONS WORKFLOW UI (NATIVE PARITY) ---------- */
+.rg-created-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 
+.rg-created-subbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
 
+.rg-created-pickup-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+}
 
+.rg-created-pickup-search {
+  min-width: 230px;
+  width: 270px;
+  max-width: 100%;
+}
 
+.rg-created-note-row > td {
+  background: var(--glass-l1);
+  padding: 12px 14px;
+}
 
+.rg-created-note-form {
+  display: block;
+}
 
+.rg-created-note-form-grid {
+  display: grid;
+  grid-template-columns: minmax(200px, 1fr) minmax(240px, 1.5fr) auto;
+  gap: 8px;
+  align-items: center;
+}
 
+.rg-created-note-form-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.rg-created-history-card {
+  margin-bottom: 12px;
+}
+
+@media (max-width: 960px) {
+  .rg-created-note-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .rg-created-pickup-tools {
+    width: 100%;
+    margin-inline-start: 0;
+  }
+  .rg-created-pickup-search {
+    min-width: 0;
+    width: 100%;
+    flex: 1 1 100%;
+  }
+}

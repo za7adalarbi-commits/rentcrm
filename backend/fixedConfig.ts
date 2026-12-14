@@ -1,7 +1,7 @@
 // Auto-managed by RENTAL GATE CRM Settings ("حفظ وربط وتثبيت في الكود الأساسي").
 // Server-only module: never import this file from frontend browser bundles.
 
-export type FixedConnectionMode = '' | 'neon' | 'gas' | 'sandbox';
+export type FixedConnectionMode = '' | 'neon' | 'supabase' | 'gas' | 'sandbox';
 
 export interface FixedServerConfig {
   mode: FixedConnectionMode;

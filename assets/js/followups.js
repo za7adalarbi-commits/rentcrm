@@ -41,9 +41,12 @@
   async function renderMyFollowUps(container, ctx) {
     var t = ctx.t;
     var isEn = ctx.lang === 'en';
-    var fuState = ctx.state.myFollowUps || { tab: 'assigned', displayMode: 'table', categoryFilter: 'all' };
+    var fuState = ctx.state.myFollowUps || { tab: 'assigned', displayMode: 'table', categoryFilter: 'all', createdFilterMode: 'all', createdSearch: '', createdPage: 1 };
     if (!fuState.displayMode) fuState.displayMode = 'table';
     if (!fuState.categoryFilter) fuState.categoryFilter = 'all';
+    if (!fuState.createdFilterMode) fuState.createdFilterMode = 'all';
+    if (fuState.createdSearch === undefined) fuState.createdSearch = '';
+    fuState.createdPage = Math.max(1, Number(fuState.createdPage || 1));
     ctx.state.myFollowUps = fuState;
     if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
 
@@ -75,11 +78,20 @@
     var currentUser = root.RGAuth.getUser() || {};
     var currentEmpId = currentUser.id || '';
     var canEditAnyFollowUp = Boolean(core.canUserPerform && core.canUserPerform(currentUser, 'edit_any_followup'));
+    var canViewCreatedPickupTab = !core.canUserViewSubSection || core.canUserViewSubSection(currentUser, 'sub_view_myfu_created');
     var canViewMentionsTab = !core.canUserViewSubSection || core.canUserViewSubSection(currentUser, 'sub_view_myfu_mentions');
     var canViewFuHistory = !core.canUserViewSubSection || core.canUserViewSubSection(currentUser, 'sub_view_myfu_history');
     var canExportPdf = !core.canUserUseActionButton || core.canUserUseActionButton(currentUser, 'act_export_pdf');
     var canExportExcel = !core.canUserUseActionButton || core.canUserUseActionButton(currentUser, 'act_export_excel');
+    var canClaimCreatedBtn = !core.canUserUseActionButton || core.canUserUseActionButton(currentUser, 'act_claim_reservation');
+    if (['assigned', 'created', 'mentions'].indexOf(fuState.tab) === -1) {
+      fuState.tab = 'assigned';
+    }
     if (!canViewMentionsTab && fuState.tab === 'mentions') {
+      fuState.tab = 'assigned';
+      if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+    }
+    if (!canViewCreatedPickupTab && fuState.tab === 'created') {
       fuState.tab = 'assigned';
       if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
     }
@@ -93,6 +105,13 @@
     var pinnedReservations = [];
     var activeMyFuSeq = 0;
     var myfuKanbanHandle = null;
+    var createdQueueCount = 0;
+    var createdQueuePayload = null;
+    var createdQueueLoading = false;
+    var createdQueueError = '';
+    var createdQueueSeq = 0;
+    var createdQueueDebounceTimer = null;
+    var expandedCreatedNoteResId = '';
 
     function resolveCardCategory(r) {
       if (r && r.cardCategory && r.cardCategory.key && r.cardCategory.labelAr) {
@@ -147,6 +166,9 @@
       assignedTotal = Number(d.assignedTotal != null ? d.assignedTotal : assigned.length);
       followUpsTotal = Number(d.followUpsTotal != null ? d.followUpsTotal : followUps.length);
       mentionsTotal = Number(d.mentionsTotal != null ? d.mentionsTotal : mentionFollowUps.length);
+      if (d.createdQueueCount != null) {
+        createdQueueCount = Number(d.createdQueueCount || 0);
+      }
       pinnedIds = Array.isArray(d.pinnedCriticalIds) ? d.pinnedCriticalIds.slice(0, maxPins) : [];
       assignedById = {};
       assigned.forEach(function (r) {
@@ -480,8 +502,199 @@
       renderSimplePaginationHtml('mentions', fuState.mentionsPage, mentionFollowUps.length, myFuPageSize);
     }
 
+    function renderCreatedPickupTabHtml() {
+      if (!canViewCreatedPickupTab) return '';
+      var data = createdQueuePayload || {
+        items: [],
+        total: 0,
+        page: 1,
+        pageSize: 50,
+        totalPages: 1,
+        isPrivilegedViewer: false,
+        counts: {
+          total: createdQueueCount,
+          unclaimedCount: 0,
+          myClaimedCount: 0,
+          teamClaimedCount: 0
+        }
+      };
+      var items = Array.isArray(data.items) ? data.items : [];
+      var counts = data.counts || { total: items.length, unclaimedCount: 0, myClaimedCount: 0, teamClaimedCount: 0 };
+      var curFilter = fuState.createdFilterMode || 'all';
+      var canClaimPerm = !core.canUserPerform || core.canUserPerform(currentUser, 'claim_reservation');
+      var canUnclaimPerm = !core.canUserPerform || core.canUserPerform(currentUser, 'unclaim_reservation');
+      var canAddFollowUpPerm = !core.canUserPerform || core.canUserPerform(currentUser, 'add_followup');
+      var isPrivilegedViewer = Boolean(data.isPrivilegedViewer || (currentUser && (currentUser.role === 'developer' || currentUser.role === 'general_manager' || currentUser.role === 'supervisor')));
+
+      var filterBarHtml =
+        '<div class="rg-fu-cat-filter-bar" id="myfu-created-filter-bar" role="region" aria-label="' + (isEn ? 'Created Queue Filter' : 'تصفية استلام حجوزات تم الإنشاء') + '">' +
+          '<div class="rg-fu-cat-filter-label">' + (isEn ? 'Queue:' : 'الحالة:') + '</div>' +
+          '<div class="rg-fu-cat-filter-items">' +
+            '<button type="button" class="rg-fu-cat-filter-btn myfu-created-filter-btn' + (curFilter === 'all' ? ' active' : '') + '" data-created-filter="all">' +
+              (isEn ? 'All' : 'الكل') + ' <span class="tabular-nums">(' + Number(counts.total || 0) + ')</span>' +
+            '</button>' +
+            '<button type="button" class="rg-fu-cat-filter-btn is-warning myfu-created-filter-btn' + (curFilter === 'unclaimed' ? ' active' : '') + (Number(counts.unclaimedCount || 0) === 0 ? ' is-empty' : '') + '" data-created-filter="unclaimed">' +
+              (isEn ? 'Available' : 'متاح للاستلام') + ' <span class="tabular-nums">(' + Number(counts.unclaimedCount || 0) + ')</span>' +
+            '</button>' +
+            '<button type="button" class="rg-fu-cat-filter-btn is-success myfu-created-filter-btn' + (curFilter === 'mine' ? ' active' : '') + (Number(counts.myClaimedCount || 0) === 0 ? ' is-empty' : '') + '" data-created-filter="mine">' +
+              (isEn ? 'Claimed by Me' : 'المستلمة بواسطتي') + ' <span class="tabular-nums">(' + Number(counts.myClaimedCount || 0) + ')</span>' +
+            '</button>' +
+          '</div>' +
+          '<div class="rg-created-pickup-tools">' +
+            '<div class="rg-res-search-field rg-created-pickup-search">' +
+              '<span class="rg-res-search-icon" aria-hidden="true">' +
+                '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+              '</span>' +
+              '<input type="search" class="input" id="myfu-created-search" placeholder="' + (isEn ? 'Search booking #, customer, phone, company...' : 'بحث برقم الحجز، العميل، الجوال أو الشركة...') + '" value="' + esc(fuState.createdSearch || '') + '">' +
+            '</div>' +
+            '<button type="button" class="btn btn-sm" id="myfu-created-refresh"' + (createdQueueLoading ? ' disabled' : '') + '>' +
+              (createdQueueLoading ? (isEn ? 'Refreshing...' : 'جاري التحديث...') : (isEn ? 'Refresh' : 'تحديث')) +
+            '</button>' +
+          '</div>' +
+        '</div>';
+
+      var bodyHtml = '';
+      if (createdQueueError && !createdQueuePayload) {
+        bodyHtml =
+          '<div class="rg-error-banner" role="alert">' +
+            '<div class="rg-error-banner-body">' +
+              '<div class="rg-error-banner-title">' + (isEn ? 'Failed to load Created Pickup Queue' : 'تعذر تحميل قائمة استلام تم الإنشاء') + '</div>' +
+              '<div class="rg-error-banner-msg">' + esc(createdQueueError) + '</div>' +
+            '</div>' +
+            '<button type="button" class="btn btn-sm btn-primary" id="myfu-created-retry">' + (isEn ? 'Retry' : 'إعادة المحاولة') + '</button>' +
+          '</div>';
+      } else if (createdQueueLoading && !createdQueuePayload) {
+        bodyHtml = '<div class="rg-skeleton-table"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div>';
+      } else if (!items.length) {
+        bodyHtml =
+          '<div class="rg-empty-state">' +
+            '<div class="rg-empty-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></div>' +
+            '<h4 class="rg-empty-title">' + (isEn ? 'No CREATED bookings in this view' : 'لا توجد حجوزات تم الإنشاء في هذا العرض حالياً') + '</h4>' +
+            '<p class="rg-empty-desc">' + (isEn ? 'Available CREATED bookings and bookings you claimed await Rental Gate confirmation here.' : 'تظهر هنا الحجوزات الجديدة بحالة CREATED المتاحة للاستلام، بالإضافة للحجوزات التي استلمتها وبانتظار تأكيدها من Rental Gate API.') + '</p>' +
+          '</div>';
+      } else {
+        bodyHtml =
+          '<div class="table-wrap"><table class="data-table" id="myfu-created-table"><thead><tr>' +
+            '<th>رقم الحجز والحالة</th><th>العميل</th><th>الجوال والاتصال</th><th>الشركة والسيارة والفترة</th><th>حالة الاستلام والتحويل</th><th>آخر تحديث وملاحظات</th><th>إجراءات</th>' +
+          '</tr></thead><tbody>' +
+            items.map(function (r) {
+              var claimerId = String(r.createdClaimedById || '').trim();
+              var claimerName = String(r.createdClaimedByName || '').trim();
+              var isUnclaimed = !claimerId && String(r.createdWorkflowState || 'created') === 'created';
+              var isMine = Boolean(currentEmpId && claimerId === currentEmpId);
+              var canUpdateNotes = Boolean(!isUnclaimed && (isMine || canEditAnyFollowUp) && canAddFollowUpPerm);
+              var recentNotes = Array.isArray(r.recentFollowUps) ? r.recentFollowUps : [];
+              var isNoteOpen = expandedCreatedNoteResId === r.id;
+              var isClaimLocked = Boolean(root.RGApp && root.RGApp.isActionLocked && root.RGApp.isActionLocked('claimCreatedReservation:' + r.id));
+              var isUnclaimLocked = Boolean(root.RGApp && root.RGApp.isActionLocked && root.RGApp.isActionLocked('unclaimCreatedReservation:' + r.id));
+              var canUnclaimRow = Boolean(!isUnclaimed && (isMine || isPrivilegedViewer) && canUnclaimPerm && canClaimCreatedBtn);
+              var rowHtml =
+                '<tr data-created-pickup-id="' + esc(r.id) + '">' +
+                  '<td class="mono" style="white-space:nowrap;">' +
+                    '<div><button type="button" class="btn-link-inline mono myfu-open" data-id="' + esc(r.id) + '" dir="ltr"><strong>' + esc(r.reservationNumber || r.id) + '</strong></button></div>' +
+                    '<div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">' +
+                      '<span class="status-tag status-info mono" dir="ltr">' + esc(String(r.createdSourceStatus || r.originalStatusCode || 'CREATED').toUpperCase()) + '</span>' +
+                      (r.sourceReservationId ? '<span class="status-tag status-neutral mono" dir="ltr">RG #' + esc(r.sourceReservationId) + '</span>' : '') +
+                    '</div>' +
+                  '</td>' +
+                  '<td>' +
+                    '<div class="cell-primary"><button type="button" class="rg-customer-link" data-cust-id="' + esc(r.customerId || '') + '" data-res-id="' + esc(r.id) + '" data-phone="' + esc(r.customerPhone || '') + '">' + esc(r.customerName || '-') + '</button></div>' +
+                    '<div class="cell-sub">' + esc(r.branchName || '-') + '</div>' +
+                  '</td>' +
+                  '<td class="mono">' +
+                    '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+                      '<span class="cell-phone" dir="ltr">' + esc(r.customerPhone || '-') + '</span>' +
+                      renderDirectCallBtn(r) +
+                    '</div>' +
+                  '</td>' +
+                  '<td>' +
+                    '<div class="cell-primary">' + esc(r.companyName || '-') + '</div>' +
+                    '<div class="cell-sub">' + esc(r.carName || '-') + ' · <span class="mono" dir="ltr" style="white-space:nowrap;display:inline-block;">' + esc(r.startDate || '-') + ' → ' + esc(r.endDate || '-') + '</span></div>' +
+                  '</td>' +
+                  '<td>' +
+                    '<span class="status-tag ' + (isUnclaimed ? 'status-warning' : (isMine ? 'status-success' : 'status-neutral')) + '">' +
+                      (isUnclaimed
+                        ? (isEn ? 'Available to Claim' : 'متاح للاستلام')
+                        : (isMine
+                            ? (isEn ? 'Claimed by You · Pending API' : 'مستلم بواسطتك · بانتظار API')
+                            : esc((isEn ? 'Claimed: ' : 'مستلم: ') + (claimerName || claimerId)))) +
+                    '</span>' +
+                    (r.createdClaimedAt ? '<div class="cell-sub mono" dir="ltr">' + esc(r.createdClaimedAt.slice(0, 16).replace('T', ' ')) + '</div>' : '') +
+                  '</td>' +
+                  '<td class="myfu-last-update-cell">' +
+                    '<div class="cell-clamp-2" style="max-width:200px;" title="' + esc(r.lastUpdateText || '') + '">' + esc(r.lastUpdateText || '-') + '</div>' +
+                    (recentNotes.length > 0
+                      ? '<div class="cell-sub">' + (isEn ? (recentNotes.length + ' notes logged') : ('تم تسجيل ' + recentNotes.length + ' متابعة')) + '</div>'
+                      : '') +
+                  '</td>' +
+                  '<td class="table-actions-cell"><div class="rg-myfu-created-actions">' +
+                    (isUnclaimed && canClaimPerm && canClaimCreatedBtn
+                      ? '<button type="button" class="btn btn-sm btn-primary myfu-created-claim" data-id="' + esc(r.id) + '"' + (isClaimLocked ? ' disabled aria-busy="true"' : '') + '>' + (isEn ? 'Claim' : 'استلام الحجز') + '</button>'
+                      : '') +
+                    (canUpdateNotes
+                      ? '<button type="button" class="btn btn-sm btn-charcoal myfu-created-toggle-note" data-id="' + esc(r.id) + '">' +
+                          (isNoteOpen ? (isEn ? 'Close Form' : 'إغلاق النموذج') : (isEn ? 'Log Follow-Up' : 'تسجيل متابعة')) +
+                        '</button>'
+                      : '') +
+                    (canUnclaimRow
+                      ? '<button type="button" class="btn btn-sm btn-danger myfu-created-unclaim" data-id="' + esc(r.id) + '"' + (isUnclaimLocked ? ' disabled aria-busy="true"' : '') + '>' + (isEn ? 'Unclaim' : 'إلغاء الاستلام') + '</button>'
+                      : '') +
+                    '<button type="button" class="btn btn-sm btn-primary myfu-open" data-id="' + esc(r.id) + '">' + (isEn ? 'Details' : 'التفاصيل') + '</button>' +
+                  '</div></td>' +
+                '</tr>';
+
+              if (isNoteOpen && canUpdateNotes) {
+                rowHtml +=
+                  '<tr class="rg-created-note-row" data-created-note-for="' + esc(r.id) + '">' +
+                    '<td colspan="7">' +
+                      '<form class="rg-created-note-form" data-id="' + esc(r.id) + '">' +
+                        '<div class="rg-created-note-form-grid">' +
+                          '<input type="text" class="input myfu-created-note-action" placeholder="' + (isEn ? 'Action summary (e.g. Contacted customer)' : 'ملخص الإجراء (مثلاً: تم التواصل مع العميل)') + '" value="' + esc(isEn ? 'Contacted customer - CREATED booking' : 'تم التواصل مع العميل — متابعة حجز تم الإنشاء') + '">' +
+                          '<input type="text" class="input myfu-created-note-text" placeholder="' + (isEn ? 'Follow-up notes (stays in Created until API confirms)...' : 'اكتب ملاحظات المتابعة هنا (يبقى الحجز هنا حتى تأكيد Rental Gate API)...') + '" required>' +
+                          '<div class="rg-created-note-form-btns">' +
+                            '<button type="submit" class="btn btn-sm btn-primary myfu-created-save-note" data-id="' + esc(r.id) + '">' + (isEn ? 'Save' : 'حفظ المتابعة') + '</button>' +
+                            '<button type="button" class="btn btn-sm myfu-created-cancel-note" data-id="' + esc(r.id) + '">' + (isEn ? 'Cancel' : 'إلغاء') + '</button>' +
+                          '</div>' +
+                        '</div>' +
+                      '</form>' +
+                    '</td>' +
+                  '</tr>';
+              }
+              return rowHtml;
+            }).join('') +
+          '</tbody></table></div>';
+      }
+
+      var curPage = Math.max(1, Number(data.page || fuState.createdPage || 1));
+      var totPages = Math.max(1, Number(data.totalPages || 1));
+      var counterHtml = (core && typeof core.renderResultsCounterHtml === 'function')
+        ? core.renderResultsCounterHtml({
+            id: 'myfu-created-counter',
+            total: Number(data.total || items.length),
+            displayedCount: items.length,
+            page: curPage,
+            pageSize: Number(data.pageSize || 50),
+            isFiltered: Boolean(curFilter !== 'all' || fuState.createdSearch),
+            lang: ctx && ctx.lang,
+            entityLabelAr: 'حجز',
+            entityLabelEn: 'bookings'
+          })
+        : '';
+      var paginationHtml = totPages > 1
+        ? '<div class="pagination-bar" style="margin-top:8px;">' +
+            '<span class="meta-inline">' + (isEn ? 'Page ' : 'صفحة ') + curPage + (isEn ? ' of ' : ' من ') + totPages + '</span>' +
+            '<div style="display:flex;gap:8px;">' +
+              '<button type="button" class="btn btn-sm" id="myfu-created-prev"' + (curPage <= 1 ? ' disabled' : '') + '>' + (isEn ? 'Previous' : 'السابق') + '</button>' +
+              '<button type="button" class="btn btn-sm" id="myfu-created-next"' + (curPage >= totPages ? ' disabled' : '') + '>' + (isEn ? 'Next' : 'التالي') + '</button>' +
+            '</div>' +
+          '</div>'
+        : '';
+
+      return filterBarHtml + bodyHtml + counterHtml + paginationHtml;
+    }
+
     function renderHistoryCardHtml() {
-      if (fuState.tab === 'mentions' || !canViewFuHistory) return '';
+      if (fuState.tab === 'mentions' || fuState.tab === 'created' || !canViewFuHistory) return '';
       var hTotalPages = Math.max(1, Math.ceil(followUps.length / myFuPageSize));
       fuState.historyPage = Math.min(hTotalPages, Math.max(1, fuState.historyPage));
       var hStart = (fuState.historyPage - 1) * myFuPageSize;
@@ -555,9 +768,14 @@
               '</button>' +
             '</div>' +
             '<div class="segmented-control" id="myfu-tabs" role="tablist" aria-label="تبويبات متابعاتي">' +
-              '<button type="button" class="segmented-btn' + (fuState.tab !== 'mentions' ? ' active' : '') + '" data-myfu-tab="assigned">' +
+              '<button type="button" class="segmented-btn' + (fuState.tab === 'assigned' ? ' active' : '') + '" data-myfu-tab="assigned">' +
                 (isEn ? 'My Bookings' : 'حجوزاتي المستلمة') + ' (<span class="tabular-nums" id="myfu-tab-count-assigned">' + assigned.length + '</span>)' +
               '</button>' +
+              (canViewCreatedPickupTab ? (
+                '<button type="button" class="segmented-btn' + (fuState.tab === 'created' ? ' active' : '') + '" data-myfu-tab="created">' +
+                  (isEn ? 'Created Pickup' : 'استلام حجوزات تم الإنشاء') + ' (<span class="tabular-nums" id="myfu-tab-count-created">' + createdQueueCount + '</span>)' +
+                '</button>'
+              ) : '') +
               (canViewMentionsTab ? (
                 '<button type="button" class="segmented-btn' + (fuState.tab === 'mentions' ? ' active' : '') + '" data-myfu-tab="mentions">' +
                   (isEn ? '@Mentions Received' : 'إشارات @Mention') + ' (<span class="tabular-nums" id="myfu-tab-count-mentions">' + mentionFollowUps.length + '</span>)' +
@@ -578,20 +796,28 @@
     }
 
     function updateHeaderMeta() {
+      var curCreatedTotal = (createdQueuePayload && createdQueuePayload.counts && createdQueuePayload.counts.total !== undefined)
+        ? Number(createdQueuePayload.counts.total || 0)
+        : createdQueueCount;
       var subEl = container.querySelector('#myfu-subtitle');
       if (subEl) {
         subEl.innerHTML = 'الحجوزات المستلمة والمسندة إليك (<strong class="tabular-nums">' + assigned.length + '</strong>)' +
+          (canViewCreatedPickupTab ? (' · قائمة استلام تم الإنشاء (<strong class="tabular-nums">' + curCreatedTotal + '</strong>)') : '') +
           (canViewMentionsTab ? (' · إشارات @Mention الواردة (<strong class="tabular-nums">' + mentionFollowUps.length + '</strong>)') : '');
       }
       var icsEl = container.querySelector('#myfu-ics-btn');
-      if (icsEl) icsEl.classList.toggle('hidden', assigned.length === 0);
+      if (icsEl) icsEl.classList.toggle('hidden', assigned.length === 0 || fuState.tab === 'created');
+      var vmEl = container.querySelector('#myfu-view-mode');
+      if (vmEl) vmEl.classList.toggle('hidden', fuState.tab !== 'assigned');
       var cntAssigned = container.querySelector('#myfu-tab-count-assigned');
       if (cntAssigned) cntAssigned.textContent = String(assigned.length);
+      var cntCreated = container.querySelector('#myfu-tab-count-created');
+      if (cntCreated) cntCreated.textContent = String(curCreatedTotal);
       var cntMentions = container.querySelector('#myfu-tab-count-mentions');
       if (cntMentions) cntMentions.textContent = String(mentionFollowUps.length);
       container.querySelectorAll('[data-myfu-tab]').forEach(function (tabBtn) {
-        var isMent = tabBtn.getAttribute('data-myfu-tab') === 'mentions';
-        tabBtn.classList.toggle('active', isMent ? fuState.tab === 'mentions' : fuState.tab !== 'mentions');
+        var tKey = tabBtn.getAttribute('data-myfu-tab');
+        tabBtn.classList.toggle('active', tKey === fuState.tab);
       });
     }
 
@@ -599,14 +825,37 @@
       updateHeaderMeta();
       pinnedReservations = pinnedIds.map(function (id) { return assignedById[id]; }).filter(Boolean);
       var contentRegion = container.querySelector('#myfu-content-region');
+      var activeCreatedSearchFocus = (
+        fuState.tab === 'created' &&
+        document.activeElement &&
+        document.activeElement.id === 'myfu-created-search'
+      );
+      var activeSearchCaret = (activeCreatedSearchFocus && typeof document.activeElement.selectionStart === 'number')
+        ? document.activeElement.selectionStart
+        : null;
       if (contentRegion) {
-        contentRegion.innerHTML = (fuState.tab === 'mentions' && canViewMentionsTab)
-          ? renderMentionsTabHtml()
-          : renderAssignedTabHtml();
+        if (fuState.tab === 'mentions' && canViewMentionsTab) {
+          contentRegion.innerHTML = renderMentionsTabHtml();
+        } else if (fuState.tab === 'created' && canViewCreatedPickupTab) {
+          contentRegion.innerHTML = renderCreatedPickupTabHtml();
+        } else {
+          contentRegion.innerHTML = renderAssignedTabHtml();
+        }
       }
       var histHost = container.querySelector('#myfu-history-host');
       if (histHost) {
         histHost.innerHTML = renderHistoryCardHtml();
+      }
+      if (activeCreatedSearchFocus) {
+        var cSearchEl = container.querySelector('#myfu-created-search');
+        if (cSearchEl && typeof cSearchEl.focus === 'function') {
+          try {
+            cSearchEl.focus();
+            if (activeSearchCaret !== null && typeof cSearchEl.setSelectionRange === 'function') {
+              cSearchEl.setSelectionRange(activeSearchCaret, activeSearchCaret);
+            }
+          } catch (_e) {}
+        }
       }
       bindDynamicContentEvents();
     }
@@ -1060,6 +1309,206 @@
           }, { spamAction: 'deleteFollowUp', spamSig: 'deleteFollowUp:' + fuId });
         });
       });
+
+      if (fuState.tab === 'created' && canViewCreatedPickupTab) {
+        var cWrap = container.querySelector('#myfu-created-table') && container.querySelector('#myfu-created-table').closest('.table-wrap');
+        var cTbl = container.querySelector('#myfu-created-table');
+        if (cWrap && cTbl && cTbl.scrollWidth > cWrap.clientWidth + 4) {
+          cTbl.classList.add('has-sticky-actions');
+        }
+        var cRefreshBtn = container.querySelector('#myfu-created-refresh');
+        if (cRefreshBtn) {
+          cRefreshBtn.addEventListener('click', function () {
+            loadCreatedPickupQueue({ forceRefresh: true });
+          });
+        }
+        var cRetryBtn = container.querySelector('#myfu-created-retry');
+        if (cRetryBtn) {
+          cRetryBtn.addEventListener('click', function () {
+            loadCreatedPickupQueue({ forceRefresh: true });
+          });
+        }
+        container.querySelectorAll('.myfu-created-filter-btn').forEach(function (fBtn) {
+          fBtn.addEventListener('click', function () {
+            var nextF = fBtn.getAttribute('data-created-filter') || 'all';
+            if (fuState.createdFilterMode !== nextF) {
+              fuState.createdFilterMode = nextF;
+              fuState.createdPage = 1;
+              if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+              loadCreatedPickupQueue({ forceRefresh: true });
+            }
+          });
+        });
+        var cSearchInput = container.querySelector('#myfu-created-search');
+        if (cSearchInput) {
+          cSearchInput.addEventListener('input', function () {
+            fuState.createdSearch = cSearchInput.value || '';
+            fuState.createdPage = 1;
+            if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+            if (createdQueueDebounceTimer) clearTimeout(createdQueueDebounceTimer);
+            createdQueueDebounceTimer = setTimeout(function () {
+              loadCreatedPickupQueue({ forceRefresh: true, silentRefresh: true });
+            }, 250);
+          });
+        }
+        var cPrevBtn = container.querySelector('#myfu-created-prev');
+        if (cPrevBtn) {
+          cPrevBtn.addEventListener('click', function () {
+            if (fuState.createdPage > 1) {
+              fuState.createdPage -= 1;
+              if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+              loadCreatedPickupQueue({ forceRefresh: true });
+            }
+          });
+        }
+        var cNextBtn = container.querySelector('#myfu-created-next');
+        if (cNextBtn) {
+          cNextBtn.addEventListener('click', function () {
+            var tp = (createdQueuePayload && createdQueuePayload.totalPages) || 1;
+            if (fuState.createdPage < tp) {
+              fuState.createdPage += 1;
+              if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+              loadCreatedPickupQueue({ forceRefresh: true });
+            }
+          });
+        }
+        container.querySelectorAll('.myfu-created-claim').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var rid = btn.getAttribute('data-id');
+            if (!rid) return;
+            runWithLock(btn, 'claimCreatedReservation:' + rid, async function () {
+              var resp = await root.RGApi.callApi('claimCreatedReservation', { reservationId: rid });
+              if (resp && resp.success) {
+                expandedCreatedNoteResId = rid;
+                ctx.toast(isEn
+                  ? 'Booking claimed! Record your follow-up notes here; it will move to My Bookings after Rental Gate confirms.'
+                  : 'تم استلام الحجز في قائمة تم الإنشاء — يمكنك تسجيل ملاحظات المتابعة الآن، وسينتقل إلى حجوزاتي المستلمة بعد تأكيده من Rental Gate API.');
+                await Promise.all([
+                  loadCreatedPickupQueue({ forceRefresh: true, silentRefresh: true }),
+                  refreshMyFollowUpsData({ forceRefresh: true, silentRefresh: true })
+                ]);
+              } else {
+                ctx.toast((resp && resp.message) || (isEn ? 'Failed to claim booking.' : 'تعذر استلام الحجز.'), true);
+                await loadCreatedPickupQueue({ forceRefresh: true, silentRefresh: true });
+              }
+            }, { spamAction: 'claimCreatedReservation', spamSig: 'claimCreatedReservation:' + rid });
+          });
+        });
+        container.querySelectorAll('.myfu-created-unclaim').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var rid = btn.getAttribute('data-id');
+            if (!rid) return;
+            runWithLock(btn, 'unclaimCreatedReservation:' + rid, async function () {
+              var resp = await root.RGApi.callApi('unclaimCreatedReservation', { reservationId: rid });
+              if (resp && resp.success) {
+                if (expandedCreatedNoteResId === rid) expandedCreatedNoteResId = '';
+                ctx.toast(isEn
+                  ? 'Booking unclaimed and returned to available CREATED pickup queue.'
+                  : 'تم إلغاء استلام الحجز وإعادته إلى قائمة الحجوزات المتاحة للاستلام.');
+                await Promise.all([
+                  loadCreatedPickupQueue({ forceRefresh: true, silentRefresh: true }),
+                  refreshMyFollowUpsData({ forceRefresh: true, silentRefresh: true })
+                ]);
+              } else {
+                ctx.toast((resp && resp.message) || (isEn ? 'Failed to unclaim booking.' : 'تعذر إلغاء استلام الحجز.'), true);
+                await loadCreatedPickupQueue({ forceRefresh: true, silentRefresh: true });
+              }
+            }, { spamAction: 'unclaimCreatedReservation', spamSig: 'unclaimCreatedReservation:' + rid });
+          });
+        });
+        container.querySelectorAll('.myfu-created-toggle-note').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var rid = btn.getAttribute('data-id');
+            expandedCreatedNoteResId = expandedCreatedNoteResId === rid ? '' : rid;
+            paintMyFollowUpsContent();
+          });
+        });
+        container.querySelectorAll('.myfu-created-cancel-note').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            expandedCreatedNoteResId = '';
+            paintMyFollowUpsContent();
+          });
+        });
+        container.querySelectorAll('.rg-created-note-form').forEach(function (formEl) {
+          formEl.addEventListener('submit', function (ev) {
+            ev.preventDefault();
+            var rid = formEl.getAttribute('data-id');
+            var saveBtn = formEl.querySelector('.myfu-created-save-note');
+            var actInp = formEl.querySelector('.myfu-created-note-action');
+            var noteInp = formEl.querySelector('.myfu-created-note-text');
+            var actionVal = actInp ? String(actInp.value || '').trim() : '';
+            var noteVal = noteInp ? String(noteInp.value || '').trim() : '';
+            if (!rid || !noteVal) {
+              ctx.toast(isEn ? 'Please enter follow-up notes.' : 'يرجى كتابة نص ملاحظة المتابعة.', true);
+              return;
+            }
+            runWithLock(saveBtn || formEl, 'updateCreatedReservationFollowUp:' + rid, async function () {
+              var resp = await root.RGApi.callApi('updateCreatedReservationFollowUp', {
+                reservationId: rid,
+                action: actionVal || 'متابعة حجز تم الإنشاء',
+                notes: noteVal
+              });
+              if (resp && resp.success) {
+                expandedCreatedNoteResId = '';
+                ctx.toast(isEn
+                  ? 'Note saved. Booking remains in Created Pickup until Rental Gate API confirms status.'
+                  : 'تم حفظ المتابعة بنجاح (يظل الحجز هنا حتى تأكيد الحالة من Rental Gate API).');
+                await Promise.all([
+                  loadCreatedPickupQueue({ forceRefresh: true, silentRefresh: true }),
+                  refreshMyFollowUpsData({ forceRefresh: true, silentRefresh: true })
+                ]);
+              } else {
+                ctx.toast((resp && resp.message) || (isEn ? 'Could not save note.' : 'تعذر حفظ ملاحظة المتابعة.'), true);
+              }
+            }, { spamAction: 'updateCreatedReservationFollowUp', spamSig: 'updateCreatedReservationFollowUp:' + rid });
+          });
+        });
+      }
+    }
+
+    async function loadCreatedPickupQueue(opts) {
+      if (!canViewCreatedPickupTab) return;
+      var o = opts || {};
+      var seq = ++createdQueueSeq;
+      createdQueueLoading = true;
+      createdQueueError = '';
+      if (fuState.tab === 'created' && !o.silentRefresh && !createdQueuePayload) {
+        paintMyFollowUpsContent();
+      }
+      try {
+        var cRes = await root.RGApi.callApi('getCreatedPickupFollowUps', {
+          filterMode: fuState.createdFilterMode || 'all',
+          search: fuState.createdSearch || '',
+          page: Math.max(1, Number(fuState.createdPage || 1)),
+          pageSize: 50,
+          forceRefresh: Boolean(o.forceRefresh),
+          silentRefresh: Boolean(o.silentRefresh),
+          abortKey: 'fu:created'
+        });
+        if (seq !== createdQueueSeq || !container.isConnected) return;
+        if (cRes && cRes.aborted) return;
+        createdQueueLoading = false;
+        if (cRes && cRes.success && cRes.data) {
+          createdQueuePayload = cRes.data;
+          createdQueueError = '';
+          if (cRes.data.counts && cRes.data.counts.total !== undefined) {
+            createdQueueCount = Number(cRes.data.counts.total || 0);
+          }
+          if (fuState.tab === 'created') {
+            paintMyFollowUpsContent();
+          } else {
+            updateHeaderMeta();
+          }
+        } else {
+          createdQueueError = (cRes && cRes.message) || (isEn ? 'Failed to load Created pickup queue.' : 'تعذر تحميل قائمة استلام تم الإنشاء.');
+          if (fuState.tab === 'created') paintMyFollowUpsContent();
+        }
+      } catch (err) {
+        if (seq !== createdQueueSeq || !container.isConnected) return;
+        createdQueueLoading = false;
+        createdQueueError = (err && err.message) || (isEn ? 'Connection error loading Created pickup queue.' : 'تعذر الاتصال بالخادم.');
+        if (fuState.tab === 'created') paintMyFollowUpsContent();
+      }
     }
 
     async function refreshMyFollowUpsData(refreshOpts) {
@@ -1089,6 +1538,9 @@
         if ((container._rgMyFuMoveInFlight || 0) > 0) return;
         syncMyFuData(rOpts.prefetchedData);
         paintMyFollowUpsContent();
+        if (canViewCreatedPickupTab && (fuState.tab === 'created' || createdQueuePayload !== null)) {
+          loadCreatedPickupQueue({ silentRefresh: true, forceRefresh: false });
+        }
         return;
       }
       var nextRes = await root.RGApi.callApi('getMyFollowUps', {
@@ -1110,18 +1562,28 @@
         }
         syncMyFuData(nextRes.data);
         paintMyFollowUpsContent();
+        if (canViewCreatedPickupTab && (fuState.tab === 'created' || createdQueuePayload !== null)) {
+          loadCreatedPickupQueue({ silentRefresh: true, forceRefresh: Boolean(rOpts.forceRefresh) });
+        }
       }
     }
 
     paintMyFollowUpsContent();
+    if (canViewCreatedPickupTab && fuState.tab === 'created') {
+      loadCreatedPickupQueue({ forceRefresh: false });
+    }
 
     container.querySelectorAll('[data-myfu-tab]').forEach(function (tabBtn) {
       tabBtn.addEventListener('click', function () {
-        var nextTab = tabBtn.getAttribute('data-myfu-tab') === 'mentions' ? 'mentions' : 'assigned';
+        var rawTab = tabBtn.getAttribute('data-myfu-tab');
+        var nextTab = (rawTab === 'mentions' || rawTab === 'created') ? rawTab : 'assigned';
         if (fuState.tab !== nextTab) {
           fuState.tab = nextTab;
           if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
           paintMyFollowUpsContent();
+          if (nextTab === 'created' && canViewCreatedPickupTab) {
+            loadCreatedPickupQueue({ forceRefresh: true });
+          }
         }
       });
     });
@@ -1130,7 +1592,7 @@
       vBtn.addEventListener('click', function () {
         var nextMode = vBtn.getAttribute('data-myfu-view') === 'kanban' ? 'kanban' : 'table';
         fuState.displayMode = nextMode;
-        if (nextMode === 'kanban' && fuState.tab === 'mentions') {
+        if (nextMode === 'kanban' && (fuState.tab === 'mentions' || fuState.tab === 'created')) {
           fuState.tab = 'assigned';
         }
         container.querySelectorAll('[data-myfu-view]').forEach(function (b) {

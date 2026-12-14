@@ -81,7 +81,7 @@ export function buildRentalGateEndpointUrl(
 
 export function normalizeMode(raw: unknown): FixedConnectionMode {
   const val = String(raw || '').trim().toLowerCase();
-  if (val === 'neon' || val === 'gas' || val === 'sandbox') {
+  if (val === 'neon' || val === 'supabase' || val === 'gas' || val === 'sandbox') {
     return val;
   }
   if (val === 'layerbase' || val === 'postgres' || val === 'postgresql') {
@@ -154,7 +154,7 @@ export function buildFixedServerConfigTsContent(cfg: FixedServerConfig): string 
   return `// Auto-managed by RENTAL GATE CRM Settings ("حفظ وربط وتثبيت في الكود الأساسي").
 // Server-only module: never import this file from frontend browser bundles.
 
-export type FixedConnectionMode = '' | 'neon' | 'gas' | 'sandbox';
+export type FixedConnectionMode = '' | 'neon' | 'supabase' | 'gas' | 'sandbox';
 
 export interface FixedServerConfig {
   mode: FixedConnectionMode;
@@ -275,7 +275,7 @@ export function persistCoreFilesOnDisk(
   const clientConfigJs = buildClientConfigJsContent({
     mode,
     gasWebAppUrl: mode === 'sandbox' ? '' : cfg.gasWebAppUrl,
-    backendApiUrl: mode === 'neon' ? '/api/crm' : ''
+    backendApiUrl: (mode === 'neon' || mode === 'supabase') ? '/api/crm' : ''
   });
 
   if (options.updateInMemory !== false) {

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { DbClient, DbExecutor } from './db.js';
-import { isDatabaseConfigured } from './db.js';
+import { getDatabaseUrl, isDatabaseConfigured, isSupabaseHostUrl } from './db.js';
 import { FIXED_SERVER_CONFIG, type FixedConnectionMode } from './fixedConfig.js';
 import {
   buildRentalGateEndpointUrl,
@@ -8,6 +8,23 @@ import {
   normalizeMode,
   normalizeRgApiBaseUrl
 } from './coreBinding.js';
+
+function resolveEffectivePostgresOrAppMode(
+  dbMode: FixedConnectionMode,
+  fixedMode: FixedConnectionMode,
+  envMode: FixedConnectionMode,
+  fallbackIfUnconfigured: FixedConnectionMode
+): FixedConnectionMode {
+  if (dbMode === 'sandbox' || dbMode === 'gas') return dbMode;
+  if (isDatabaseConfigured()) {
+    const isSupa = isSupabaseHostUrl(getDatabaseUrl());
+    if (isSupa && envMode !== 'gas' && envMode !== 'sandbox') {
+      return 'supabase';
+    }
+    return dbMode || envMode || fixedMode || (isSupa ? 'supabase' : 'neon');
+  }
+  return dbMode || envMode || fixedMode || fallbackIfUnconfigured;
+}
 
 export { buildRentalGateEndpointUrl, DEFAULT_RG_API_BASE_URL, normalizeRgApiBaseUrl };
 
@@ -320,6 +337,38 @@ export interface GasAuthFlowDiagnostics {
   };
 }
 
+export interface JwtExpiryInfo {
+  isJwt: boolean;
+  expired: boolean;
+  expiresAt: string | null;
+}
+
+export function inspectJwtExpiryInfo(rawToken: unknown, nowMs: number = Date.now()): JwtExpiryInfo {
+  const clean = normalizeBearerToken(rawToken);
+  const parts = clean.split('.');
+  if (parts.length !== 3 || !parts[1]) {
+    return { isJwt: false, expired: false, expiresAt: null };
+  }
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const jsonText = Buffer.from(padded, 'base64').toString('utf8');
+    const parsed = JSON.parse(jsonText);
+    const expSec = Number(parsed?.exp);
+    if (!Number.isFinite(expSec) || expSec <= 0) {
+      return { isJwt: true, expired: false, expiresAt: null };
+    }
+    const expMs = expSec * 1000;
+    return {
+      isJwt: true,
+      expired: nowMs >= expMs,
+      expiresAt: new Date(expMs).toISOString()
+    };
+  } catch {
+    return { isJwt: false, expired: false, expiresAt: null };
+  }
+}
+
 export interface RgTokenDiagnostics {
   configured: boolean;
   source: 'env' | 'db_encrypted' | 'db_plain' | 'fixed_config' | 'none';
@@ -327,6 +376,8 @@ export interface RgTokenDiagnostics {
   hasQuotes: boolean;
   hasWhitespace: boolean;
   hasBearerPrefix: boolean;
+  expired?: boolean;
+  expiresAt?: string | null;
 }
 
 function sha256DigestForCompare(val: string): string {
@@ -533,7 +584,12 @@ export async function getGasAuthFlowDiagnostics(executor?: DbClient): Promise<Ga
         vercelEnv: resolvedEnvLabel,
         region: String(process.env.VERCEL_REGION || process.env.CLOUD_RUN_REGION || process.env.FUNCTION_REGION || '').trim(),
         hasRgEncryptionKey: Boolean(String(process.env.RG_ENCRYPTION_KEY || '').trim()),
-        resolvedMode: dbMode || normalizeMode(FIXED_SERVER_CONFIG.mode || process.env.CONNECTION_MODE) || (isDatabaseConfigured() ? 'neon' : '')
+        resolvedMode: resolveEffectivePostgresOrAppMode(
+          dbMode,
+          normalizeMode(FIXED_SERVER_CONFIG.mode),
+          normalizeMode(process.env.CONNECTION_MODE),
+          ''
+        )
       };
     })(),
     requestContract: {
@@ -548,17 +604,10 @@ export async function getGasAuthFlowDiagnostics(executor?: DbClient): Promise<Ga
 export async function getRgTokenDiagnostics(executor?: DbClient): Promise<RgTokenDiagnostics> {
   const rawEnv = process.env.RG_TOKEN;
   const envClean = normalizeBearerToken(rawEnv);
-  if (envClean) {
-    return {
-      configured: true,
-      source: 'env',
-      length: envClean.length,
-      hasQuotes: hasWrappingQuotes(rawEnv),
-      hasWhitespace: hasInternalOrOuterWhitespace(rawEnv, true),
-      hasBearerPrefix: /^(?:Bearer\s+)+/i.test(sanitizeSecretToken(rawEnv))
-    };
-  }
+  const envExp = envClean ? inspectJwtExpiryInfo(envClean) : null;
 
+  let dbEncDiag: RgTokenDiagnostics | null = null;
+  let dbPlainDiag: RgTokenDiagnostics | null = null;
   if (executor) {
     const map = await readSettingsRows(executor, ['rg_token_enc', 'rg_direct_token', 'rg_token']).catch(
       () => ({} as Record<string, string>)
@@ -566,39 +615,69 @@ export async function getRgTokenDiagnostics(executor?: DbClient): Promise<RgToke
     const decryptedRaw = decryptServerSecret(map.rg_token_enc || '');
     const decryptedClean = normalizeBearerToken(decryptedRaw);
     if (decryptedClean) {
-      return {
+      const exp = inspectJwtExpiryInfo(decryptedClean);
+      dbEncDiag = {
         configured: true,
         source: 'db_encrypted',
         length: decryptedClean.length,
         hasQuotes: false,
         hasWhitespace: hasInternalOrOuterWhitespace(decryptedClean, false),
-        hasBearerPrefix: /^(?:Bearer\s+)+/i.test(decryptedRaw)
+        hasBearerPrefix: /^(?:Bearer\s+)+/i.test(decryptedRaw),
+        expired: exp.expired,
+        expiresAt: exp.expiresAt
       };
     }
     const rawDbPlain = map.rg_direct_token || map.rg_token || '';
     const dbPlainClean = normalizeBearerToken(rawDbPlain);
     if (dbPlainClean) {
-      return {
+      const exp = inspectJwtExpiryInfo(dbPlainClean);
+      dbPlainDiag = {
         configured: true,
         source: 'db_plain',
         length: dbPlainClean.length,
         hasQuotes: hasWrappingQuotes(rawDbPlain),
         hasWhitespace: hasInternalOrOuterWhitespace(rawDbPlain, true),
-        hasBearerPrefix: /^(?:Bearer\s+)+/i.test(sanitizeSecretToken(rawDbPlain))
+        hasBearerPrefix: /^(?:Bearer\s+)+/i.test(sanitizeSecretToken(rawDbPlain)),
+        expired: exp.expired,
+        expiresAt: exp.expiresAt
       };
     }
   }
 
+  if (envClean) {
+    // If env RG_TOKEN is expired while DB holds a valid non-expired token, report the active DB token
+    if (envExp?.expired) {
+      if (dbEncDiag && !dbEncDiag.expired) return dbEncDiag;
+      if (dbPlainDiag && !dbPlainDiag.expired) return dbPlainDiag;
+    }
+    return {
+      configured: true,
+      source: 'env',
+      length: envClean.length,
+      hasQuotes: hasWrappingQuotes(rawEnv),
+      hasWhitespace: hasInternalOrOuterWhitespace(rawEnv, true),
+      hasBearerPrefix: /^(?:Bearer\s+)+/i.test(sanitizeSecretToken(rawEnv)),
+      expired: Boolean(envExp?.expired),
+      expiresAt: envExp?.expiresAt || null
+    };
+  }
+
+  if (dbEncDiag) return dbEncDiag;
+  if (dbPlainDiag) return dbPlainDiag;
+
   const rawFixed = FIXED_SERVER_CONFIG.rgToken;
   const fixedClean = normalizeBearerToken(rawFixed);
   if (fixedClean) {
+    const fixedExp = inspectJwtExpiryInfo(fixedClean);
     return {
       configured: true,
       source: 'fixed_config',
       length: fixedClean.length,
       hasQuotes: hasWrappingQuotes(rawFixed),
       hasWhitespace: hasInternalOrOuterWhitespace(rawFixed, true),
-      hasBearerPrefix: /^(?:Bearer\s+)+/i.test(sanitizeSecretToken(rawFixed))
+      hasBearerPrefix: /^(?:Bearer\s+)+/i.test(sanitizeSecretToken(rawFixed)),
+      expired: fixedExp.expired,
+      expiresAt: fixedExp.expiresAt
     };
   }
 
@@ -608,7 +687,9 @@ export async function getRgTokenDiagnostics(executor?: DbClient): Promise<RgToke
     length: 0,
     hasQuotes: false,
     hasWhitespace: false,
-    hasBearerPrefix: false
+    hasBearerPrefix: false,
+    expired: false,
+    expiresAt: null
   };
 }
 
@@ -650,12 +731,28 @@ export async function resolveServerConfig(executor: DbClient): Promise<ResolvedS
   const dbBaseUrl = rawDbBase ? normalizeRgApiBaseUrl(rawDbBase) : '';
 
   const gasWebAppUrl = dbMode === 'sandbox' ? '' : (dbGasUrl || envGasUrl || fixedGasUrl);
-  const mode = dbMode || fixedMode || envMode || (isDatabaseConfigured() ? 'neon' : (gasWebAppUrl ? 'gas' : 'sandbox'));
+  const mode = resolveEffectivePostgresOrAppMode(
+    dbMode,
+    fixedMode,
+    envMode,
+    gasWebAppUrl ? 'gas' : 'sandbox'
+  );
+
+  let resolvedRgToken = envRgToken || dbRgToken || fixedRgToken;
+  if (envRgToken && inspectJwtExpiryInfo(envRgToken).expired) {
+    if (dbRgToken && !inspectJwtExpiryInfo(dbRgToken).expired) {
+      resolvedRgToken = dbRgToken;
+    } else if (fixedRgToken && !inspectJwtExpiryInfo(fixedRgToken).expired) {
+      resolvedRgToken = fixedRgToken;
+    }
+  } else if (!envRgToken && dbRgToken && inspectJwtExpiryInfo(dbRgToken).expired && fixedRgToken && !inspectJwtExpiryInfo(fixedRgToken).expired) {
+    resolvedRgToken = fixedRgToken;
+  }
 
   return {
     mode,
     gasWebAppUrl,
-    rgToken: envRgToken || dbRgToken || fixedRgToken,
+    rgToken: resolvedRgToken,
     rgApiBaseUrl: normalizeRgApiBaseUrl(dbBaseUrl || envBaseUrl || fixedBaseUrl || DEFAULT_RG_API_BASE_URL),
     syncApiSecret: envSyncSecret || dbSyncSecret || fixedSyncSecret,
     hasEnvGasUrl: Boolean(envGasUrl),
@@ -691,7 +788,12 @@ export async function readPublicHealthAutoBind(
   }
 
   const resolvedGasUrl = dbMode === 'sandbox' ? '' : (dbGasUrl || envGasUrl || fixedGasUrl);
-  const resolvedMode = dbMode || fixedMode || (isDatabaseConfigured() ? 'neon' : (resolvedGasUrl ? 'gas' : ''));
+  const resolvedMode = resolveEffectivePostgresOrAppMode(
+    dbMode,
+    normalizeMode(FIXED_SERVER_CONFIG.mode),
+    normalizeMode(process.env.CONNECTION_MODE),
+    resolvedGasUrl ? 'gas' : ''
+  );
   return {
     mode: resolvedMode,
     gasWebAppUrl: resolvedMode === 'sandbox' ? '' : resolvedGasUrl

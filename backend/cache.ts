@@ -328,6 +328,10 @@ export async function runWithIdempotency<T>(
 const ACTION_SCOPE_MAP: Record<string, { eventType: 'delta' | 'announcement' | 'lock' | 'settings'; scopes: CacheScope[]; persistVersion: boolean }> = {
   claimReservation: { eventType: 'delta', scopes: ['reservations', 'todayRadar', 'dashboard', 'employees', 'customers', 'reports', 'activity'], persistVersion: true },
   unclaimReservation: { eventType: 'delta', scopes: ['reservations', 'todayRadar', 'dashboard', 'employees', 'customers', 'reports', 'activity'], persistVersion: true },
+  claimCreatedReservation: { eventType: 'delta', scopes: ['reservations', 'followUps', 'todayRadar', 'dashboard', 'employees', 'customers', 'reports', 'activity', 'sync'], persistVersion: true },
+  unclaimCreatedReservation: { eventType: 'delta', scopes: ['reservations', 'followUps', 'todayRadar', 'dashboard', 'employees', 'customers', 'reports', 'activity', 'sync'], persistVersion: true },
+  updateCreatedReservationFollowUp: { eventType: 'delta', scopes: ['reservations', 'followUps', 'todayRadar', 'dashboard', 'employees', 'customers', 'reports', 'activity'], persistVersion: true },
+  syncCreatedReservations: { eventType: 'delta', scopes: ['reservations', 'followUps', 'todayRadar', 'dashboard', 'employees', 'customers', 'reports', 'activity', 'sync'], persistVersion: true },
   quickUpdateReservationStatus: { eventType: 'delta', scopes: ['reservations', 'todayRadar', 'followUps', 'dashboard', 'employees', 'customers', 'reports', 'activity'], persistVersion: true },
   moveFollowUpCard: { eventType: 'delta', scopes: ['reservations', 'todayRadar', 'followUps', 'dashboard', 'employees', 'customers', 'reports', 'activity'], persistVersion: true },
   resolveSystemError: { eventType: 'settings', scopes: ['activity', 'settings'], persistVersion: false },

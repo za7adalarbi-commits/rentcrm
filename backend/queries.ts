@@ -17,6 +17,7 @@ import {
   ensureCacheSyncFreshness,
   getCachedOrLoad,
   getLocalCacheVersion,
+  invalidateAndBumpVersion,
   invalidateScopes,
   runWithIdempotency
 } from './cache.js';
@@ -34,11 +35,12 @@ import {
   buildRentalGateEndpointUrl,
   encryptServerSecret,
   ensureSyncApiSecret,
+  inspectJwtExpiryInfo,
   resolveServerConfig,
   upsertServerSetting
 } from './serverConfig.js';
 import { logBackendError } from './logger.js';
-import { testRgApiConnectionSafe } from './rgApiClient.js';
+import { testRgApiConnectionSafe, validateRgToken } from './rgApiClient.js';
 import {
   applyUnifiedConnectionSetup as runUnifiedConnectionSetup,
   getSetupCapabilities as readSetupCapabilities
@@ -90,6 +92,10 @@ import {
   queryChangeEventsForSession,
   recordChangeEvent
 } from './changeTracker.js';
+import {
+  pullCreatedReservationsAndReconcile,
+  recordCreatedHistoryEvent
+} from './createdWorkflow.js';
 
 function str(v: unknown, fallback = ''): string {
   if (v === null || v === undefined) return fallback;
@@ -458,7 +464,7 @@ export async function logActivity(
       async () => {
         await client.query(
           `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, changes, operation_source, log_date, log_time, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13::timestamptz)`,
+           VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::jsonb,$10::text,$11::text,$12::text,$13::timestamptz)`,
           [
             generateId('ACT'),
             actor.id || 'SYSTEM',
@@ -488,7 +494,7 @@ export async function logActivity(
       async () => {
         await client.query(
           `INSERT INTO activity_log (id, user_id, user_name, user_role, action_type, entity_type, entity_id, details, log_date, log_time, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::timestamptz)`,
+           VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::timestamptz)`,
           [
             generateId('ACT'),
             actor.id || 'SYSTEM',
@@ -1066,10 +1072,10 @@ export async function getTodayAndRadar(
         params.push(JSON.stringify([session.user.id]));
         agentSql = `r.assigned_employee_ids @> $${params.length}::jsonb AND `;
       }
-      const rowsRes = await executor.query(
+       const rowsRes = await executor.query(
         `SELECT r.*
          FROM reservations r
-         WHERE ${agentSql}${SQL_ACTIVE_CONDITION} AND (
+         WHERE ${agentSql}${SQL_ACTIVE_CONDITION} AND COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed') AND (
            LEFT(COALESCE(NULLIF(r.start_date, ''), ''), 10) = $1
            OR (LEFT(COALESCE(NULLIF(r.end_date, ''), NULLIF(r.original_end_date, '')), 10) >= $2 AND LEFT(COALESCE(NULLIF(r.end_date, ''), NULLIF(r.original_end_date, '')), 10) <= $3)
            OR (r.extended_until_date <> '' AND LEFT(r.extended_until_date, 10) >= $2 AND LEFT(r.extended_until_date, 10) <= $3)
@@ -1191,7 +1197,10 @@ export async function getDashboard(
     { scope: 'dashboard', key: cacheKey, ttlMs: 20000, bypassCache: toBool(payload.forceRefresh) },
     async () => {
       const resParams: any[] = [];
-      const resClauses: string[] = [];
+      const resClauses: string[] = [
+        `deleted_at IS NULL`,
+        `COALESCE(created_workflow_state, '') NOT IN ('created', 'claimed')`
+      ];
       if (restrictAgent) {
         resParams.push(JSON.stringify([session.user.id]));
         resClauses.push(`assigned_employee_ids @> $${resParams.length}::jsonb`);
@@ -1207,6 +1216,8 @@ export async function getDashboard(
       const resWhere = resClauses.length ? `WHERE ${resClauses.join(' AND ')}` : '';
       const resAliasedClauses = resClauses.map((c) =>
         c
+          .replace(/\bdeleted_at\b/g, 'r.deleted_at')
+          .replace(/\bcreated_workflow_state\b/g, 'r.created_workflow_state')
           .replace(/\bassigned_employee_ids\b/g, 'r.assigned_employee_ids')
           .replace(/\bstart_date\b/g, 'r.start_date')
           .replace(/\bcreated_at\b/g, 'r.created_at')
@@ -1236,7 +1247,10 @@ export async function getDashboard(
       const fuTodayWhere = `WHERE ${fuTodayClauses.join(' AND ')}`;
 
       const lbResParams: any[] = [];
-      const lbResClauses: string[] = [];
+      const lbResClauses: string[] = [
+        `deleted_at IS NULL`,
+        `COALESCE(created_workflow_state, '') NOT IN ('created', 'claimed')`
+      ];
       if (dateFrom) {
         lbResParams.push(dateFrom);
         lbResClauses.push(`COALESCE(NULLIF(start_date, ''), to_char(created_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD')) >= $${lbResParams.length}`);
@@ -1696,14 +1710,18 @@ export async function getReservations(
   }
 
   const lifecycle = str(payload.lifecycle || 'active').toLowerCase();
-  if (lifecycle === 'rejected') {
+  if (lifecycle === 'created') {
+    clauses.push(`COALESCE(r.created_workflow_state, '') IN ('created', 'claimed')`);
+  } else if (lifecycle === 'rejected') {
     clauses.push(SQL_REJECTED_TAB_CONDITION);
   } else if (lifecycle === 'cancelled') {
     clauses.push(SQL_CANCELLED_CONDITION);
   } else if (lifecycle === 'inactive') {
     clauses.push(`(${SQL_REJECTED_TAB_CONDITION} OR ${SQL_CANCELLED_CONDITION})`);
   } else if (lifecycle !== 'all') {
-    clauses.push(SQL_ACTIVE_CONDITION);
+    clauses.push(`${SQL_ACTIVE_CONDITION} AND COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed')`);
+  } else if (!toBool(payload.includeCreatedPending)) {
+    clauses.push(`COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed')`);
   }
 
   if (payload.employeeId) {
@@ -1909,7 +1927,7 @@ export async function getReservations(
     const scopeWhere = (session.user.role === 'agent' && !allowAgentViewAll)
       ? (scopeParams.push(JSON.stringify([session.user.id])), `WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb`)
       : `WHERE r.deleted_at IS NULL`;
-    const [lcRes, todayRadarRes] = await runBoundedPromises([
+    const [lcRes, createdCntRes, todayRadarRes] = await runBoundedPromises([
       () => executor.query<{
         total_cnt: string;
         active_cnt: string;
@@ -1918,22 +1936,30 @@ export async function getReservations(
       }>(
         `SELECT
            COUNT(*)::text AS total_cnt,
-           COUNT(*) FILTER (WHERE ${SQL_ACTIVE_CONDITION})::text AS active_cnt,
+           COUNT(*) FILTER (WHERE ${SQL_ACTIVE_CONDITION} AND COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed'))::text AS active_cnt,
            COUNT(*) FILTER (WHERE ${SQL_CANCELLED_CONDITION})::text AS cancelled_cnt,
            COUNT(*) FILTER (WHERE ${SQL_REJECTED_TAB_CONDITION})::text AS rejected_cnt
          FROM reservations r ${scopeWhere}`,
         scopeParams
       ).catch(() => ({ rows: [] as any[] })),
+      () => executor.query<{ created_cnt: string }>(
+        `SELECT COUNT(*)::text AS created_cnt
+         FROM reservations r
+         ${scopeWhere} AND COALESCE(r.created_workflow_state, '') IN ('created', 'claimed')`,
+        scopeParams
+      ).catch(() => ({ rows: [{ created_cnt: '0' }] })),
       () => getTodayAndRadar(executor, session, {
         summaryOnly: true,
         forceRefresh: toBool(payload.forceRefresh)
       }).catch(() => ({ counts: null }))
     ], 2);
     const row = lcRes.rows?.[0] || {};
+    const createdCnt = Number(createdCntRes.rows?.[0]?.created_cnt || 0);
     const trCounts = (todayRadarRes as any)?.counts || {};
     return {
       all: Number(row.total_cnt || 0),
       active: Number(row.active_cnt || 0),
+      created: createdCnt,
       cancelled: Number(row.cancelled_cnt || 0),
       rejected: Number(row.rejected_cnt || 0),
       today: Number(trCounts.todayTotal || 0),
@@ -2177,7 +2203,7 @@ export async function getReservationDetails(
   }
 
   const customerId = str(row.customer_id);
-  const [extRes, asnRes, fuRes, fuhRes, prbRes, notesRes, noteStatuses] = await runBoundedPromises([
+  const [extRes, asnRes, fuRes, fuhRes, prbRes, notesRes, noteStatuses, createdHistRes] = await runBoundedPromises([
     () => executor.query(
       `SELECT * FROM extensions
        WHERE reservation_id = $1::text OR reservation_number = $2::text
@@ -2207,7 +2233,13 @@ export async function getReservationDetails(
        ORDER BY created_at DESC LIMIT 120`,
       [reservation.id, reservation.reservationNumber]
     ).catch(() => ({ rows: [] as any[] })),
-    () => loadCustomerNoteStatusesList(executor).catch(() => [])
+    () => loadCustomerNoteStatusesList(executor).catch(() => []),
+    () => executor.query(
+      `SELECT * FROM created_reservation_history
+       WHERE reservation_id = $1
+       ORDER BY created_at DESC LIMIT 100`,
+      [reservation.id]
+    ).catch(() => ({ rows: [] as any[] }))
   ], 3);
 
   let problemUpdates: any[] = [];
@@ -2228,6 +2260,22 @@ export async function getReservationDetails(
   reservation.isFollowed = fuRes.rows.length > 0;
   reservation.customerId = customerId;
 
+  const createdHistory = (createdHistRes.rows || []).map((h: any) => ({
+    id: str(h.id),
+    reservationId: str(h.reservation_id),
+    sourceReservationId: str(h.source_reservation_id),
+    reservationNumber: str(h.reservation_number),
+    eventType: str(h.event_type),
+    fromState: str(h.from_state),
+    toState: str(h.to_state),
+    apiStatusCode: str(h.api_status_code),
+    actorId: str(h.actor_id),
+    actorName: str(h.actor_name),
+    notes: str(h.notes),
+    meta: h.meta && typeof h.meta === 'object' ? h.meta : {},
+    createdAt: h.created_at instanceof Date ? h.created_at.toISOString() : str(h.created_at)
+  }));
+
   return {
     reservation: redactReservationForUser(reservation, session.user),
     extensions: extRes.rows.map(mapExtensionRowToClient),
@@ -2246,6 +2294,7 @@ export async function getReservationDetails(
     })),
     followUps: fuRes.rows.map(formatFollowUpRow),
     followUpHistory: fuhRes.rows.map(formatFollowUpHistoryRow),
+    createdHistory,
     problems: prbRes.rows.map((p) => formatProblemRow(p)),
     problemUpdates,
     customerId,
@@ -2262,11 +2311,23 @@ export async function claimReservation(executor: DbExecutor, session: AuthSessio
   const resId = str(payload.reservationId);
   if (!resId) throw new Error('VALIDATION_ERROR: معرف الحجز مطلوب.');
 
+  const preCheck = await executor.query<{ created_workflow_state: string }>(
+    `SELECT created_workflow_state FROM reservations WHERE id = $1 AND deleted_at IS NULL LIMIT 1`,
+    [resId]
+  );
+  const preWf = str(preCheck.rows?.[0]?.created_workflow_state);
+  if (preWf === 'created' || preWf === 'claimed') {
+    return claimCreatedReservation(executor, session, payload);
+  }
+
   const result = await executor.withTransaction(async (tx) => {
     const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
     if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
 
     const resObj = mapReservationRowToClient(resQuery.rows[0], false);
+    if (crmCore.isCreatedWorkflowPending(resObj)) {
+      throw new Error('CONFLICT_STALE_DATA: تغيرت حالة قائمة تم الإنشاء لهذا الحجز، يرجى إعادة المحاولة.');
+    }
     const ids: string[] = [...resObj.assignedEmployeeIds];
     const names: string[] = [...resObj.assignedEmployeeNames];
     let added = false;
@@ -2285,7 +2346,7 @@ export async function claimReservation(executor: DbExecutor, session: AuthSessio
     if (asnCheck.rows.length === 0) {
       await tx.query(
         `INSERT INTO assignments (id, reservation_id, reservation_number, employee_id, employee_name, assigned_by_id, assigned_by_name, role_type, status, assigned_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$4,$5,'followup','active',$6::timestamptz,$6::timestamptz)`,
+         VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$4::text,$5::text,'followup','active',$6::timestamptz,$6::timestamptz)`,
         [generateId('ASN'), resId, resObj.reservationNumber, session.user.id, session.user.name, nowIso]
       );
     }
@@ -2298,13 +2359,13 @@ export async function claimReservation(executor: DbExecutor, session: AuthSessio
       `UPDATE reservations
        SET assigned_employee_ids = $2::jsonb,
            assigned_employee_names = $3::jsonb,
-           last_update_text = $4,
-           last_updated_by_id = $5,
-           last_updated_by_name = $6,
-           last_updated_at = $7,
+           last_update_text = $4::text,
+           last_updated_by_id = $5::text,
+           last_updated_by_name = $6::text,
+           last_updated_at = $7::text,
            updated_at = $8::timestamptz,
            row_version = COALESCE(row_version, 1) + 1
-       WHERE id = $1`,
+       WHERE id = $1::text`,
       [resId, JSON.stringify(ids), JSON.stringify(names), lastUpdateText, session.user.id, session.user.name, nowIso, nowIso]
     );
 
@@ -2351,11 +2412,23 @@ export async function unclaimReservation(executor: DbExecutor, session: AuthSess
   const resId = str(payload.reservationId);
   if (!resId) throw new Error('VALIDATION_ERROR: معرف الحجز مطلوب.');
 
+  const preCheck = await executor.query<{ created_workflow_state: string }>(
+    `SELECT created_workflow_state FROM reservations WHERE id = $1 AND deleted_at IS NULL LIMIT 1`,
+    [resId]
+  );
+  const preWf = str(preCheck.rows?.[0]?.created_workflow_state);
+  if (preWf === 'created' || preWf === 'claimed') {
+    return unclaimCreatedReservation(executor, session, payload);
+  }
+
   const result = await executor.withTransaction(async (tx) => {
     const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
     if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
 
     const resObj = mapReservationRowToClient(resQuery.rows[0], false);
+    if (crmCore.isCreatedWorkflowPending(resObj)) {
+      throw new Error('CONFLICT_STALE_DATA: تغيرت حالة قائمة تم الإنشاء لهذا الحجز، يرجى إعادة المحاولة.');
+    }
     const idx = resObj.assignedEmployeeIds.indexOf(session.user.id);
     const ids = resObj.assignedEmployeeIds.filter((id: string) => id !== session.user.id);
     const names = idx !== -1
@@ -2365,7 +2438,7 @@ export async function unclaimReservation(executor: DbExecutor, session: AuthSess
     const nowIso = new Date().toISOString();
     await tx.query(
       `UPDATE assignments SET status = 'inactive', updated_at = $3::timestamptz
-       WHERE reservation_id = $1 AND employee_id = $2 AND status = 'active'`,
+       WHERE reservation_id = $1::text AND employee_id = $2::text AND status = 'active'`,
       [resId, session.user.id, nowIso]
     );
 
@@ -2375,7 +2448,7 @@ export async function unclaimReservation(executor: DbExecutor, session: AuthSess
            assigned_employee_names = $3::jsonb,
            updated_at = $4::timestamptz,
            row_version = COALESCE(row_version, 1) + 1
-       WHERE id = $1`,
+       WHERE id = $1::text`,
       [resId, JSON.stringify(ids), JSON.stringify(names), nowIso]
     );
 
@@ -2435,6 +2508,9 @@ export async function quickUpdateReservationStatus(
     if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
 
     const resObj = mapReservationRowToClient(resQuery.rows[0], false);
+    if (crmCore.isCreatedWorkflowPending(resObj)) {
+      throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن تغيير حالة حجز في قائمة تم الإنشاء يدوياً؛ يتم التحويل تلقائياً بعد تأكيد الحالة من Rental Gate API.');
+    }
     if (crmCore.isInactiveReservation(resObj)) {
       throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن تعديل حالة حجز مرفوض أو ملغى يدوياً؛ الحالة مقيدة بالموقع الخارجي.');
     }
@@ -2499,7 +2575,7 @@ export async function quickUpdateReservationStatus(
 
     await tx.query(
       `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz)`,
+       VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::text,$12::timestamptz)`,
       [fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName, fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes, fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt]
     );
 
@@ -2526,23 +2602,23 @@ export async function quickUpdateReservationStatus(
 
     await tx.query(
       `UPDATE reservations
-       SET internal_status = $2,
-           last_update_text = $3,
-           last_updated_by_id = $4,
-           last_updated_by_name = $5,
-           last_updated_at = $6,
+       SET internal_status = $2::text,
+           last_update_text = $3::text,
+           last_updated_by_id = $4::text,
+           last_updated_by_name = $5::text,
+           last_updated_at = $6::text,
            updated_at = $7::timestamptz,
            status_history = $8::jsonb,
-           rejection_reason = $9,
-           rejected_by_id = $10,
-           rejected_by_name = $11,
-           rejected_at = $12,
-           cancellation_reason = $13,
-           cancelled_by_id = $14,
-           cancelled_by_name = $15,
-           cancelled_at = $16,
+           rejection_reason = $9::text,
+           rejected_by_id = $10::text,
+           rejected_by_name = $11::text,
+           rejected_at = $12::text,
+           cancellation_reason = $13::text,
+           cancelled_by_id = $14::text,
+           cancelled_by_name = $15::text,
+           cancelled_at = $16::text,
            row_version = COALESCE(row_version, 1) + 1
-       WHERE id = $1`,
+       WHERE id = $1::text`,
       [
         resId, newStatus, lastText, session.user.id, session.user.name, nowIso, nowIso, JSON.stringify(nextHistory),
         nextRejectionReason, nextRejectedById, nextRejectedByName, nextRejectedAt,
@@ -2660,6 +2736,9 @@ export async function moveFollowUpCard(
     if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
 
     const resObj = mapReservationRowToClient(resQuery.rows[0], false);
+    if (crmCore.isCreatedWorkflowPending(resObj)) {
+      throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن نقل حجز في قائمة تم الإنشاء يدوياً؛ يتم التحويل تلقائياً بعد تأكيد الحالة من Rental Gate API.');
+    }
     if (requestedStatus && crmCore.isInactiveReservation(resObj)) {
       throw new Error('FORBIDDEN_MANUAL_ACTION: لا يمكن نقل حجز مرفوض أو ملغى يدوياً.');
     }
@@ -2742,7 +2821,7 @@ export async function moveFollowUpCard(
         async () => {
           await tx.query(
             `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, card_type, sort_order, follow_up_date, follow_up_time, created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::timestamptz)`,
+             VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::int,$12::text,$13::text,$14::timestamptz)`,
             [
               fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName,
               fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes,
@@ -2756,7 +2835,7 @@ export async function moveFollowUpCard(
       if (!fuPrimaryOk) {
         await tx.query(
           `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz)`,
+           VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::text,$12::timestamptz)`,
           [
             fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName,
             fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes,
@@ -2775,17 +2854,17 @@ export async function moveFollowUpCard(
       });
       await tx.query(
         `UPDATE reservations
-         SET internal_status = $2,
-             last_update_text = $3,
-             last_updated_by_id = $4,
-             last_updated_by_name = $5,
-             last_updated_at = $6,
+         SET internal_status = $2::text,
+             last_update_text = $3::text,
+             last_updated_by_id = $4::text,
+             last_updated_by_name = $5::text,
+             last_updated_at = $6::text,
              updated_at = $7::timestamptz,
              status_history = $8::jsonb,
-             card_type = CASE WHEN $9 <> '' THEN $9 ELSE card_type END,
-             kanban_position = $10,
+             card_type = CASE WHEN $9::text <> '' THEN $9::text ELSE card_type END,
+             kanban_position = $10::int,
              row_version = COALESCE(row_version, 1) + 1
-         WHERE id = $1`,
+         WHERE id = $1::text`,
         [
           resObj.id, nextStatus, lastText, session.user.id, session.user.name,
           nowIso, nowIso, JSON.stringify(nextHistory), effectiveCardType, nextKanbanPos
@@ -2794,10 +2873,10 @@ export async function moveFollowUpCard(
     } else {
       await tx.query(
         `UPDATE reservations
-         SET card_type = CASE WHEN $2 <> '' THEN $2 ELSE card_type END,
-             kanban_position = $3,
+         SET card_type = CASE WHEN $2::text <> '' THEN $2::text ELSE card_type END,
+             kanban_position = $3::int,
              row_version = COALESCE(row_version, 1) + 1
-         WHERE id = $1`,
+         WHERE id = $1::text`,
         [resObj.id, effectiveCardType, nextKanbanPos]
       );
     }
@@ -2812,7 +2891,7 @@ export async function moveFollowUpCard(
         async () => {
           await tx.query(
             `INSERT INTO followup_card_orders (employee_id, card_id, status_bucket, sort_order, card_type, updated_at)
-             VALUES ($1, $2, $3, $4, $5, NOW())
+             VALUES ($1::text, $2::text, $3::text, $4::int, $5::text, NOW())
              ON CONFLICT (employee_id, card_id) DO UPDATE SET
                status_bucket = EXCLUDED.status_bucket,
                sort_order = EXCLUDED.sort_order,
@@ -3368,7 +3447,7 @@ export async function recordNoAnswerFollowUp(
 
     await tx.query(
       `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz)`,
+       VALUES ($1::text,$2::text,$3::text,$4::text,$5::text,$6::text,$7::text,$8::text,$9::text,$10::text,$11::text,$12::timestamptz)`,
       [fuObj.id, fuObj.reservationId, fuObj.reservationNumber, fuObj.customerName, fuObj.employeeId, fuObj.employeeName, fuObj.status, fuObj.action, fuObj.notes, fuObj.followUpDate, fuObj.followUpTime, fuObj.createdAt]
     );
 
@@ -3381,14 +3460,14 @@ export async function recordNoAnswerFollowUp(
     const lastText = notes ? `${action} — ${notes}` : action;
     await tx.query(
       `UPDATE reservations
-       SET no_answer_count = $2,
-           last_update_text = $3,
-           last_updated_by_id = $4,
-           last_updated_by_name = $5,
-           last_updated_at = $6,
+       SET no_answer_count = $2::int,
+           last_update_text = $3::text,
+           last_updated_by_id = $4::text,
+           last_updated_by_name = $5::text,
+           last_updated_at = $6::text,
            updated_at = $7::timestamptz,
            row_version = COALESCE(row_version, 1) + 1
-       WHERE id = $1`,
+       WHERE id = $1::text`,
       [resId, nextCount, lastText, session.user.id, session.user.name, nowIso, nowIso]
     );
 
@@ -3525,7 +3604,17 @@ export async function addFollowUp(executor: DbExecutor, session: AuthSession, pa
       const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
       if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
       const resObj = mapReservationRowToClient(resQuery.rows[0], false);
-      const effectiveNextInternalStatus = crmCore.isInactiveReservation(resObj) ? resObj.internalStatus : status;
+      const isPendingCreated = crmCore.isCreatedWorkflowPending(resObj);
+      if (isPendingCreated) {
+        const claimedById = str(resObj.createdClaimedById);
+        const isPrivFu = session.user.role === 'developer' || session.user.role === 'general_manager' || session.user.role === 'supervisor';
+        if (claimedById && claimedById !== session.user.id && !isPrivFu) {
+          throw new Error('FORBIDDEN: هذا الحجز مستلم لدى موظف آخر ولا يمكن تحديث متابعته.');
+        }
+      }
+      const effectiveNextInternalStatus = (crmCore.isInactiveReservation(resObj) || isPendingCreated)
+        ? resObj.internalStatus
+        : status;
 
       const nowDateFu = new Date();
       const nowIso = nowDateFu.toISOString();
@@ -3583,7 +3672,22 @@ export async function addFollowUp(executor: DbExecutor, session: AuthSession, pa
         [resId, effectiveNextInternalStatus, lastText, session.user.id, session.user.name, nowIso, nowIso, JSON.stringify(nextHistory)]
       );
 
-      await logActivity(tx, session.user, 'إضافة متابعة', 'FollowUp', resObj.reservationNumber, `الحالة: ${status} — ${action}`);
+      await logActivity(tx, session.user, 'إضافة متابعة', 'FollowUp', resObj.reservationNumber, `الحالة: ${effectiveNextInternalStatus} — ${action}`);
+      if (isPendingCreated) {
+        await recordCreatedHistoryEvent(tx, {
+          reservationId: resObj.id,
+          sourceReservationId: resObj.sourceReservationId || resObj.reservationNumber,
+          reservationNumber: resObj.reservationNumber,
+          eventType: 'followup_logged',
+          fromState: str(resObj.createdWorkflowState || 'created'),
+          toState: str(resObj.createdWorkflowState || 'created'),
+          apiStatusCode: str(resObj.createdSourceStatus || resObj.originalStatusCode || 'created'),
+          actorId: session.user.id,
+          actorName: session.user.name,
+          notes: lastText,
+          createdAt: nowIso
+        });
+      }
       await dispatchMentionNotifications(tx, {
         texts: [action, notes],
         sender: session.user,
@@ -3921,6 +4025,9 @@ export async function assignEmployees(executor: DbExecutor, session: AuthSession
       const resQuery = await tx.query(`SELECT * FROM reservations WHERE id = $1 FOR UPDATE`, [resId]);
       if (!resQuery.rows[0]) throw new Error('NOT_FOUND: الحجز غير موجود.');
       const resObj = mapReservationRowToClient(resQuery.rows[0], false);
+      if (crmCore.isCreatedWorkflowPending(resObj)) {
+        throw new Error('FORBIDDEN_MANUAL_ACTION: يتم تحديد المسؤول عن حجز تم الإنشاء عبر الاستلام المباشر من تبويب استلام حجوزات تم الإنشاء فقط.');
+      }
 
       const empRes = await tx.query(`SELECT id, name FROM employees WHERE id = ANY($1::text[]) AND status = 'active'`, [targetIds]);
       const empMap = new Map(empRes.rows.map((e) => [str(e.id), str(e.name)]));
@@ -4058,24 +4165,37 @@ export async function removeAssignment(executor: DbExecutor, session: AuthSessio
 }
 
 export async function getMyFollowUps(executor: DbExecutor, session: AuthSession, _payload: Record<string, any> = {}) {
-  const [resRows, resCntQ, fuRows, fuCntQ, allFuRows, empRows, settingsMap, orderRows, openProbRows] = await runBoundedPromises([
+  const isPrivilegedMyFu =
+    session.user.role === 'developer' ||
+    session.user.role === 'general_manager' ||
+    session.user.role === 'supervisor';
+
+  const [resRows, resCntQ, fuRows, fuCntQ, allFuRows, empRows, settingsMap, orderRows, openProbRows, createdQueueCntQ] = await runBoundedPromises([
     () => executor.query(
       `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
-       WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb
+       WHERE r.deleted_at IS NULL
+         AND r.assigned_employee_ids @> $1::jsonb
+         AND COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed', 'closed')
        ORDER BY r.kanban_position ASC NULLS LAST, r.source_order ASC NULLS LAST, r.updated_at DESC
        LIMIT 500`,
       [JSON.stringify([session.user.id])]
     ).catch(() => executor.query(
       `SELECT r.*, EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
        FROM reservations r
-       WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb
+       WHERE r.deleted_at IS NULL
+         AND r.assigned_employee_ids @> $1::jsonb
+         AND COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed', 'closed')
        ORDER BY r.source_order ASC NULLS LAST, r.updated_at DESC
        LIMIT 500`,
       [JSON.stringify([session.user.id])]
     )),
     () => executor.query<{ cnt: number }>(
-      `SELECT COUNT(DISTINCT id)::int AS cnt FROM reservations WHERE deleted_at IS NULL AND assigned_employee_ids @> $1::jsonb`,
+      `SELECT COUNT(DISTINCT id)::int AS cnt
+       FROM reservations
+       WHERE deleted_at IS NULL
+         AND assigned_employee_ids @> $1::jsonb
+         AND COALESCE(created_workflow_state, '') NOT IN ('created', 'claimed', 'closed')`,
       [JSON.stringify([session.user.id])]
     ).catch(() => ({ rows: [] as Array<{ cnt: number }> })),
     () => executor.query(
@@ -4097,7 +4217,25 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
     ).catch(() => ({ rows: [] as Array<{ card_id: string; status_bucket: string; sort_order: number; card_type: string }> })),
     () => executor.query<{ reservation_id: string }>(
       `SELECT DISTINCT reservation_id FROM problems WHERE deleted_at IS NULL AND status NOT IN ('تم الحل', 'مغلقة') AND reservation_id <> ''`
-    ).catch(() => ({ rows: [] as Array<{ reservation_id: string }> }))
+    ).catch(() => ({ rows: [] as Array<{ reservation_id: string }> })),
+    () => isPrivilegedMyFu
+      ? executor.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt
+           FROM reservations
+           WHERE deleted_at IS NULL
+             AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')`
+        ).catch(() => ({ rows: [{ cnt: 0 }] }))
+      : executor.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS cnt
+           FROM reservations
+           WHERE deleted_at IS NULL
+             AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')
+             AND (
+               COALESCE(created_claimed_by_id, '') = ''
+               OR created_claimed_by_id = $1
+             )`,
+          [session.user.id]
+        ).catch(() => ({ rows: [{ cnt: 0 }] }))
   ], 3);
 
   const employeesList = empRows.rows.map((e) => ({
@@ -4149,6 +4287,7 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
   const followUps = fuRows.rows.map(formatFollowUpRow);
   const assignedTotal = resCntQ.rows[0]?.cnt !== undefined ? num(resCntQ.rows[0].cnt, assignedReservations.length) : assignedReservations.length;
   const followUpsTotal = fuCntQ.rows[0]?.cnt !== undefined ? num(fuCntQ.rows[0].cnt, followUps.length) : followUps.length;
+  const createdQueueCount = createdQueueCntQ.rows[0]?.cnt !== undefined ? num(createdQueueCntQ.rows[0].cnt, 0) : 0;
 
   return {
     assignedReservations,
@@ -4157,7 +4296,8 @@ export async function getMyFollowUps(executor: DbExecutor, session: AuthSession,
     pinnedCriticalIds,
     assignedTotal,
     followUpsTotal,
-    mentionsTotal: mentionFollowUps.length
+    mentionsTotal: mentionFollowUps.length,
+    createdQueueCount
   };
 }
 
@@ -4926,8 +5066,12 @@ export async function getEmployeeDetails(executor: DbExecutor, session: AuthSess
     () => executor.query(
       `SELECT r.*
        FROM reservations r
-       WHERE r.assigned_employee_ids @> $1::jsonb
-          OR EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id AND fu.employee_id = $2)
+       WHERE r.deleted_at IS NULL
+         AND COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed')
+         AND (
+           r.assigned_employee_ids @> $1::jsonb
+           OR EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id AND fu.employee_id = $2)
+         )
        ORDER BY r.source_order ASC NULLS LAST, r.updated_at DESC
        LIMIT 250`,
       [empIdJson, empId]
@@ -7097,12 +7241,17 @@ export async function saveGlobalConnectionSettings(
 
 export async function saveApiToken(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
   requirePermission(session, 'manage_settings');
-  const rawToken = str(payload.token || payload.rgToken).replace(/^Bearer\s+/i, '');
-  if (!rawToken || rawToken.length < 15) {
-    throw new Error('VALIDATION_ERROR: التوكن غير صالح.');
+  const tokenCheck = validateRgToken(payload.token || payload.rgToken);
+  if (!tokenCheck.valid || tokenCheck.token.length < 15) {
+    throw new Error(`VALIDATION_ERROR: ${tokenCheck.message || 'التوكن غير صالح.'}`);
   }
+  const expInfo = inspectJwtExpiryInfo(tokenCheck.token);
+  if (expInfo.expired) {
+    throw new Error(`VALIDATION_ERROR: توكن Rental Gate المُدخل منتهي الصلاحية (${expInfo.expiresAt || 'JWT expired'}). يرجى جلب توكن جديد ساري المفعول.`);
+  }
+  const rawToken = tokenCheck.token;
 
-  // Persist AES-256-GCM encrypted token inside Neon settings table so it works across all serverless instances & restarts
+  // Persist AES-256-GCM encrypted token inside settings table so it works across all serverless instances & restarts
   await upsertServerSetting(executor, 'rg_token_enc', encryptServerSecret(rawToken), session.user.name);
   process.env.RG_TOKEN = rawToken;
 
@@ -11633,6 +11782,838 @@ export async function getShiftHandoverDataset(
   };
 }
 
+// ---------- CREATED RESERVATIONS WORKFLOW (تم الإنشاء) ----------
+
+export async function getCreatedReservations(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  requirePermission(session, 'view_reservations');
+  if (typeof crmCore.canUserViewSubSection === 'function' && !crmCore.canUserViewSubSection(session.user, 'sub_view_created_tab')) {
+    throw new Error('FORBIDDEN: ليس لديك صلاحية عرض تبويب تم الإنشاء.');
+  }
+
+  const params: any[] = [];
+  const clauses: string[] = [
+    `r.deleted_at IS NULL`,
+    `COALESCE(r.created_workflow_state, '') IN ('created', 'claimed')`
+  ];
+
+  const claimStatus = str(payload.claimStatus || 'all').toLowerCase();
+  if (claimStatus === 'unclaimed') {
+    clauses.push(`(COALESCE(r.created_claimed_by_id, '') = '' AND COALESCE(r.created_workflow_state, '') = 'created')`);
+  } else if (claimStatus === 'mine') {
+    params.push(session.user.id);
+    clauses.push(`r.created_claimed_by_id = $${params.length}`);
+  } else if (claimStatus === 'claimed') {
+    clauses.push(`(COALESCE(r.created_claimed_by_id, '') <> '' OR COALESCE(r.created_workflow_state, '') = 'claimed')`);
+  }
+
+  if (payload.company) {
+    params.push(str(payload.company));
+    clauses.push(`r.company_name = $${params.length}`);
+  }
+
+  if (payload.branch) {
+    params.push(str(payload.branch));
+    clauses.push(`r.branch_name = $${params.length}`);
+  }
+
+  const dateFrom = str(payload.dateFrom).slice(0, 10);
+  const dateTo = str(payload.dateTo).slice(0, 10);
+  if (dateFrom) {
+    params.push(dateFrom);
+    clauses.push(`COALESCE(NULLIF(LEFT(r.start_date, 10), ''), LEFT(r.source_created_at, 10), TO_CHAR(r.created_at, 'YYYY-MM-DD')) >= $${params.length}`);
+  }
+  if (dateTo) {
+    params.push(dateTo);
+    clauses.push(`COALESCE(NULLIF(LEFT(r.start_date, 10), ''), LEFT(r.source_created_at, 10), TO_CHAR(r.created_at, 'YYYY-MM-DD')) <= $${params.length}`);
+  }
+
+  if (payload.search) {
+    const canSearchId = typeof crmCore.canUserViewCustomerId === 'function' && crmCore.canUserViewCustomerId(session.user);
+    const cols = [
+      'r.reservation_number',
+      'r.source_reservation_id',
+      'r.reference_number',
+      'r.customer_name',
+      'r.customer_phone',
+      'r.company_name',
+      'r.branch_name',
+      'r.car_name',
+      'r.created_claimed_by_name'
+    ];
+    if (canSearchId) cols.push('r.customer_id_number');
+    const cond = buildPgSearchCondition(cols, payload.search, params);
+    if (cond) clauses.push(cond);
+  }
+
+  const whereSql = `WHERE ${clauses.join(' AND ')}`;
+  const SORT_COLS: Record<string, string> = {
+    sourceCreatedAt: 'r.source_created_at',
+    createdAt: 'r.created_at',
+    updatedAt: 'r.updated_at',
+    startDate: 'r.start_date',
+    totalAmount: 'r.total_amount',
+    reservationNumber: 'r.reservation_number',
+    customerName: 'r.customer_name',
+    companyName: 'r.company_name',
+    claimedAt: 'r.created_claimed_at'
+  };
+  const rawSortBy = str(payload.sortBy);
+  const sortCol = SORT_COLS[rawSortBy] || 'r.created_at';
+  const sortDir = str(payload.sortDir).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+  const orderSql = `${sortCol} ${sortDir} NULLS LAST, r.id DESC`;
+
+  const page = Math.max(1, num(payload.page, 1));
+  const pageSize = Math.min(200, Math.max(1, num(payload.pageSize, 25)));
+  const offset = (page - 1) * pageSize;
+  const listParams = [...params, pageSize, offset];
+
+  const [countRes, rowsRes, countsRes, compRes, branchRes] = await runBoundedPromises([
+    () => executor.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM reservations r ${whereSql}`, params),
+    () => executor.query(
+      `SELECT r.*,
+              EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed
+       FROM reservations r
+       ${whereSql}
+       ORDER BY ${orderSql}
+       LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    ),
+    () => executor.query<{ total_cnt: string; unclaimed_cnt: string; claimed_cnt: string; my_claimed_cnt: string }>(
+      `SELECT
+         COUNT(*)::text AS total_cnt,
+         COUNT(*) FILTER (WHERE COALESCE(created_claimed_by_id, '') = '' AND COALESCE(created_workflow_state, '') = 'created')::text AS unclaimed_cnt,
+         COUNT(*) FILTER (WHERE COALESCE(created_claimed_by_id, '') <> '' OR COALESCE(created_workflow_state, '') = 'claimed')::text AS claimed_cnt,
+         COUNT(*) FILTER (WHERE created_claimed_by_id = $1)::text AS my_claimed_cnt
+       FROM reservations
+       WHERE deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')`,
+      [session.user.id]
+    ).catch(() => ({ rows: [{ total_cnt: '0', unclaimed_cnt: '0', claimed_cnt: '0', my_claimed_cnt: '0' }] })),
+    () => executor.query<{ company_name: string }>(
+      `SELECT DISTINCT company_name FROM reservations
+       WHERE deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed') AND company_name <> ''
+       ORDER BY company_name ASC LIMIT 200`
+    ).catch(() => ({ rows: [] as Array<{ company_name: string }> })),
+    () => executor.query<{ branch_name: string }>(
+      `SELECT DISTINCT branch_name FROM reservations
+       WHERE deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed') AND branch_name <> ''
+       ORDER BY branch_name ASC LIMIT 200`
+    ).catch(() => ({ rows: [] as Array<{ branch_name: string }> }))
+  ], 3);
+
+  const items = redactReservationsList(
+    (rowsRes.rows || []).map((r) => mapReservationRowToClient(r, false)),
+    session.user
+  );
+  const total = Number(countRes.rows?.[0]?.cnt || 0);
+  const cRow = countsRes.rows?.[0] || { total_cnt: '0', unclaimed_cnt: '0', claimed_cnt: '0', my_claimed_cnt: '0' };
+
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize)),
+    facets: {
+      companies: (compRes.rows || []).map((x) => x.company_name),
+      branches: (branchRes.rows || []).map((x) => x.branch_name)
+    },
+    counts: {
+      total: Number(cRow.total_cnt || 0),
+      unclaimedCount: Number(cRow.unclaimed_cnt || 0),
+      claimedCount: Number(cRow.claimed_cnt || 0),
+      myClaimedCount: Number(cRow.my_claimed_cnt || 0)
+    }
+  };
+}
+
+export async function getCreatedPickupFollowUps(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  requirePermission(session, 'view_my_followups');
+  if (typeof crmCore.canUserViewSubSection === 'function' && !crmCore.canUserViewSubSection(session.user, 'sub_view_myfu_created')) {
+    throw new Error('FORBIDDEN: ليس لديك صلاحية عرض تبويب استلام حجوزات تم الإنشاء.');
+  }
+
+  const isPrivilegedViewer =
+    session.user.role === 'developer' ||
+    session.user.role === 'general_manager' ||
+    session.user.role === 'supervisor';
+
+  const params: any[] = [];
+  const clauses: string[] = [
+    `r.deleted_at IS NULL`,
+    `COALESCE(r.created_workflow_state, '') IN ('created', 'claimed')`
+  ];
+
+  const filterMode = str(payload.filterMode || 'all').toLowerCase();
+  if (!isPrivilegedViewer) {
+    params.push(session.user.id);
+    const uIdx = params.length;
+    if (filterMode === 'unclaimed') {
+      clauses.push(`COALESCE(r.created_claimed_by_id, '') = '' AND COALESCE(r.created_workflow_state, '') = 'created'`);
+    } else if (filterMode === 'mine') {
+      clauses.push(`r.created_claimed_by_id = $${uIdx}`);
+    } else {
+      clauses.push(`(COALESCE(r.created_claimed_by_id, '') = '' OR r.created_claimed_by_id = $${uIdx})`);
+    }
+  } else {
+    if (filterMode === 'unclaimed') {
+      clauses.push(`COALESCE(r.created_claimed_by_id, '') = '' AND COALESCE(r.created_workflow_state, '') = 'created'`);
+    } else if (filterMode === 'mine') {
+      params.push(session.user.id);
+      clauses.push(`r.created_claimed_by_id = $${params.length}`);
+    } else if (payload.employeeId) {
+      params.push(str(payload.employeeId));
+      clauses.push(`r.created_claimed_by_id = $${params.length}`);
+    }
+  }
+
+  if (payload.search) {
+    const cond = buildPgSearchCondition(
+      [
+        'r.reservation_number',
+        'r.source_reservation_id',
+        'r.customer_name',
+        'r.customer_phone',
+        'r.company_name',
+        'r.branch_name',
+        'r.created_claimed_by_name'
+      ],
+      payload.search,
+      params
+    );
+    if (cond) clauses.push(cond);
+  }
+
+  const whereSql = `WHERE ${clauses.join(' AND ')}`;
+  const page = Math.max(1, num(payload.page, 1));
+  const pageSize = Math.min(200, Math.max(1, num(payload.pageSize, 50)));
+  const offset = (page - 1) * pageSize;
+  const listParams = [...params, pageSize, offset];
+
+  const countScopeClause = isPrivilegedViewer
+    ? `deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')`
+    : `deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed') AND (COALESCE(created_claimed_by_id, '') = '' OR created_claimed_by_id = $1)`;
+  const countScopeParams = isPrivilegedViewer ? [session.user.id] : [session.user.id];
+
+  const [countRes, rowsRes, countsRes] = await runBoundedPromises([
+    () => executor.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM reservations r ${whereSql}`, params),
+    () => executor.query(
+      `SELECT r.*,
+              EXISTS (SELECT 1 FROM follow_ups fu WHERE fu.reservation_id = r.id) AS is_followed,
+              (SELECT COUNT(*)::int FROM follow_ups fu WHERE fu.reservation_id = r.id) AS followups_count
+       FROM reservations r
+       ${whereSql}
+       ORDER BY (CASE WHEN r.created_claimed_by_id = '' THEN 0 ELSE 1 END) ASC, r.created_at DESC, r.id DESC
+       LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+      listParams
+    ),
+    () => executor.query<{ total_cnt: string; unclaimed_cnt: string; my_claimed_cnt: string; team_claimed_cnt: string }>(
+      `SELECT
+         COUNT(*)::text AS total_cnt,
+         COUNT(*) FILTER (WHERE COALESCE(created_claimed_by_id, '') = '' AND COALESCE(created_workflow_state, '') = 'created')::text AS unclaimed_cnt,
+         COUNT(*) FILTER (WHERE created_claimed_by_id = $1)::text AS my_claimed_cnt,
+         COUNT(*) FILTER (WHERE COALESCE(created_claimed_by_id, '') <> '')::text AS team_claimed_cnt
+       FROM reservations
+       WHERE ${countScopeClause}`,
+      countScopeParams
+    ).catch(() => ({ rows: [{ total_cnt: '0', unclaimed_cnt: '0', my_claimed_cnt: '0', team_claimed_cnt: '0' }] }))
+  ], 3);
+
+  const items = redactReservationsList(
+    (rowsRes.rows || []).map((r) => {
+      const mapped = mapReservationRowToClient(r, false);
+      mapped.followUpsCount = Number(r.followups_count || 0);
+      return mapped;
+    }),
+    session.user
+  );
+
+  // Attach recent followUp notes preview per item in bounded batch
+  const itemIds = items.map((x: any) => str(x.id)).filter(Boolean);
+  if (itemIds.length > 0) {
+    const fuPreviewRes = await executor.query(
+      `SELECT * FROM follow_ups WHERE reservation_id = ANY($1::text[]) ORDER BY created_at DESC LIMIT 250`,
+      [itemIds]
+    ).catch(() => ({ rows: [] as any[] }));
+    const byResId: Record<string, any[]> = {};
+    for (const fRow of fuPreviewRes.rows || []) {
+      const f = formatFollowUpRow(fRow);
+      if (!byResId[f.reservationId]) byResId[f.reservationId] = [];
+      if (byResId[f.reservationId].length < 5) byResId[f.reservationId].push(f);
+    }
+    for (const item of items) {
+      item.recentFollowUps = byResId[str(item.id)] || [];
+    }
+  }
+
+  const total = Number(countRes.rows?.[0]?.cnt || 0);
+  const cRow = countsRes.rows?.[0] || { total_cnt: '0', unclaimed_cnt: '0', my_claimed_cnt: '0', team_claimed_cnt: '0' };
+
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize)),
+    isPrivilegedViewer,
+    counts: {
+      total: Number(cRow.total_cnt || 0),
+      unclaimedCount: Number(cRow.unclaimed_cnt || 0),
+      myClaimedCount: Number(cRow.my_claimed_cnt || 0),
+      teamClaimedCount: Number(cRow.team_claimed_cnt || 0)
+    }
+  };
+}
+
+export async function claimCreatedReservation(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  requirePermission(session, 'claim_reservation');
+  const resId = str(payload.reservationId || payload.id);
+  if (!resId) throw new Error('VALIDATION_ERROR: معرف الحجز مطلوب.');
+
+  return runWithIdempotency(executor, session.user.id, 'claimCreatedReservation', str(payload.clientRequestId), async () => {
+    return executor.withTransaction(async (tx) => {
+      const rowRes = await tx.query<any>(
+        `SELECT * FROM reservations WHERE id = $1::text AND deleted_at IS NULL FOR UPDATE`,
+        [resId]
+      );
+      const row = rowRes.rows?.[0];
+      if (!row) {
+        throw new Error('NOT_FOUND: الحجز غير موجود.');
+      }
+
+      const currentWf = str(row.created_workflow_state);
+      if (currentWf !== 'created' && currentWf !== 'claimed') {
+        throw new Error('VALIDATION_ERROR: هذا الحجز لم يعد ضمن قائمة تم الإنشاء.');
+      }
+
+      const existingClaimerId = str(row.created_claimed_by_id);
+      const existingClaimerName = str(row.created_claimed_by_name);
+
+      if (existingClaimerId && existingClaimerId !== session.user.id) {
+        throw new Error(
+          `CONFLICT_ALREADY_CLAIMED: تم استلام هذا الحجز بالفعل من قِبل ${existingClaimerName || existingClaimerId}.`
+        );
+      }
+
+      const resObj = mapReservationRowToClient(row, false);
+      if (existingClaimerId === session.user.id && currentWf === 'claimed') {
+        return {
+          claimed: true,
+          alreadyClaimedByMe: true,
+          reservation: redactReservationForUser(resObj, session.user)
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const ids = parseJsonArray<string>(row.assigned_employee_ids);
+      const names = parseJsonArray<string>(row.assigned_employee_names);
+      if (!ids.includes(session.user.id)) ids.push(session.user.id);
+      if (!names.includes(session.user.name)) names.push(session.user.name);
+
+      const noteText = `تم استلام الحجز (تم الإنشاء) بواسطة ${session.user.name} — بانتظار تأكيد الحجز من Rental Gate API`;
+
+      const updRes = await tx.query<{ row_version: number }>(
+        `UPDATE reservations
+         SET created_workflow_state = 'claimed',
+             created_claimed_by_id = $2::text,
+             created_claimed_by_name = $3::text,
+             created_claimed_at = $4::timestamptz,
+             assigned_employee_ids = $5::jsonb,
+             assigned_employee_names = $6::jsonb,
+             last_update_text = $7::text,
+             last_updated_by_id = $2::text,
+             last_updated_by_name = $3::text,
+             last_updated_at = $8::text,
+             updated_at = $4::timestamptz,
+             row_version = COALESCE(row_version, 1) + 1
+         WHERE id = $1::text
+           AND deleted_at IS NULL
+           AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')
+           AND (COALESCE(created_claimed_by_id, '') = '' OR created_claimed_by_id = $2::text)
+         RETURNING row_version`,
+        [
+          resObj.id,
+          session.user.id,
+          session.user.name,
+          nowIso,
+          JSON.stringify(ids),
+          JSON.stringify(names),
+          noteText,
+          nowIso
+        ]
+      );
+
+      if (!updRes.rows || updRes.rows.length === 0) {
+        throw new Error('CONFLICT_ALREADY_CLAIMED: تعذر استلام الحجز لأنه تم استلامه بواسطة موظف آخر.');
+      }
+
+      const asnCheck = await runTxOptional(
+        tx,
+        'claim_created_asn_chk',
+        () => tx.query(
+          `SELECT id FROM assignments WHERE reservation_id = $1::text AND employee_id = $2::text AND status = 'active' LIMIT 1`,
+          [resObj.id, session.user.id]
+        ),
+        { rows: [] as any[], rowCount: 0 }
+      );
+      if (!asnCheck?.rows?.length) {
+        await runTxOptional(
+          tx,
+          'claim_created_asn_ins',
+          () => tx.query(
+            `INSERT INTO assignments (
+               id, reservation_id, reservation_number, employee_id, employee_name,
+               assigned_by_id, assigned_by_name, role_type, status, assigned_at, updated_at
+             ) VALUES ($1,$2,$3,$4,$5,$4,$5,'followup','active',$6::timestamptz,$6::timestamptz)`,
+            [generateId('ASN'), resObj.id, resObj.reservationNumber, session.user.id, session.user.name, nowIso]
+          ),
+          undefined
+        );
+      }
+
+      await recordCreatedHistoryEvent(tx, {
+        reservationId: resObj.id,
+        sourceReservationId: resObj.sourceReservationId || resObj.reservationNumber,
+        reservationNumber: resObj.reservationNumber,
+        eventType: 'claimed',
+        fromState: currentWf,
+        toState: 'claimed',
+        apiStatusCode: str(row.created_source_status || row.original_status_code || 'created'),
+        actorId: session.user.id,
+        actorName: session.user.name,
+        notes: noteText,
+        createdAt: nowIso
+      });
+
+      await logActivity(
+        tx,
+        session.user,
+        'استلام حجز تم الإنشاء',
+        'Reservation',
+        resObj.reservationNumber,
+        noteText
+      );
+
+      const nextRowVersion = num(updRes.rows[0]?.row_version, Math.max(1, num(resObj.rowVersion, 1)) + 1);
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'Reservation',
+        entityId: resObj.id,
+        operationType: 'update',
+        changedFields: ['createdWorkflowState', 'createdClaimedById', 'createdClaimedByName', 'createdClaimedAt', 'assignedEmployeeIds'],
+        payloadJson: {
+          reservationId: resObj.id,
+          createdWorkflowState: 'claimed',
+          createdClaimedById: session.user.id
+        },
+        rowVersion: nextRowVersion,
+        employeeId: session.user.id
+      });
+
+      const updatedClient = {
+        ...resObj,
+        createdWorkflowState: 'claimed',
+        createdClaimedById: session.user.id,
+        createdClaimedByName: session.user.name,
+        createdClaimedAt: nowIso,
+        assignedEmployeeIds: ids,
+        assignedEmployeeNames: names,
+        lastUpdateText: noteText,
+        lastUpdatedById: session.user.id,
+        lastUpdatedByName: session.user.name,
+        lastUpdatedAt: nowIso,
+        updatedAt: nowIso,
+        rowVersion: nextRowVersion,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
+
+      return {
+        claimed: true,
+        reservation: redactReservationForUser(updatedClient, session.user)
+      };
+    });
+  });
+}
+
+export async function unclaimCreatedReservation(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  requirePermission(session, 'unclaim_reservation');
+  const resId = str(payload.reservationId || payload.id);
+  if (!resId) throw new Error('VALIDATION_ERROR: معرف الحجز مطلوب.');
+
+  return runWithIdempotency(executor, session.user.id, 'unclaimCreatedReservation', str(payload.clientRequestId), async () => {
+    return executor.withTransaction(async (tx) => {
+      const rowRes = await tx.query<any>(
+        `SELECT * FROM reservations WHERE id = $1::text AND deleted_at IS NULL FOR UPDATE`,
+        [resId]
+      );
+      const row = rowRes.rows?.[0];
+      if (!row) {
+        throw new Error('NOT_FOUND: الحجز غير موجود.');
+      }
+
+      const currentWf = str(row.created_workflow_state);
+      if (currentWf !== 'created' && currentWf !== 'claimed') {
+        throw new Error('VALIDATION_ERROR: هذا الحجز لم يعد ضمن قائمة تم الإنشاء.');
+      }
+
+      const existingClaimerId = str(row.created_claimed_by_id);
+      const existingClaimerName = str(row.created_claimed_by_name);
+      const resObj = mapReservationRowToClient(row, false);
+
+      if (!existingClaimerId && currentWf === 'created') {
+        return {
+          unclaimed: true,
+          alreadyUnclaimed: true,
+          reservation: redactReservationForUser(resObj, session.user)
+        };
+      }
+
+      const isPrivileged =
+        session.user.role === 'developer' ||
+        session.user.role === 'general_manager' ||
+        session.user.role === 'supervisor';
+
+      if (existingClaimerId && existingClaimerId !== session.user.id && !isPrivileged) {
+        throw new Error(
+          `FORBIDDEN: هذا الحجز مستلم لدى ${existingClaimerName || existingClaimerId} ولا يمكنك إلغاء استلامه.`
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const removeIds = new Set<string>([session.user.id]);
+      if (existingClaimerId) removeIds.add(existingClaimerId);
+
+      const rawIds = parseJsonArray<string>(row.assigned_employee_ids);
+      const rawNames = parseJsonArray<string>(row.assigned_employee_names);
+      const nextIds: string[] = [];
+      const nextNames: string[] = [];
+      rawIds.forEach((eid, idx) => {
+        if (!removeIds.has(eid)) {
+          nextIds.push(eid);
+          if (rawNames[idx]) nextNames.push(rawNames[idx]);
+        }
+      });
+
+      const noteText =
+        existingClaimerId && existingClaimerId !== session.user.id
+          ? `تم إلغاء استلام الحجز (${existingClaimerName || existingClaimerId}) بواسطة ${session.user.name} — متاح للاستلام مجدداً`
+          : `تم إلغاء استلام الحجز (تم الإنشاء) بواسطة ${session.user.name} — متاح للاستلام مجدداً`;
+
+      const updRes = await tx.query<{ row_version: number }>(
+        `UPDATE reservations
+         SET created_workflow_state = 'created',
+             created_claimed_by_id = '',
+             created_claimed_by_name = '',
+             created_claimed_at = NULL,
+             assigned_employee_ids = $2::jsonb,
+             assigned_employee_names = $3::jsonb,
+             last_update_text = $4::text,
+             last_updated_by_id = $5::text,
+             last_updated_by_name = $6::text,
+             last_updated_at = $7::text,
+             updated_at = $8::timestamptz,
+             row_version = COALESCE(row_version, 1) + 1
+         WHERE id = $1::text
+           AND deleted_at IS NULL
+           AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')
+         RETURNING row_version`,
+        [
+          resObj.id,
+          JSON.stringify(nextIds),
+          JSON.stringify(nextNames),
+          noteText,
+          session.user.id,
+          session.user.name,
+          nowIso,
+          nowIso
+        ]
+      );
+
+      if (!updRes.rows || updRes.rows.length === 0) {
+        throw new Error('CONFLICT_STALE_DATA: تعذر إلغاء استلام الحجز لتغيّر حالته، يرجى التحديث.');
+      }
+
+      const targetEmpIds = Array.from(removeIds).filter(Boolean);
+      if (targetEmpIds.length > 0) {
+        await runTxOptional(
+          tx,
+          'unclaim_created_asn_upd',
+          () =>
+            tx.query(
+              `UPDATE assignments
+               SET status = 'inactive', updated_at = $3::timestamptz
+               WHERE reservation_id = $1::text
+                 AND employee_id = ANY($2::text[])
+                 AND status = 'active'`,
+              [resObj.id, targetEmpIds, nowIso]
+            ),
+          undefined
+        );
+      }
+
+      await recordCreatedHistoryEvent(tx, {
+        reservationId: resObj.id,
+        sourceReservationId: resObj.sourceReservationId || resObj.reservationNumber,
+        reservationNumber: resObj.reservationNumber,
+        eventType: 'unclaimed',
+        fromState: currentWf,
+        toState: 'created',
+        apiStatusCode: str(row.created_source_status || row.original_status_code || 'created'),
+        actorId: session.user.id,
+        actorName: session.user.name,
+        notes: noteText,
+        meta: {
+          previousClaimerId: existingClaimerId,
+          previousClaimerName: existingClaimerName
+        },
+        createdAt: nowIso
+      });
+
+      await logActivity(
+        tx,
+        session.user,
+        'إلغاء استلام حجز تم الإنشاء',
+        'Reservation',
+        resObj.reservationNumber,
+        noteText
+      );
+
+      const nextRowVersion = num(updRes.rows[0]?.row_version, Math.max(1, num(resObj.rowVersion, 1)) + 1);
+      const chEv = await recordChangeEvent(tx, {
+        entityType: 'Reservation',
+        entityId: resObj.id,
+        operationType: 'update',
+        changedFields: ['createdWorkflowState', 'createdClaimedById', 'createdClaimedByName', 'createdClaimedAt', 'assignedEmployeeIds'],
+        payloadJson: {
+          reservationId: resObj.id,
+          createdWorkflowState: 'created',
+          createdClaimedById: '',
+          previousClaimerId: existingClaimerId
+        },
+        rowVersion: nextRowVersion,
+        employeeId: session.user.id
+      });
+
+      const updatedClient = {
+        ...resObj,
+        createdWorkflowState: 'created',
+        createdClaimedById: '',
+        createdClaimedByName: '',
+        createdClaimedAt: '',
+        assignedEmployeeIds: nextIds,
+        assignedEmployeeNames: nextNames,
+        lastUpdateText: noteText,
+        lastUpdatedById: session.user.id,
+        lastUpdatedByName: session.user.name,
+        lastUpdatedAt: nowIso,
+        updatedAt: nowIso,
+        rowVersion: nextRowVersion,
+        _changeEventSeq: chEv?.seq,
+        _changeEventId: chEv?.eventId
+      };
+
+      return {
+        unclaimed: true,
+        reservation: redactReservationForUser(updatedClient, session.user)
+      };
+    });
+  });
+}
+
+export async function updateCreatedReservationFollowUp(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  requirePermission(session, 'add_followup');
+  const resId = str(payload.reservationId || payload.id);
+  const notes = str(payload.notes);
+  const action = str(payload.action || 'متابعة حجز تم الإنشاء');
+  if (!resId || (!notes && !str(payload.action))) {
+    throw new Error('VALIDATION_ERROR: معرف الحجز ونص المتابعة أو الملاحظة مطلوبان.');
+  }
+
+  return runWithIdempotency(executor, session.user.id, 'updateCreatedReservationFollowUp', str(payload.clientRequestId), async () => {
+    return executor.withTransaction(async (tx) => {
+      const rowRes = await tx.query<any>(
+        `SELECT * FROM reservations WHERE id = $1::text AND deleted_at IS NULL FOR UPDATE`,
+        [resId]
+      );
+      const row = rowRes.rows?.[0];
+      if (!row) throw new Error('NOT_FOUND: الحجز غير موجود.');
+
+      const currentWf = str(row.created_workflow_state);
+      if (currentWf !== 'created' && currentWf !== 'claimed') {
+        throw new Error('VALIDATION_ERROR: هذا الحجز لم يعد ضمن قائمة تم الإنشاء.');
+      }
+
+      const claimedById = str(row.created_claimed_by_id);
+      const isPrivileged =
+        session.user.role === 'developer' ||
+        session.user.role === 'general_manager' ||
+        session.user.role === 'supervisor';
+      if (claimedById && claimedById !== session.user.id && !isPrivileged) {
+        throw new Error('FORBIDDEN: هذا الحجز مستلم لدى موظف آخر ولا يمكن تحديث متابعته.');
+      }
+
+      const resObj = mapReservationRowToClient(row, false);
+      const nowDate = new Date();
+      const nowIso = nowDate.toISOString();
+      const riyadh = getRiyadhDateTimeParts(nowDate);
+      const effectiveStatus = str(resObj.internalStatus || 'تم الإنشاء') || 'تم الإنشاء';
+      const fuObj = {
+        id: generateId('FU'),
+        reservationId: resObj.id,
+        reservationNumber: resObj.reservationNumber,
+        customerName: resObj.customerName,
+        employeeId: session.user.id,
+        employeeName: session.user.name,
+        status: effectiveStatus,
+        action,
+        notes,
+        followUpDate: riyadh.date,
+        followUpTime: riyadh.time,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+
+      await tx.query(
+        `INSERT INTO follow_ups (id, reservation_id, reservation_number, customer_name, employee_id, employee_name, status, action, notes, follow_up_date, follow_up_time, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$12::timestamptz)`,
+        [
+          fuObj.id,
+          fuObj.reservationId,
+          fuObj.reservationNumber,
+          fuObj.customerName,
+          fuObj.employeeId,
+          fuObj.employeeName,
+          fuObj.status,
+          fuObj.action,
+          fuObj.notes,
+          fuObj.followUpDate,
+          fuObj.followUpTime,
+          fuObj.createdAt
+        ]
+      );
+
+      const lastText = action + (notes ? ` — ${notes}` : '');
+      // IMPORTANT: NEVER mutate created_workflow_state here — promotion happens ONLY via verified Rental Gate API confirmation.
+      const updRes = await tx.query<{ row_version: number }>(
+        `UPDATE reservations
+         SET last_update_text = $2::text,
+             last_updated_by_id = $3::text,
+             last_updated_by_name = $4::text,
+             last_updated_at = $5::text,
+             updated_at = $6::timestamptz,
+             row_version = COALESCE(row_version, 1) + 1
+         WHERE id = $1::text
+         RETURNING row_version`,
+        [resObj.id, lastText, session.user.id, session.user.name, nowIso, nowIso]
+      );
+
+      await recordCreatedHistoryEvent(tx, {
+        reservationId: resObj.id,
+        sourceReservationId: resObj.sourceReservationId || resObj.reservationNumber,
+        reservationNumber: resObj.reservationNumber,
+        eventType: 'followup_logged',
+        fromState: currentWf,
+        toState: currentWf,
+        apiStatusCode: str(row.created_source_status || row.original_status_code || 'created'),
+        actorId: session.user.id,
+        actorName: session.user.name,
+        notes: lastText,
+        createdAt: nowIso
+      });
+
+      await logActivity(
+        tx,
+        session.user,
+        'تسجيل متابعة لحجز تم الإنشاء',
+        'FollowUp',
+        resObj.reservationNumber,
+        lastText
+      );
+
+      const nextRowVersion = num(updRes.rows?.[0]?.row_version, Math.max(1, num(resObj.rowVersion, 1)) + 1);
+      await recordChangeEvent(tx, {
+        entityType: 'FollowUp',
+        entityId: fuObj.id,
+        operationType: 'create',
+        changedFields: ['action', 'notes'],
+        payloadJson: { followUpId: fuObj.id, reservationId: resObj.id },
+        rowVersion: 1,
+        employeeId: session.user.id
+      });
+      await recordChangeEvent(tx, {
+        entityType: 'Reservation',
+        entityId: resObj.id,
+        operationType: 'update',
+        changedFields: ['lastUpdateText', 'isFollowed'],
+        payloadJson: { reservationId: resObj.id, createdWorkflowState: currentWf },
+        rowVersion: nextRowVersion,
+        employeeId: session.user.id
+      });
+
+      return {
+        followUp: { ...fuObj, rowVersion: 1 },
+        reservation: redactReservationForUser({
+          ...resObj,
+          lastUpdateText: lastText,
+          lastUpdatedById: session.user.id,
+          lastUpdatedByName: session.user.name,
+          lastUpdatedAt: nowIso,
+          updatedAt: nowIso,
+          rowVersion: nextRowVersion,
+          isFollowed: true
+        }, session.user)
+      };
+    });
+  });
+}
+
+export async function syncCreatedReservations(
+  executor: DbExecutor,
+  session: AuthSession,
+  payload: Record<string, any> = {}
+) {
+  if (!crmCore.canUserPerform(session.user, 'pull_reservations') && !crmCore.canUserPerform(session.user, 'sync_data')) {
+    requirePermission(session, 'pull_reservations');
+  }
+  const summary = await pullCreatedReservationsAndReconcile(executor, session.user, {
+    strictCreatedSync: true,
+    pageSize: num(payload.pageSize, 100),
+    maxPages: num(payload.maxPages, 500)
+  });
+
+  if (summary.insertedCount > 0 || summary.updatedCount > 0 || summary.transferredCount > 0 || summary.closedCount > 0) {
+    await invalidateAndBumpVersion(
+      executor,
+      ['reservations', 'followUps', 'todayRadar', 'dashboard', 'employees', 'customers', 'reports', 'activity', 'sync'],
+      true
+    );
+  }
+
+  return {
+    ...summary,
+    syncedAt: new Date().toISOString()
+  };
+}
+
 export async function reportClientError(
   executor: DbExecutor,
   session: AuthSession,
@@ -11655,6 +12636,7 @@ export async function reportClientError(
   }).catch(() => undefined);
   return { recorded: true };
 }
+
 
 
 

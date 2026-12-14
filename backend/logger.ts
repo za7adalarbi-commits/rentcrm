@@ -72,8 +72,10 @@ export function classifyErrorDetails(
   const msg = String(message || '').trim();
   const lower = `${ctx} ${act} ${msg}`.toLowerCase();
 
-  let errorCode = msg.includes(':') ? msg.split(':')[0].trim().slice(0, 64) : '';
-  if (!errorCode || /\s/.test(errorCode)) {
+  const colonPrefix = msg.includes(':') ? msg.split(':')[0].trim() : '';
+  const candidateCode = colonPrefix.split(/\s+/)[0]?.trim().slice(0, 64) || '';
+  let errorCode = /^[A-Za-z0-9_.-]{2,64}$/.test(candidateCode) ? candidateCode : '';
+  if (!errorCode) {
     errorCode = meta?.pgCode ? `PG_${meta.pgCode}` : `${ctx.toUpperCase()}_${act.toUpperCase()}`.slice(0, 48);
   }
 
@@ -213,9 +215,9 @@ export async function logBackendError(
         `UPDATE error_logs
          SET occurrences = COALESCE(occurrences, 1) + 1,
              last_seen_at = NOW(),
-             stack = CASE WHEN $2 <> '' THEN $2 ELSE stack END,
+             stack = CASE WHEN $2::text <> '' THEN $2::text ELSE stack END,
              meta = $3::jsonb
-         WHERE id = $1`,
+         WHERE id = $1::text`,
         [existing.rows[0].id, stack, JSON.stringify(safeMeta || {})]
       );
       return;
@@ -413,9 +415,9 @@ export async function reopenErrorCenterEntry(
   const res = await executor.query<any>(
     `UPDATE error_logs
      SET resolution_status = 'open',
-         resolution_note = CASE WHEN $2 <> '' THEN $2 ELSE resolution_note END,
+         resolution_note = CASE WHEN $2::text <> '' THEN $2::text ELSE resolution_note END,
          last_seen_at = NOW()
-     WHERE id = $1
+     WHERE id = $1::text
      RETURNING *`,
     [id, String(note || '').trim().slice(0, 500)]
   );

@@ -253,7 +253,17 @@
       todayFilter: 'all',
       todaySearch: '',
       todayTimeFrom: '',
-      todayTimeTo: ''
+      todayTimeTo: '',
+      createdSearch: '',
+      createdCompany: '',
+      createdBranch: '',
+      createdClaimStatus: 'all',
+      createdDateFrom: '',
+      createdDateTo: '',
+      createdSortBy: 'createdAt',
+      createdSortDir: 'desc',
+      createdPage: 1,
+      createdPageSize: 25
     }, ctx.state.reservations || {});
     if (!Array.isArray(state.visibleCols) || state.visibleCols.length === 0) {
       state.visibleCols = defaultCols;
@@ -263,12 +273,14 @@
     }
     var selectedResIds = state.selectedResIds;
     var canViewId = !root.RGCrmCore || !root.RGCrmCore.canUserViewCustomerId || root.RGCrmCore.canUserViewCustomerId(currentUser);
+    var canViewCreatedTab = !root.RGCrmCore || !root.RGCrmCore.canUserViewSubSection || root.RGCrmCore.canUserViewSubSection(currentUser, 'sub_view_created_tab');
     var canViewTodayTab = !root.RGCrmCore || !root.RGCrmCore.canUserViewSubSection || root.RGCrmCore.canUserViewSubSection(currentUser, 'sub_view_today_tab');
     var canViewRadarTab = !root.RGCrmCore || !root.RGCrmCore.canUserViewSubSection || root.RGCrmCore.canUserViewSubSection(currentUser, 'sub_view_radar_tab');
     var canViewCancelledTab = !root.RGCrmCore || !root.RGCrmCore.canUserViewSubSection || root.RGCrmCore.canUserViewSubSection(currentUser, 'sub_view_cancelled_tab');
     var canViewRejectedTab = !root.RGCrmCore || !root.RGCrmCore.canUserViewSubSection || root.RGCrmCore.canUserViewSubSection(currentUser, 'sub_view_rejected_tab');
-    var VALID_VIEW_MODES = ['all', 'today', 'radar', 'rejected', 'cancelled'];
+    var VALID_VIEW_MODES = ['all', 'created', 'today', 'radar', 'rejected', 'cancelled'];
     if (state.viewMode === 'active' || VALID_VIEW_MODES.indexOf(state.viewMode) === -1) state.viewMode = 'all';
+    if (state.viewMode === 'created' && !canViewCreatedTab) state.viewMode = 'all';
     if (state.viewMode === 'today' && !canViewTodayTab) state.viewMode = 'all';
     if (state.viewMode === 'radar' && !canViewRadarTab) state.viewMode = 'all';
     if (state.viewMode === 'cancelled' && !canViewCancelledTab) state.viewMode = 'all';
@@ -449,6 +461,12 @@
             '<span>' + (isEn ? 'All Reservations' : 'جميع الحجوزات') + '</span>' +
             '<span class="res-tab-count tabular-nums" data-testid="all-tab-count" id="res-all-tab-count">—</span>' +
           '</button>' +
+          (canViewCreatedTab ? (
+            '<button type="button" class="res-view-tab' + (state.viewMode === 'created' ? ' is-active' : '') + '" data-res-view="created" role="tab" aria-selected="' + (state.viewMode === 'created') + '">' +
+              '<span>' + (isEn ? 'Created Reservations' : 'تم الإنشاء') + '</span>' +
+              '<span class="res-tab-count tabular-nums" data-testid="created-tab-count" id="res-created-tab-count">—</span>' +
+            '</button>'
+          ) : '') +
           (canViewTodayTab ? (
             '<button type="button" class="res-view-tab' + (state.viewMode === 'today' ? ' is-active' : '') + '" data-res-view="today" role="tab" aria-selected="' + (state.viewMode === 'today') + '">' +
               '<span>' + (isEn ? 'Pickups & Returns' : 'التسليم والاستلام') + '</span>' +
@@ -577,6 +595,7 @@
           '<div id="res-lifecycle-banner" class="hidden" style="margin-bottom:12px;"></div>' +
           '<div id="res-table-region"></div>' +
         '</div>' +
+        '<div id="res-created-view"' + (state.viewMode === 'created' ? '' : ' class="hidden"') + '></div>' +
         '<div id="res-today-view"' + (state.viewMode === 'today' ? '' : ' class="hidden"') + '></div>' +
         '<div id="res-radar-view"' + (state.viewMode === 'radar' ? '' : ' class="hidden"') + '></div>' +
       '</div>';
@@ -1584,6 +1603,7 @@
       if (!countsObj || typeof countsObj !== 'object') return;
       var map = {
         all: 'res-all-tab-count',
+        created: 'res-created-tab-count',
         today: 'res-today-tab-count',
         radar: 'res-radar-tab-count',
         rejected: 'res-rejected-tab-count',
@@ -3826,8 +3846,616 @@
       });
     }
 
+    var createdPayload = null;
+    var createdLoading = false;
+    var createdLoadError = '';
+    var createdFetchSeq = 0;
+    var createdSyncing = false;
+    var createdDebounceTimer = null;
+    var createdAdvOpen = false;
+    var canSyncCreatedBtn = Boolean(
+      currentUser &&
+      root.RGCrmCore &&
+      (root.RGCrmCore.canUserPerform(currentUser, 'pull_reservations') || root.RGCrmCore.canUserPerform(currentUser, 'sync_data')) &&
+      canAction('act_pull_reservations')
+    );
+
+    function syncCreatedTabBadgeCount(totalVal) {
+      if (totalVal === undefined || totalVal === null) return;
+      var el = container.querySelector('#res-created-tab-count');
+      if (el) el.textContent = String(Math.max(0, Number(totalVal || 0)));
+    }
+
+    function paintCreatedView() {
+      var host = container.querySelector('#res-created-view');
+      if (!host) return;
+      if (!canViewCreatedTab) {
+        host.innerHTML = '';
+        return;
+      }
+
+      var data = createdPayload || {
+        items: [],
+        total: 0,
+        page: 1,
+        pageSize: state.createdPageSize || 25,
+        totalPages: 1,
+        facets: { companies: [], branches: [] },
+        counts: { total: 0, unclaimedCount: 0, claimedCount: 0, myClaimedCount: 0 }
+      };
+      var items = Array.isArray(data.items) ? data.items : [];
+      var counts = data.counts || { total: items.length, unclaimedCount: 0, claimedCount: 0, myClaimedCount: 0 };
+      var facetsCreated = data.facets || { companies: [], branches: [] };
+      var companiesList = (state.createdCompany && facetsCreated.companies.indexOf(state.createdCompany) === -1)
+        ? [state.createdCompany].concat(facetsCreated.companies)
+        : (facetsCreated.companies || []);
+      var branchesList = (state.createdBranch && facetsCreated.branches.indexOf(state.createdBranch) === -1)
+        ? [state.createdBranch].concat(facetsCreated.branches)
+        : (facetsCreated.branches || []);
+      var curSortBy = String(state.createdSortBy || 'createdAt');
+      var curSortDir = state.createdSortDir === 'asc' ? 'asc' : 'desc';
+      var curSortVal = curSortBy + ':' + curSortDir;
+      var pageNow = Math.max(1, Number(data.page || state.createdPage || 1));
+      var totalPagesNow = Math.max(1, Number(data.totalPages || 1));
+
+      if (state.viewMode === 'created') {
+        var hdrTotalEl = container.querySelector('#res-total-count');
+        if (hdrTotalEl) hdrTotalEl.textContent = String(Number(data.total || 0));
+      }
+
+      var activeFocusId = (document.activeElement && host.contains(document.activeElement) && document.activeElement.id) || '';
+      var activeSelStart = (activeFocusId === 'res-created-search' && typeof document.activeElement.selectionStart === 'number')
+        ? document.activeElement.selectionStart
+        : null;
+
+      var advFilterCount = (state.createdDateFrom ? 1 : 0) + (state.createdDateTo ? 1 : 0) + (curSortVal !== 'createdAt:desc' ? 1 : 0);
+      var showAdvPanel = createdAdvOpen || advFilterCount > 0;
+      var isCreatedFiltered = Boolean(
+        state.createdSearch ||
+        state.createdCompany ||
+        state.createdBranch ||
+        (state.createdClaimStatus && state.createdClaimStatus !== 'all') ||
+        state.createdDateFrom ||
+        state.createdDateTo
+      );
+
+      var createdChips = [];
+      if (state.createdSearch) createdChips.push({ key: 'createdSearch', label: (isEn ? 'Search: ' : 'بحث: ') + state.createdSearch });
+      if (state.createdClaimStatus && state.createdClaimStatus !== 'all') {
+        var cLblMap = {
+          unclaimed: isEn ? 'Available' : 'متاح للاستلام فقط',
+          mine: isEn ? 'Claimed by Me' : 'المستلمة بواسطتي',
+          claimed: isEn ? 'Claimed by Staff' : 'المستلمة من الموظفين'
+        };
+        createdChips.push({ key: 'createdClaimStatus', label: (isEn ? 'Claim: ' : 'الاستلام: ') + (cLblMap[state.createdClaimStatus] || state.createdClaimStatus) });
+      }
+      if (state.createdCompany) createdChips.push({ key: 'createdCompany', label: t('company') + ': ' + state.createdCompany });
+      if (state.createdBranch) createdChips.push({ key: 'createdBranch', label: t('branch') + ': ' + state.createdBranch });
+      if (state.createdDateFrom) createdChips.push({ key: 'createdDateFrom', label: (isEn ? 'From: ' : 'من: ') + state.createdDateFrom });
+      if (state.createdDateTo) createdChips.push({ key: 'createdDateTo', label: (isEn ? 'To: ' : 'إلى: ') + state.createdDateTo });
+
+      var toolbarHtml =
+        '<div class="rg-filter-toolbar-shell rg-stagger-in">' +
+          '<div class="rg-filter-primary-row">' +
+            '<div class="rg-res-search-field rg-filter-search-main">' +
+              '<span class="rg-res-search-icon" aria-hidden="true">' +
+                '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
+              '</span>' +
+              '<input type="search" class="input" id="res-created-search" placeholder="' + (isEn ? 'Search booking #, customer, phone, company, claimer...' : 'ابحث برقم الحجز، العميل، الجوال، الشركة أو المستلم...') + '" aria-label="' + (isEn ? 'Search CREATED bookings' : 'بحث في حجوزات تم الإنشاء') + '" value="' + esc(state.createdSearch || '') + '">' +
+            '</div>' +
+            '<select class="select rg-filter-inline-select" id="res-created-claim-filter" aria-label="' + (isEn ? 'Claim Status' : 'حالة الاستلام') + '" style="min-width:176px;flex:1.2 1 176px;">' +
+              '<option value="all"' + ((state.createdClaimStatus || 'all') === 'all' ? ' selected' : '') + '>' + (isEn ? 'All Claim States' : 'كل حالات الاستلام') + ' (' + Number(counts.total || 0) + ')</option>' +
+              '<option value="unclaimed"' + (state.createdClaimStatus === 'unclaimed' ? ' selected' : '') + '>' + (isEn ? 'Available (Unclaimed)' : 'متاح للاستلام') + ' (' + Number(counts.unclaimedCount || 0) + ')</option>' +
+              '<option value="mine"' + (state.createdClaimStatus === 'mine' ? ' selected' : '') + '>' + (isEn ? 'Claimed by Me' : 'المستلمة بواسطتي') + ' (' + Number(counts.myClaimedCount || 0) + ')</option>' +
+              '<option value="claimed"' + (state.createdClaimStatus === 'claimed' ? ' selected' : '') + '>' + (isEn ? 'Claimed by Staff' : 'المستلمة من الموظفين') + ' (' + Number(counts.claimedCount || 0) + ')</option>' +
+            '</select>' +
+            '<select class="select rg-filter-inline-select" id="res-created-company" aria-label="' + t('company') + '">' +
+              '<option value="">' + t('all_companies') + '</option>' +
+              companiesList.map(function (c) {
+                return '<option value="' + esc(c) + '"' + (state.createdCompany === c ? ' selected' : '') + '>' + esc(c) + '</option>';
+              }).join('') +
+            '</select>' +
+            '<select class="select rg-filter-inline-select" id="res-created-branch" aria-label="' + t('branch') + '">' +
+              '<option value="">' + t('all_branches') + '</option>' +
+              branchesList.map(function (b) {
+                return '<option value="' + esc(b) + '"' + (state.createdBranch === b ? ' selected' : '') + '>' + esc(b) + '</option>';
+              }).join('') +
+            '</select>' +
+            '<button type="button" class="rg-filter-toggle-btn" id="res-created-adv-toggle" aria-expanded="' + String(showAdvPanel) + '" aria-controls="res-created-adv-panel">' +
+              '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>' +
+              '<span>' + (isEn ? 'Advanced Filters' : 'فلاتر متقدمة') + '</span>' +
+              '<span class="rg-filter-count-dot' + (advFilterCount > 0 ? '' : ' hidden') + '" id="res-created-adv-count">' + advFilterCount + '</span>' +
+            '</button>' +
+            '<button type="button" class="btn btn-sm" id="res-created-reset">' + t('reset_filters') + '</button>' +
+          '</div>' +
+          '<div id="res-created-adv-panel" class="rg-filter-adv-panel' + (showAdvPanel ? '' : ' hidden') + '">' +
+            '<div class="rg-res-extra-filter-grid">' +
+              '<div class="rg-res-date-field">' +
+                '<label class="rg-res-date-label" for="res-created-from"><span>' + t('from_date') + '</span></label>' +
+                '<input type="date" class="input" id="res-created-from" aria-label="' + t('from_date') + '" value="' + esc(state.createdDateFrom || '') + '">' +
+              '</div>' +
+              '<div class="rg-res-date-field">' +
+                '<label class="rg-res-date-label" for="res-created-to"><span>' + t('to_date') + '</span></label>' +
+                '<input type="date" class="input" id="res-created-to" aria-label="' + t('to_date') + '" value="' + esc(state.createdDateTo || '') + '">' +
+              '</div>' +
+              '<div class="rg-res-date-field">' +
+                '<label class="rg-res-date-label" for="res-created-sort"><span>' + (isEn ? 'Sort By' : 'ترتيب العرض') + '</span></label>' +
+                '<select class="select" id="res-created-sort" aria-label="' + (isEn ? 'Sort Created Bookings' : 'ترتيب الحجوزات') + '">' +
+                  '<option value="createdAt:desc"' + (curSortVal === 'createdAt:desc' ? ' selected' : '') + '>' + (isEn ? 'Newest Pulled' : 'الأحدث سحباً') + '</option>' +
+                  '<option value="sourceCreatedAt:desc"' + (curSortVal === 'sourceCreatedAt:desc' ? ' selected' : '') + '>' + (isEn ? 'Newest Created at Source' : 'الأحدث إنشاءً بالمصدر') + '</option>' +
+                  '<option value="startDate:asc"' + (curSortVal === 'startDate:asc' ? ' selected' : '') + '>' + (isEn ? 'Pickup Date (Soonest)' : 'أقرب موعد استلام') + '</option>' +
+                  '<option value="totalAmount:desc"' + (curSortVal === 'totalAmount:desc' ? ' selected' : '') + '>' + (isEn ? 'Highest Amount' : 'الأعلى قيمة') + '</option>' +
+                  '<option value="claimedAt:desc"' + (curSortVal === 'claimedAt:desc' ? ' selected' : '') + '>' + (isEn ? 'Most Recently Claimed' : 'الأحدث استلاماً') + '</option>' +
+                '</select>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="rg-created-subbar">' +
+            '<div id="res-created-active-chips" class="rg-active-chips-row' + (createdChips.length ? '' : ' hidden') + '" style="flex:1 1 auto;">' +
+              createdChips.map(function (ch) {
+                return '<span class="rg-filter-chip"><span>' + esc(ch.label) + '</span><button type="button" class="rg-created-chip-remove" data-chip-key="' + esc(ch.key) + '" aria-label="إزالة الفلتر">×</button></span>';
+              }).join('') +
+            '</div>' +
+            '<div class="rg-created-subbar-actions">' +
+              '<button type="button" class="btn btn-sm" id="res-created-refresh-btn"' + (createdLoading ? ' disabled' : '') + '>' +
+                (createdLoading ? (isEn ? 'Refreshing...' : 'جاري التحديث...') : (isEn ? 'Refresh' : 'تحديث')) +
+              '</button>' +
+              (canSyncCreatedBtn ? (
+                '<button type="button" class="btn btn-sm btn-charcoal" id="res-created-sync-btn"' + (createdSyncing ? ' disabled' : '') + '>' +
+                  (createdSyncing
+                    ? (isEn ? 'Pulling...' : 'جاري السحب...')
+                    : (isEn ? 'Pull CREATED' : 'سحب CREATED')) +
+                '</button>'
+              ) : '') +
+            '</div>' +
+          '</div>' +
+        '</div>';
+
+      var sortHeader = function (key, label) {
+        var arrow = curSortBy === key ? (curSortDir === 'asc' ? ' ↑' : ' ↓') : '';
+        return '<th class="sortable" data-created-sort="' + esc(key) + '">' + esc(label) + arrow + '</th>';
+      };
+
+      var bodyHtml = '';
+      if (createdLoadError && !createdPayload) {
+        bodyHtml =
+          '<div class="rg-error-banner" role="alert">' +
+            '<div class="rg-error-banner-body">' +
+              '<div class="rg-error-banner-title">' + (isEn ? 'Failed to load Created Reservations' : 'تعذر تحميل حجوزات تم الإنشاء') + '</div>' +
+              '<div class="rg-error-banner-msg">' + esc(createdLoadError) + '</div>' +
+            '</div>' +
+            '<button type="button" class="btn btn-sm btn-primary" id="res-created-retry-btn">' + (isEn ? 'Retry' : 'إعادة المحاولة') + '</button>' +
+          '</div>';
+      } else if (createdLoading && !createdPayload) {
+        bodyHtml = '<div class="rg-skeleton-table"><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div><div class="rg-skeleton-row"></div></div>';
+      } else if (!items.length) {
+        bodyHtml =
+          '<div class="empty-state">' +
+            (isCreatedFiltered
+              ? (isEn ? 'No CREATED bookings match the current filters.' : 'لا توجد حجوزات تم الإنشاء مطابقة للفلاتر الحالية.')
+              : (isEn ? 'No pending CREATED reservations at the moment.' : 'لا توجد حجوزات تم الإنشاء (CREATED) قيد الانتظار حالياً.')) +
+          '</div>';
+      } else {
+        bodyHtml =
+          '<div class="table-wrap">' +
+            '<table class="data-table" id="res-created-table">' +
+              '<thead><tr>' +
+                sortHeader('reservationNumber', isEn ? 'Booking # & Status' : 'رقم الحجز والحالة') +
+                sortHeader('customerName', isEn ? 'Customer & Phone' : 'العميل والجوال') +
+                sortHeader('companyName', isEn ? 'Company / Branch' : 'الشركة / الفرع') +
+                sortHeader('startDate', isEn ? 'Car & Dates' : 'السيارة والفترة') +
+                sortHeader('totalAmount', isEn ? 'Total' : 'الإجمالي') +
+                '<th>' + (isEn ? 'Claim Status' : 'حالة الاستلام') + '</th>' +
+                sortHeader('createdAt', isEn ? 'Last Update' : 'آخر تحديث') +
+                '<th>' + (isEn ? 'Actions' : 'إجراءات') + '</th>' +
+              '</tr></thead>' +
+              '<tbody>' +
+                items.map(function (r) {
+                  var claimerId = String(r.createdClaimedById || '').trim();
+                  var claimerName = String(r.createdClaimedByName || '').trim();
+                  var isMine = Boolean(currentEmpId && claimerId === currentEmpId);
+                  var isPrivilegedRole = Boolean(currentUser && (currentUser.role === 'developer' || currentUser.role === 'general_manager' || currentUser.role === 'supervisor'));
+                  var isUnclaimed = !claimerId && String(r.createdWorkflowState || 'created') === 'created';
+                  var canClaimRow = Boolean(isUnclaimed && canClaimButtons && root.RGCrmCore && (!root.RGCrmCore.canUserPerform || root.RGCrmCore.canUserPerform(currentUser, 'claim_reservation')));
+                  var canUnclaimRow = Boolean(!isUnclaimed && (isMine || isPrivilegedRole) && canClaimButtons && root.RGCrmCore && (!root.RGCrmCore.canUserPerform || root.RGCrmCore.canUserPerform(currentUser, 'unclaim_reservation')));
+                  var isClaimLocked = Boolean(root.RGApp && root.RGApp.isActionLocked && root.RGApp.isActionLocked('claimCreatedReservation:' + r.id));
+                  var isUnclaimLocked = Boolean(root.RGApp && root.RGApp.isActionLocked && root.RGApp.isActionLocked('unclaimCreatedReservation:' + r.id));
+                  var sourceStatusLbl = String(r.createdSourceStatus || r.originalStatusCode || 'CREATED').toUpperCase();
+                  return '<tr data-created-row-id="' + esc(r.id) + '">' +
+                    '<td class="mono cell-res-num">' +
+                      '<div class="cell-res-head"><button type="button" class="btn-link-inline res-created-open" data-id="' + esc(r.id) + '" dir="ltr">' + esc(r.reservationNumber || r.id) + '</button></div>' +
+                      '<div class="cell-badges">' +
+                        '<span class="status-tag status-info mono" dir="ltr">' + esc(sourceStatusLbl) + '</span>' +
+                        (r.sourceReservationId ? '<span class="status-tag status-neutral mono" dir="ltr">RG #' + esc(r.sourceReservationId) + '</span>' : '') +
+                      '</div>' +
+                    '</td>' +
+                    '<td class="cell-customer">' +
+                      '<div class="cell-primary"><button type="button" class="rg-customer-link" data-cust-id="' + esc(r.customerId || '') + '" data-res-id="' + esc(r.id) + '" data-phone="' + esc(r.customerPhone || '') + '">' + esc(r.customerName || '-') + '</button></div>' +
+                      '<div class="cell-sub"><span class="mono cell-phone" dir="ltr">' + esc(r.customerPhone || '-') + '</span></div>' +
+                    '</td>' +
+                    '<td class="cell-company">' +
+                      '<div class="cell-primary">' + esc(r.companyName || '-') + '</div>' +
+                      '<div class="cell-sub">' + esc(r.branchName || '-') + '</div>' +
+                    '</td>' +
+                    '<td class="cell-car">' +
+                      '<div class="cell-primary cell-car-name" title="' + esc(r.carName || '') + '">' + esc(formatCarNameDisplay(r.carName || '-')) + '</div>' +
+                      '<div class="cell-sub tabular-nums">' +
+                        (r.startTime
+                          ? renderBookingTimezoneHtml(r.startDate, r.startTime, { compact: true })
+                          : ('<span class="mono" dir="ltr" style="white-space:nowrap;display:inline-block;">' + esc(formatDateOnly(r.startDate)) + ' → ' + esc(formatDateOnly(r.endDate)) + '</span>')) +
+                      '</div>' +
+                    '</td>' +
+                    '<td class="tabular-nums" style="white-space:nowrap;">' +
+                      '<div class="cell-primary"><strong>' + Number(r.totalAmount || 0) + ' ' + (isEn ? 'SAR' : 'ر.س') + '</strong></div>' +
+                      (Number(r.daysCount || 0) > 0 ? '<div class="cell-sub">' + Number(r.daysCount) + ' ' + (isEn ? 'days' : 'يوم') + '</div>' : '') +
+                    '</td>' +
+                    '<td>' +
+                      (isUnclaimed
+                        ? '<span class="status-tag status-warning">' + (isEn ? 'Available to Claim' : 'متاح للاستلام') + '</span>'
+                        : ('<span class="status-tag ' + (isMine ? 'status-success' : 'status-neutral') + '">' +
+                            (isMine
+                              ? (isEn ? 'Claimed by You' : 'مستلم بواسطتك')
+                              : esc((isEn ? 'Claimed: ' : 'مستلم: ') + (claimerName || claimerId))) +
+                           '</span>' +
+                           (r.createdClaimedAt ? '<div class="cell-sub mono" dir="ltr">' + esc(formatTimestamp(r.createdClaimedAt, ctx.lang)) + '</div>' : ''))) +
+                    '</td>' +
+                    '<td>' +
+                      '<div class="cell-clamp-2" style="max-width:210px;" title="' + esc(r.lastUpdateText || '') + '">' + esc(r.lastUpdateText || (isEn ? 'Awaiting claim' : 'بانتظار الاستلام')) + '</div>' +
+                      (r.sourceCreatedAt || r.createdAt ? '<div class="cell-sub tabular-nums">' + esc(formatTimestamp(r.sourceCreatedAt || r.createdAt, ctx.lang)) + '</div>' : '') +
+                    '</td>' +
+                    '<td class="table-actions-cell">' +
+                      '<div style="display:flex;align-items:center;gap:6px;flex-wrap:nowrap;">' +
+                        (canClaimRow
+                          ? '<button type="button" class="btn btn-sm btn-charcoal res-created-claim" data-id="' + esc(r.id) + '"' + (isClaimLocked ? ' disabled aria-busy="true"' : '') + '>' + (isEn ? 'Claim' : 'استلام عندي') + '</button>'
+                          : '') +
+                        (canUnclaimRow
+                          ? '<button type="button" class="btn btn-sm btn-danger res-created-unclaim" data-id="' + esc(r.id) + '"' + (isUnclaimLocked ? ' disabled aria-busy="true"' : '') + '>' + (isEn ? 'Unclaim' : 'إلغاء الاستلام') + '</button>'
+                          : '') +
+                        '<button type="button" class="btn btn-sm btn-primary res-created-open" data-id="' + esc(r.id) + '">' + (isEn ? 'Details' : 'التفاصيل') + '</button>' +
+                      '</div>' +
+                    '</td>' +
+                  '</tr>';
+                }).join('') +
+              '</tbody>' +
+            '</table>' +
+          '</div>' +
+          (root.RGCrmCore && typeof root.RGCrmCore.renderResultsCounterHtml === 'function'
+            ? root.RGCrmCore.renderResultsCounterHtml({
+                id: 'res-created-results-counter',
+                total: Number(data.total || items.length),
+                displayedCount: items.length,
+                page: pageNow,
+                pageSize: Number(state.createdPageSize || 25),
+                isFiltered: isCreatedFiltered,
+                lang: ctx.lang,
+                entityLabelAr: 'حجز',
+                entityLabelEn: 'bookings'
+              })
+            : '') +
+          '<div class="pagination-bar">' +
+            '<span>صفحة <strong class="tabular-nums">' + pageNow + '</strong> من <strong class="tabular-nums">' + totalPagesNow + '</strong></span>' +
+            '<div class="toolbar-row" style="margin-bottom:0;">' +
+              '<button type="button" class="btn btn-sm" id="res-created-prev"' + (pageNow <= 1 ? ' disabled' : '') + '>' + (isEn ? 'Previous' : 'السابق') + '</button>' +
+              '<button type="button" class="btn btn-sm" id="res-created-next"' + (pageNow >= totalPagesNow ? ' disabled' : '') + '>' + (isEn ? 'Next' : 'التالي') + '</button>' +
+            '</div>' +
+          '</div>';
+      }
+
+      host.innerHTML = toolbarHtml + bodyHtml;
+
+      var wrap = host.querySelector('.table-wrap');
+      var tbl = host.querySelector('#res-created-table');
+      if (wrap && tbl && tbl.scrollWidth > wrap.clientWidth + 4) {
+        tbl.classList.add('has-sticky-actions');
+      }
+
+      if (activeFocusId) {
+        var reEl = host.querySelector('#' + activeFocusId);
+        if (reEl && typeof reEl.focus === 'function') {
+          try {
+            reEl.focus();
+            if (activeSelStart !== null && typeof reEl.setSelectionRange === 'function') {
+              reEl.setSelectionRange(activeSelStart, activeSelStart);
+            }
+          } catch (_e) {}
+        }
+      }
+
+      bindCreatedViewEvents(host, pageNow, totalPagesNow);
+    }
+
+    function bindCreatedViewEvents(host, pageNow, totalPagesNow) {
+      var advToggle = host.querySelector('#res-created-adv-toggle');
+      var advPanel = host.querySelector('#res-created-adv-panel');
+      if (advToggle && advPanel) {
+        advToggle.addEventListener('click', function () {
+          createdAdvOpen = !createdAdvOpen;
+          advPanel.classList.toggle('hidden', !createdAdvOpen);
+          advToggle.setAttribute('aria-expanded', String(createdAdvOpen));
+        });
+      }
+      host.querySelectorAll('.rg-created-chip-remove').forEach(function (chipBtn) {
+        chipBtn.addEventListener('click', function () {
+          var k = chipBtn.getAttribute('data-chip-key');
+          if (!k) return;
+          if (k === 'createdClaimStatus') state.createdClaimStatus = 'all';
+          else state[k] = '';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      });
+      host.querySelectorAll('[data-created-sort]').forEach(function (th) {
+        th.addEventListener('click', function () {
+          var col = th.getAttribute('data-created-sort');
+          if (!col) return;
+          if (state.createdSortBy === col) {
+            state.createdSortDir = state.createdSortDir === 'asc' ? 'desc' : 'asc';
+          } else {
+            state.createdSortBy = col;
+            state.createdSortDir = col === 'reservationNumber' || col === 'customerName' || col === 'companyName' ? 'asc' : 'desc';
+          }
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      });
+      var refreshBtn = host.querySelector('#res-created-refresh-btn');
+      if (refreshBtn) {
+        refreshBtn.addEventListener('click', function () {
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var retryBtn = host.querySelector('#res-created-retry-btn');
+      if (retryBtn) {
+        retryBtn.addEventListener('click', function () {
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var syncBtn = host.querySelector('#res-created-sync-btn');
+      if (syncBtn) {
+        syncBtn.addEventListener('click', function () {
+          runWithLock(syncBtn, 'syncCreatedReservations', async function () {
+            createdSyncing = true;
+            paintCreatedView();
+            try {
+              var sResp = await root.RGApi.callApi('syncCreatedReservations', {});
+              if (sResp && sResp.success && sResp.data) {
+                var sd = sResp.data;
+                ctx.toast(isEn
+                  ? ('CREATED synced: +' + Number(sd.insertedCount || 0) + ' new, ' + Number(sd.transferredCount || 0) + ' transferred.')
+                  : ('تم سحب تم الإنشاء: +' + Number(sd.insertedCount || 0) + ' جديد · ' + Number(sd.transferredCount || 0) + ' منقول لمتابعاتي · ' + Number(sd.closedCount || 0) + ' مغلق.'));
+                await refreshCreatedViewData({ forceRefresh: true, silentRefresh: true });
+                refreshTableRegion({ silentRefresh: true, forceRefresh: true });
+              } else {
+                ctx.toast((sResp && sResp.message) || (isEn ? 'Failed to pull CREATED bookings.' : 'تعذر سحب حجوزات تم الإنشاء.'), true);
+              }
+            } finally {
+              createdSyncing = false;
+              if (container.isConnected) paintCreatedView();
+            }
+          });
+        });
+      }
+      var searchEl = host.querySelector('#res-created-search');
+      if (searchEl) {
+        searchEl.addEventListener('input', function () {
+          state.createdSearch = searchEl.value || '';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          if (createdDebounceTimer) clearTimeout(createdDebounceTimer);
+          createdDebounceTimer = setTimeout(function () {
+            refreshCreatedViewData({ forceRefresh: true, silentRefresh: true });
+          }, 260);
+        });
+      }
+      var claimFilterEl = host.querySelector('#res-created-claim-filter');
+      if (claimFilterEl) {
+        claimFilterEl.addEventListener('change', function () {
+          state.createdClaimStatus = claimFilterEl.value || 'all';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var compEl = host.querySelector('#res-created-company');
+      if (compEl) {
+        compEl.addEventListener('change', function () {
+          state.createdCompany = compEl.value || '';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var branchEl = host.querySelector('#res-created-branch');
+      if (branchEl) {
+        branchEl.addEventListener('change', function () {
+          state.createdBranch = branchEl.value || '';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var fromEl = host.querySelector('#res-created-from');
+      if (fromEl) {
+        fromEl.addEventListener('change', function () {
+          state.createdDateFrom = fromEl.value || '';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var toEl = host.querySelector('#res-created-to');
+      if (toEl) {
+        toEl.addEventListener('change', function () {
+          state.createdDateTo = toEl.value || '';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var sortEl = host.querySelector('#res-created-sort');
+      if (sortEl) {
+        sortEl.addEventListener('change', function () {
+          var parts = String(sortEl.value || 'createdAt:desc').split(':');
+          state.createdSortBy = parts[0] || 'createdAt';
+          state.createdSortDir = parts[1] === 'asc' ? 'asc' : 'desc';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var resetBtn = host.querySelector('#res-created-reset');
+      if (resetBtn) {
+        resetBtn.addEventListener('click', function () {
+          state.createdSearch = '';
+          state.createdCompany = '';
+          state.createdBranch = '';
+          state.createdClaimStatus = 'all';
+          state.createdDateFrom = '';
+          state.createdDateTo = '';
+          state.createdSortBy = 'createdAt';
+          state.createdSortDir = 'desc';
+          state.createdPage = 1;
+          createdAdvOpen = false;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
+      var prevBtn = host.querySelector('#res-created-prev');
+      if (prevBtn) {
+        prevBtn.addEventListener('click', function () {
+          if (pageNow > 1) {
+            state.createdPage = pageNow - 1;
+            if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+            refreshCreatedViewData({ forceRefresh: true });
+          }
+        });
+      }
+      var nextBtn = host.querySelector('#res-created-next');
+      if (nextBtn) {
+        nextBtn.addEventListener('click', function () {
+          if (pageNow < totalPagesNow) {
+            state.createdPage = pageNow + 1;
+            if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+            refreshCreatedViewData({ forceRefresh: true });
+          }
+        });
+      }
+      host.querySelectorAll('.res-created-open').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var rid = btn.getAttribute('data-id');
+          if (!rid) return;
+          openReservationDrawer(rid, ctx, employees, function () {
+            refreshCreatedViewData({ forceRefresh: true, silentRefresh: true });
+          });
+        });
+      });
+      host.querySelectorAll('.rg-customer-link').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var custId = btn.getAttribute('data-cust-id') || '';
+          var resId = btn.getAttribute('data-res-id') || '';
+          var phone = btn.getAttribute('data-phone') || '';
+          if (root.RGCustomers && typeof root.RGCustomers.openCustomerProfileDrawer === 'function') {
+            root.RGCustomers.openCustomerProfileDrawer({ customerId: custId, reservationId: resId, phone: phone }, ctx);
+          }
+        });
+      });
+      host.querySelectorAll('.res-created-claim').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var rid = btn.getAttribute('data-id');
+          if (!rid) return;
+          runWithLock(btn, 'claimCreatedReservation:' + rid, async function () {
+            var resp = await root.RGApi.callApi('claimCreatedReservation', { reservationId: rid });
+            if (resp && resp.success) {
+              ctx.toast(isEn ? 'CREATED booking claimed. It remains here until Rental Gate confirms booking status.' : 'تم استلام حجز تم الإنشاء بنجاح — سيظل في القائمة حتى تأكيد الحجز من Rental Gate API.');
+              await refreshCreatedViewData({ forceRefresh: true, silentRefresh: true });
+            } else {
+              ctx.toast((resp && resp.message) || (isEn ? 'Could not claim booking.' : 'تعذر استلام الحجز.'), true);
+              await refreshCreatedViewData({ forceRefresh: true, silentRefresh: true });
+            }
+          }, { spamAction: 'claimCreatedReservation', spamSig: 'claimCreatedReservation:' + rid });
+        });
+      });
+      host.querySelectorAll('.res-created-unclaim').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var rid = btn.getAttribute('data-id');
+          if (!rid) return;
+          runWithLock(btn, 'unclaimCreatedReservation:' + rid, async function () {
+            var resp = await root.RGApi.callApi('unclaimCreatedReservation', { reservationId: rid });
+            if (resp && resp.success) {
+              ctx.toast(isEn ? 'Booking unclaimed and returned to available queue.' : 'تم إلغاء استلام الحجز وإعادته إلى قائمة المتاح للاستلام.');
+              await refreshCreatedViewData({ forceRefresh: true, silentRefresh: true });
+            } else {
+              ctx.toast((resp && resp.message) || (isEn ? 'Could not unclaim booking.' : 'تعذر إلغاء استلام الحجز.'), true);
+              await refreshCreatedViewData({ forceRefresh: true, silentRefresh: true });
+            }
+          }, { spamAction: 'unclaimCreatedReservation', spamSig: 'unclaimCreatedReservation:' + rid });
+        });
+      });
+    }
+
+    async function refreshCreatedViewData(opts) {
+      if (!canViewCreatedTab) return;
+      var o = opts || {};
+      var seq = ++createdFetchSeq;
+      createdLoading = true;
+      createdLoadError = '';
+      if (!o.silentRefresh && !createdPayload) {
+        paintCreatedView();
+      }
+      try {
+        var resp = await root.RGApi.callApi('getCreatedReservations', {
+          search: state.createdSearch || '',
+          company: state.createdCompany || '',
+          branch: state.createdBranch || '',
+          claimStatus: state.createdClaimStatus || 'all',
+          dateFrom: state.createdDateFrom || '',
+          dateTo: state.createdDateTo || '',
+          sortBy: state.createdSortBy || 'createdAt',
+          sortDir: state.createdSortDir || 'desc',
+          page: Math.max(1, Number(state.createdPage || 1)),
+          pageSize: Math.max(1, Number(state.createdPageSize || 25)),
+          forceRefresh: Boolean(o.forceRefresh),
+          silentRefresh: Boolean(o.silentRefresh),
+          abortKey: 'res:created'
+        });
+        if (seq !== createdFetchSeq || !container.isConnected) return;
+        if (resp && resp.aborted) return;
+        createdLoading = false;
+        if (resp && resp.success && resp.data) {
+          createdPayload = resp.data;
+          createdLoadError = '';
+          if (resp.data.counts && resp.data.counts.total !== undefined) {
+            syncCreatedTabBadgeCount(resp.data.counts.total);
+          } else {
+            syncCreatedTabBadgeCount(resp.data.total || 0);
+          }
+          paintCreatedView();
+        } else {
+          createdLoadError = (resp && resp.message) || (isEn ? 'Failed to load CREATED reservations.' : 'تعذر تحميل حجوزات تم الإنشاء.');
+          paintCreatedView();
+        }
+      } catch (err) {
+        if (seq !== createdFetchSeq || !container.isConnected) return;
+        createdLoading = false;
+        createdLoadError = (err && err.message) || (isEn ? 'Connection error loading CREATED reservations.' : 'تعذر الاتصال بالخادم أثناء تحميل حجوزات تم الإنشاء.');
+        paintCreatedView();
+      }
+    }
+
+    function ensureCreatedTabLoaded(opts) {
+      if (!canViewCreatedTab) return;
+      if (!createdPayload || (opts && opts.forceRefresh)) {
+        refreshCreatedViewData(opts || { forceRefresh: false });
+      } else {
+        paintCreatedView();
+      }
+    }
+
     function setViewMode(nextMode) {
       var targetMode = VALID_VIEW_MODES.indexOf(nextMode) !== -1 ? nextMode : 'all';
+      if (targetMode === 'created' && !canViewCreatedTab) targetMode = 'all';
       if (targetMode === 'today' && !canViewTodayTab) targetMode = 'all';
       if (targetMode === 'radar' && !canViewRadarTab) targetMode = 'all';
       if (targetMode === 'cancelled' && !canViewCancelledTab) targetMode = 'all';
@@ -3837,9 +4465,11 @@
       if (listModeChanged) state.page = 1;
       if (ctx.saveRouteFilters) ctx.saveRouteFilters();
       var allViewEl = document.getElementById('res-all-view');
+      var createdViewEl = document.getElementById('res-created-view');
       var todayViewEl = document.getElementById('res-today-view');
       var radarViewEl = document.getElementById('res-radar-view');
       if (allViewEl) allViewEl.classList.toggle('hidden', !isListViewMode(state.viewMode));
+      if (createdViewEl) createdViewEl.classList.toggle('hidden', state.viewMode !== 'created');
       if (todayViewEl) todayViewEl.classList.toggle('hidden', state.viewMode !== 'today');
       if (radarViewEl) radarViewEl.classList.toggle('hidden', state.viewMode !== 'radar');
       syncColsButtonVisibility();
@@ -3848,7 +4478,9 @@
         tabBtn.classList.toggle('is-active', isAct);
         tabBtn.setAttribute('aria-selected', String(isAct));
       });
-      if (state.viewMode === 'radar') {
+      if (state.viewMode === 'created') {
+        ensureCreatedTabLoaded({ forceRefresh: false });
+      } else if (state.viewMode === 'radar') {
         if (radarRawReservations === null) refreshRadarData(false);
         else paintRadarView();
       } else if (state.viewMode === 'today') {
@@ -3868,6 +4500,10 @@
         setViewMode(tabBtn.getAttribute('data-res-view'));
       });
     });
+
+    if (canViewCreatedTab && state.viewMode === 'created') {
+      ensureCreatedTabLoaded({ forceRefresh: false });
+    }
 
     if (canViewTodayTab || canViewRadarTab) {
       if (!checkHasActiveResFilters() && !initialLoadError && currentItems.length > 0 && Number(payload.total || 0) <= currentItems.length) {
@@ -3906,6 +4542,9 @@
       return Promise.all([
         tablePromise,
         refreshRadarData(false, { forceRefresh: force }),
+        (canViewCreatedTab && (state.viewMode === 'created' || createdPayload !== null))
+          ? refreshCreatedViewData({ silentRefresh: silent, forceRefresh: force })
+          : Promise.resolve(),
         (state.viewMode === 'today' && state.todayDisplayMode === 'calendar')
           ? ensureTodayCalendarLoaded({ silentRefresh: silent, forceRefresh: force })
           : Promise.resolve().then(function () { calendarRawItems = null; calendarLoadedWindow = { from: '', to: '' }; })
@@ -4297,6 +4936,61 @@
       '</div>';
     }
 
+    function buildCreatedHistoryHtml(r, createdHistoryList) {
+      var list = Array.isArray(createdHistoryList) ? createdHistoryList : [];
+      var wf = String((r && r.createdWorkflowState) || '').trim();
+      if (!wf && list.length === 0) return '';
+      var eventLabels = {
+        pulled_created: isEn ? 'Pulled as CREATED' : 'سحب من Rental Gate كـ CREATED',
+        source_created: isEn ? 'Pulled as CREATED' : 'سحب من Rental Gate كـ CREATED',
+        ingested: isEn ? 'Pulled as CREATED' : 'سحب من Rental Gate كـ CREATED',
+        claimed: isEn ? 'Claimed in Created Queue' : 'استلام الحجز من قائمة تم الإنشاء',
+        unclaimed: isEn ? 'Unclaimed in Created Queue' : 'إلغاء استلام الحجز في قائمة تم الإنشاء',
+        followup_logged: isEn ? 'Follow-up Note Logged' : 'تسجيل ملاحظة متابعة',
+        transferred_to_followups: isEn ? 'API Confirmed -> Transferred' : 'تأكيد الحجز من API ونقله لمتابعاتي',
+        api_verified_transfer: isEn ? 'API Confirmed -> Transferred' : 'تأكيد الحجز من API ونقله لمتابعاتي',
+        closed_ineligible: isEn ? 'API Closed (Rejected/Cancelled)' : 'إغلاق من المصدر (مرفوض/ملغي)',
+        api_verified_closed: isEn ? 'API Closed (Rejected/Cancelled)' : 'إغلاق من المصدر (مرفوض/ملغي)'
+      };
+      var wfLabels = {
+        created: isEn ? 'Waiting for Employee Pickup' : 'بانتظار الاستلام من قائمة تم الإنشاء',
+        claimed: isEn ? 'Claimed · Waiting Rental Gate Confirmation' : 'مستلم · بانتظار تأكيد الحجز من Rental Gate API',
+        transferred: isEn ? 'Transferred to Active Follow-Ups' : 'منقول إلى متابعاتي والحجوزات الرئيسية',
+        closed: isEn ? 'Closed by Source Status' : 'مغلق حسب حالة المصدر'
+      };
+      return '<div class="surface-card rg-created-history-card" id="drawer-created-history-card" style="padding:14px;">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">' +
+          '<h4 style="margin:0;font-size:14px;">' + (isEn ? 'CREATED Workflow Audit Trail' : 'سجل دورة حياة تم الإنشاء (CREATED)') + '</h4>' +
+          (wf ? '<span class="status-tag ' + (wf === 'transferred' ? 'status-success' : (wf === 'closed' ? 'status-danger' : 'status-info')) + '">' + esc(wfLabels[wf] || wf) + '</span>' : '') +
+        '</div>' +
+        (r && r.createdClaimedByName
+          ? '<div class="meta-inline" style="margin-bottom:8px;font-size:12.5px;">' +
+              '<span>' + (isEn ? 'Claimed by:' : 'المستلم:') + ' <strong>' + esc(r.createdClaimedByName) + '</strong></span>' +
+              (r.createdClaimedAt ? '<span>·</span><span class="mono" dir="ltr">' + esc(formatTimestamp(r.createdClaimedAt, ctx.lang)) + '</span>' : '') +
+              (r.createdTransferredAt ? '<span>·</span><span>' + (isEn ? 'Transferred:' : 'نُقل في:') + ' <span class="mono" dir="ltr">' + esc(formatTimestamp(r.createdTransferredAt, ctx.lang)) + '</span></span>' : '') +
+            '</div>'
+          : '') +
+        (list.length === 0
+          ? '<div style="font-size:12.5px;color:var(--text-muted);">' + (isEn ? 'No Created lifecycle events recorded yet.' : 'لا توجد أحداث مسجلة بعد في سجل تم الإنشاء.') + '</div>'
+          : '<div class="timeline-list">' +
+              list.map(function (ev) {
+                var lbl = eventLabels[ev.eventType] || ev.eventType || '-';
+                return '<div class="timeline-item">' +
+                  '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                    '<strong style="font-size:12.5px;">' + esc(lbl) + '</strong>' +
+                    '<span class="meta-inline mono" style="font-size:11.5px;" dir="ltr">' + esc(ev.createdAt ? formatTimestamp(ev.createdAt, ctx.lang) : '-') + '</span>' +
+                  '</div>' +
+                  (ev.notes ? '<div style="font-size:12.5px;color:var(--text-secondary);">' + esc(ev.notes) + '</div>' : '') +
+                  '<div class="meta-inline" style="font-size:11.5px;color:var(--text-muted);">' +
+                    (ev.actorName ? '<span>' + (isEn ? 'By: ' : 'بواسطة: ') + esc(ev.actorName) + '</span>' : '') +
+                    (ev.apiStatusCode ? '<span>·</span><span class="mono" dir="ltr">API: ' + esc(ev.apiStatusCode) + '</span>' : '') +
+                  '</div>' +
+                '</div>';
+              }).join('') +
+            '</div>') +
+      '</div>';
+    }
+
     var drawerLockInfo = null;
     var remoteConflictInfo = null;
     var isPaintingDrawer = false;
@@ -4483,6 +5177,14 @@
       var isRejRow = Boolean(core.isRejectedStatus ? core.isRejectedStatus(r) : (core.classifyReservationLifecycle && core.classifyReservationLifecycle(r) === 'rejected'));
       var isCanRow = Boolean(core.isCancelledStatus ? core.isCancelledStatus(r) : (core.classifyReservationLifecycle && core.classifyReservationLifecycle(r) === 'cancelled'));
       var isResInactiveNow = Boolean(isRejRow || isCanRow);
+      var isCreatedPendingNow = Boolean(core.isCreatedWorkflowPending && core.isCreatedWorkflowPending(r));
+      var isPrivilegedDrawer = Boolean(user && (user.role === 'developer' || user.role === 'general_manager' || user.role === 'supervisor'));
+      var canUnclaimCreatedDrawer = Boolean(
+        isCreatedPendingNow &&
+        r.createdClaimedById &&
+        (r.createdClaimedById === user.id || isPrivilegedDrawer) &&
+        (!core.canUserPerform || core.canUserPerform(user, 'unclaim_reservation'))
+      );
       var lifecycleKindNow = isRejRow ? 'rejected' : (isCanRow ? 'cancelled' : 'active');
 
       modalRoot.innerHTML =
@@ -4596,40 +5298,29 @@
                     (isEn ? 'No Answer' : 'لم يرد') + ' <span class="rg-attempt-badge tabular-nums" id="drawer-no-answer-count">' + noAnswerCount + '</span>' +
                   '</button>' +
                   (canClaimDrawerBtn
-                    ? (isClaimedByMe
-                      ? '<button type="button" class="btn btn-sm btn-danger" id="drawer-unclaim-btn"' + ((root.RGApp && root.RGApp.isActionLocked && (root.RGApp.isActionLocked('claimReservation:' + r.id) || root.RGApp.isActionLocked('unclaimReservation:' + r.id))) ? ' disabled aria-busy="true"' : '') + '>إلغاء الاستلام من عندي</button>'
-                      : '<button type="button" class="btn btn-sm btn-primary" id="drawer-claim-btn"' + ((root.RGApp && root.RGApp.isActionLocked && (root.RGApp.isActionLocked('claimReservation:' + r.id) || root.RGApp.isActionLocked('unclaimReservation:' + r.id))) ? ' disabled aria-busy="true"' : '') + '>استلام الحجز عندي</button>')
+                    ? (isCreatedPendingNow
+                        ? (!r.createdClaimedById
+                            ? '<button type="button" class="btn btn-sm btn-primary" id="drawer-claim-btn"' + ((root.RGApp && root.RGApp.isActionLocked && root.RGApp.isActionLocked('claimReservation:' + r.id)) ? ' disabled aria-busy="true"' : '') + '>استلام الحجز عندي</button>'
+                            : ('<span class="status-tag ' + (r.createdClaimedById === user.id ? 'status-success' : 'status-neutral') + '">' + (r.createdClaimedById === user.id ? 'مستلم بواسطتك · بانتظار تأكيد API' : ('مستلم: ' + esc(r.createdClaimedByName || r.createdClaimedById))) + '</span>' +
+                               (canUnclaimCreatedDrawer
+                                 ? '<button type="button" class="btn btn-sm btn-danger" id="drawer-unclaim-btn"' + ((root.RGApp && root.RGApp.isActionLocked && (root.RGApp.isActionLocked('claimReservation:' + r.id) || root.RGApp.isActionLocked('unclaimReservation:' + r.id))) ? ' disabled aria-busy="true"' : '') + '>' + (r.createdClaimedById === user.id ? 'إلغاء الاستلام من عندي' : 'إلغاء الاستلام') + '</button>'
+                                 : '')))
+                        : (isClaimedByMe
+                          ? '<button type="button" class="btn btn-sm btn-danger" id="drawer-unclaim-btn"' + ((root.RGApp && root.RGApp.isActionLocked && (root.RGApp.isActionLocked('claimReservation:' + r.id) || root.RGApp.isActionLocked('unclaimReservation:' + r.id))) ? ' disabled aria-busy="true"' : '') + '>إلغاء الاستلام من عندي</button>'
+                          : '<button type="button" class="btn btn-sm btn-primary" id="drawer-claim-btn"' + ((root.RGApp && root.RGApp.isActionLocked && (root.RGApp.isActionLocked('claimReservation:' + r.id) || root.RGApp.isActionLocked('unclaimReservation:' + r.id))) ? ' disabled aria-busy="true"' : '') + '>استلام الحجز عندي</button>'))
                     : '') +
                 '</div>' +
               '</div>' +
               '<div class="quick-status-bar grid grid-cols-1 sm:grid-cols-[180px_minmax(0,1fr)_auto] gap-2 items-center">' +
-                '<select class="select" id="drawer-quick-status" aria-label="تحديث الحالة السريع"' + (isResInactiveNow ? ' disabled' : '') + '>' +
+                '<select class="select" id="drawer-quick-status" aria-label="تحديث الحالة السريع"' + ((isResInactiveNow || isCreatedPendingNow) ? ' disabled' : '') + '>' +
                   (core.getWorkflowStatusOptions ? core.getWorkflowStatusOptions(r.internalStatus) : (core.MANUAL_WORKFLOW_STATUS_OPTIONS || core.FOLLOWUP_STATUSES)).map(function (s) {
                     return '<option value="' + esc(s) + '"' + (r.internalStatus === s ? ' selected' : '') + '>' + esc(s) + '</option>';
                   }).join('') +
                 '</select>' +
-                '<input class="input" id="drawer-quick-note" placeholder="' + (isResInactiveNow ? 'الحجز مرفوض أو ملغي من الموقع — الحالة محمية من التعديل اليدوي' : 'ملاحظة سريعة اختيارية عند تغيير الحالة...') + '"' + (isResInactiveNow ? ' disabled' : '') + '>' +
-                '<button type="button" class="btn btn-charcoal" id="drawer-quick-status-btn"' + (isResInactiveNow ? ' disabled' : '') + '>تحديث الحالة الآن</button>' +
+                '<input class="input" id="drawer-quick-note" placeholder="' + (isCreatedPendingNow ? 'حجز تم الإنشاء (CREATED) — يتم تحويل الحالة تلقائياً عند التأكيد من Rental Gate API' : (isResInactiveNow ? 'الحجز مرفوض أو ملغي من الموقع — الحالة محمية من التعديل اليدوي' : 'ملاحظة سريعة اختيارية عند تغيير الحالة...')) + '"' + ((isResInactiveNow || isCreatedPendingNow) ? ' disabled' : '') + '>' +
+                '<button type="button" class="btn btn-charcoal" id="drawer-quick-status-btn"' + ((isResInactiveNow || isCreatedPendingNow) ? ' disabled' : '') + '>تحديث الحالة الآن</button>' +
               '</div>' +
             '</div>' +
-
-            (function () {
-              var stStr = String(r.internalStatus || r.originalStatusAr || '').trim();
-              var isNew = stStr === 'جديد' || /new|pending/i.test(stStr);
-              var isDoneEnd = /منتهي|مكتمل|مغلق|تم الإرجاع|returned|completed|closed/i.test(stStr);
-              var isExtended = extCount > 0 || /تمديد|ممدد|extended/i.test(stStr);
-              var isActiveDrive = !isResInactiveNow && !isNew && !isDoneEnd;
-              var s1 = 'is-done';
-              var s2 = isRejRow ? 'is-danger' : (isCanRow ? 'is-warn' : (isNew ? 'is-current' : 'is-done'));
-              var s3 = isRejRow ? 'is-danger' : (isCanRow ? 'is-warn' : (isDoneEnd ? 'is-done' : (isActiveDrive ? 'is-current' : '')));
-              var s4 = isRejRow ? 'is-danger' : (isCanRow ? 'is-warn' : (isDoneEnd ? 'is-done' : ''));
-              return '<div class="rg-res-timeline" aria-label="' + (isEn ? 'Booking Lifecycle Timeline' : 'مسار حالة الحجز') + '">' +
-                '<div class="rg-res-step ' + s1 + '"><span class="rg-res-step-num">1</span><span>' + (isEn ? 'Created' : 'إنشاء الحجز') + '</span></div>' +
-                '<div class="rg-res-step ' + s2 + '"><span class="rg-res-step-num">2</span><span>' + (isEn ? 'Confirmed / Follow-up' : 'التأكيد والمتابعة') + '</span></div>' +
-                '<div class="rg-res-step ' + s3 + '"><span class="rg-res-step-num">3</span><span>' + (isExtended ? (isEn ? 'Active · Extended' : 'ساري · ممدد') : (isEn ? 'Active Rental' : 'تسليم وتشغيل')) + '</span></div>' +
-                '<div class="rg-res-step ' + s4 + '"><span class="rg-res-step-num">4</span><span>' + (isRejRow ? (isEn ? 'Rejected' : 'مرفوض') : (isCanRow ? (isEn ? 'Cancelled' : 'ملغي') : (isEn ? 'Returned & Closed' : 'الإرجاع والإغلاق'))) + '</span></div>' +
-              '</div>';
-            }()) +
 
             '<div class="detail-summary-grid">' +
               '<div class="detail-kv"><span class="detail-k">الشركة / فرع الاستلام</span><span class="detail-v">' + esc(r.companyName) + ' — ' + esc(r.branchName) +
@@ -4690,6 +5381,7 @@
             '</div>' +
 
             buildStatusStagesHtml(r) +
+            buildCreatedHistoryHtml(r, d.createdHistory) +
 
             // Collaborator Chips + Individual Removal (Supervisor/GM) + Self Unclaim reminder
             '<div class="surface-card rg-ui-drawer-collab" style="padding:14px;">' +
@@ -4705,7 +5397,7 @@
                       var isSelf = empId === user.id;
                       return '<span class="collab-chip">' +
                         '<span>' + esc(empName) + (isSelf ? (isEn ? ' (You)' : ' (أنت)') : '') + '</span>' +
-                        (canAssign
+                        (canAssign && !isCreatedPendingNow
                           ? '<button type="button" class="collab-chip-remove drawer-remove-emp" data-emp-id="' + esc(empId) + '" data-emp-name="' + esc(empName) + '" title="' + (isEn ? 'Remove ' : 'إزالة إسناد ') + esc(empName) + '" aria-label="' + (isEn ? 'Remove ' : 'إزالة إسناد ') + esc(empName) + '">✕</button>'
                           : '') +
                       '</span>';
@@ -4730,7 +5422,7 @@
               '<div class="chart-card"><h4 class="chart-card-title">أداء الموظفين ونشاط الحجز</h4><div class="chart-canvas-wrap" style="height:190px;"><canvas id="res-drawer-chart-activity"></canvas></div></div>' +
             '</div>' +
 
-            (canAssign ? (
+            (canAssign && !isCreatedPendingNow ? (
               '<div class="surface-card rg-ui-drawer-collab" style="padding:14px;">' +
                 '<h4 style="margin:0 0 10px;font-size:14px;">إدارة الإسناد من المشرف / المدير (تحديد متعدد)</h4>' +
                 '<div class="checkbox-grid">' +
@@ -4744,10 +5436,10 @@
             ) : '') +
 
             '<form class="surface-card" id="drawer-fu-form" style="padding:14px;display:flex;flex-direction:column;gap:10px;">' +
-              '<h4 style="margin:0;font-size:14px;">إضافة متابعة جديدة (متاحة دون انتظار الإسناد)</h4>' +
+              '<h4 style="margin:0;font-size:14px;">' + (isCreatedPendingNow ? 'تسجيل ملاحظة متابعة (قائمة تم الإنشاء — التحويل عبر Rental Gate API فقط)' : 'إضافة متابعة جديدة (متاحة دون انتظار الإسناد)') + '</h4>' +
               '<div class="form-grid-2">' +
                 '<div class="form-group"><label class="form-label" for="fu-status">حالة المتابعة</label>' +
-                  '<select class="select" id="fu-status"' + (isResInactiveNow ? ' disabled' : '') + '>' +
+                  '<select class="select" id="fu-status"' + ((isResInactiveNow || isCreatedPendingNow) ? ' disabled' : '') + '>' +
                     (root.RGCrmCore.getWorkflowStatusOptions ? root.RGCrmCore.getWorkflowStatusOptions(r.internalStatus) : (root.RGCrmCore.MANUAL_WORKFLOW_STATUS_OPTIONS || root.RGCrmCore.FOLLOWUP_STATUSES)).map(function (s) {
                       return '<option value="' + esc(s) + '"' + (r.internalStatus === s ? ' selected' : '') + '>' + esc(s) + '</option>';
                     }).join('') +
@@ -4844,6 +5536,20 @@
               actVal = notesVal;
             }
             if (actVal) {
+              if (isCreatedPendingNow) {
+                var saveCrFuResp = await root.RGApi.callApi('updateCreatedReservationFollowUp', {
+                  reservationId: r.id,
+                  action: actVal,
+                  notes: notesVal
+                });
+                if (!saveCrFuResp || !saveCrFuResp.success) {
+                  ctx.toast((saveCrFuResp && saveCrFuResp.message) || 'تعذر حفظ المتابعة.', true);
+                  return false;
+                }
+                notifyParentUpdated();
+                ctx.toast('تم تسجيل متابعة حجز تم الإنشاء بنجاح.');
+                return true;
+              }
               var fuStatusVal = (document.getElementById('fu-status') && document.getElementById('fu-status').value) || r.internalStatus;
               if (root.RGApi.applyOptimisticMutation) {
                 root.RGApi.applyOptimisticMutation('addFollowUp', {
@@ -4868,7 +5574,7 @@
               ctx.toast('تم حفظ المتابعة بنجاح.');
               return true;
             }
-            if (qVal) {
+            if (qVal && !isCreatedPendingNow) {
               var qsVal = (document.getElementById('drawer-quick-status') && document.getElementById('drawer-quick-status').value) || r.internalStatus;
               if (root.RGApi.applyOptimisticMutation) {
                 root.RGApi.applyOptimisticMutation('quickUpdateReservationStatus', {
@@ -4998,6 +5704,22 @@
       if (claimBtn) {
         claimBtn.addEventListener('click', function () {
           runWithLock(claimBtn, 'claimReservation:' + r.id, function () {
+            if (isCreatedPendingNow) {
+              return root.RGApi.callApi('claimCreatedReservation', { reservationId: r.id, _spamChecked: true }).then(function (resp) {
+                if (resp && resp.success) {
+                  ctx.toast('تم استلام الحجز في قائمة تم الإنشاء بنجاح.');
+                  notifyParentUpdated(resp.data && resp.data.reservation);
+                  reopenSelf(null);
+                  ctx.refreshNotifications();
+                } else {
+                  ctx.toast((resp && resp.message) || 'تعذر استلام الحجز.', true);
+                  reopenSelf(null);
+                }
+              }).catch(function () {
+                ctx.toast('تعذر الاتصال بالخادم.', true);
+                reopenSelf(null);
+              });
+            }
             var claimed = root.RGCrmCore.claimReservationRecord(r, user);
             d.reservation = Object.assign({}, r, {
               assignedEmployeeIds: claimed.assignedEmployeeIds,
@@ -5037,6 +5759,22 @@
       if (unclaimBtn) {
         unclaimBtn.addEventListener('click', function () {
           runWithLock(unclaimBtn, 'unclaimReservation:' + r.id, function () {
+            if (isCreatedPendingNow) {
+              return root.RGApi.callApi('unclaimCreatedReservation', { reservationId: r.id, _spamChecked: true }).then(function (resp) {
+                if (resp && resp.success) {
+                  ctx.toast('تم إلغاء استلام الحجز في قائمة تم الإنشاء.');
+                  notifyParentUpdated(resp.data && resp.data.reservation);
+                  reopenSelf(null);
+                  ctx.refreshNotifications();
+                } else {
+                  ctx.toast((resp && resp.message) || 'تعذر إلغاء الاستلام.', true);
+                  reopenSelf(null);
+                }
+              }).catch(function () {
+                ctx.toast('تعذر الاتصال بالخادم.', true);
+                reopenSelf(null);
+              });
+            }
             var unclaimed = root.RGCrmCore.unclaimReservationRecord(r, user.id);
             d.reservation = Object.assign({}, r, {
               assignedEmployeeIds: unclaimed.assignedEmployeeIds,
@@ -5274,8 +6012,8 @@
         ev.preventDefault();
         var errEl = document.getElementById('fu-form-error');
         errEl.classList.add('hidden');
-        var fuStatus = isResInactiveNow ? r.internalStatus : document.getElementById('fu-status').value;
-        if (!isResInactiveNow && root.RGCrmCore && root.RGCrmCore.isManualBlockedWorkflowStatus && root.RGCrmCore.isManualBlockedWorkflowStatus(fuStatus)) {
+        var fuStatus = (isResInactiveNow || isCreatedPendingNow) ? r.internalStatus : document.getElementById('fu-status').value;
+        if (!isResInactiveNow && !isCreatedPendingNow && root.RGCrmCore && root.RGCrmCore.isManualBlockedWorkflowStatus && root.RGCrmCore.isManualBlockedWorkflowStatus(fuStatus)) {
           errEl.textContent = 'الحالات المرفوضة والملغاة تتم مزامنتها من الموقع فقط ولا يمكن اختيارها يدوياً.';
           errEl.classList.remove('hidden');
           return;
@@ -5289,6 +6027,27 @@
         }
         var fuSubmitBtn = document.getElementById('fu-submit-btn');
         runWithLock(fuSubmitBtn, 'addFollowUp:' + r.id, function () {
+          if (isCreatedPendingNow) {
+            return root.RGApi.callApi('updateCreatedReservationFollowUp', {
+              reservationId: r.id,
+              action: fuAction,
+              notes: fuNotes,
+              _spamChecked: true
+            }).then(function (resp) {
+              if (resp && resp.success) {
+                ctx.toast('تم تسجيل ملاحظة متابعة تم الإنشاء بنجاح.');
+                notifyParentUpdated(resp.data && resp.data.reservation);
+                reopenSelf(null);
+                ctx.refreshNotifications();
+              } else {
+                ctx.toast((resp && resp.message) || 'تعذر حفظ المتابعة.', true);
+                reopenSelf(null);
+              }
+            }).catch(function () {
+              ctx.toast('تعذر الاتصال بالخادم أثناء حفظ المتابعة.', true);
+              reopenSelf(null);
+            });
+          }
           var now = new Date();
           var nowIso = now.toISOString();
           var optFu = {
