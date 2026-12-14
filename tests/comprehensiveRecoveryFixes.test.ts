@@ -22,15 +22,24 @@ import {
   type QueryResult
 } from '../backend/db';
 import { hashToken, requireAuth, type AuthSession } from '../backend/auth';
-import { logBackendError, reopenErrorCenterEntry } from '../backend/logger';
+import { classifyErrorDetails, logBackendError, reopenErrorCenterEntry } from '../backend/logger';
 import {
   claimReservation,
   logActivity,
   moveFollowUpCard,
-  quickUpdateReservationStatus
+  quickUpdateReservationStatus,
+  saveApiToken
 } from '../backend/queries';
 import { normalizeMode } from '../backend/coreBinding';
-import { resolveServerConfig } from '../backend/serverConfig';
+import {
+  encryptServerSecret,
+  getRgTokenDiagnostics,
+  inspectJwtExpiryInfo,
+  resolveServerConfig
+} from '../backend/serverConfig';
+import { testRgApiConnectionSafe } from '../backend/rgApiClient';
+import { pullFromRentalGateDirect } from '../backend/syncService';
+import { dispatchCrmRequest } from '../backend/router';
 import {
   EXPECTED_MIGRATION_IDS,
   EXPECTED_ROW_VERSION_TABLES,
@@ -581,4 +590,180 @@ test('Sync Health detects expired primary/outbox worker leases and /api/sync sup
     else process.env.DATABASE_URL = prevDbUrl;
   }
   void ensureSyncApiSecret;
+});
+
+function makeSignedTestJwt(payloadObj: Record<string, any>): string {
+  const h = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const p = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+  return `${h}.${p}.test_sig_123456`;
+}
+
+test('RG expired JWT detection, DB token override over expired env RG_TOKEN, clean errorCode classification, and router pullReservations log deduplication', async () => {
+  const pastExp = Math.floor(Date.now() / 1000) - 3600;
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const expiredJwt = makeSignedTestJwt({ sub: 'rg', exp: pastExp });
+  const freshJwt = makeSignedTestJwt({ sub: 'rg', exp: futureExp });
+  const noExpJwt = makeSignedTestJwt({ sub: 'rg' });
+
+  assert.equal(inspectJwtExpiryInfo(expiredJwt).expired, true);
+  assert.equal(inspectJwtExpiryInfo(freshJwt).expired, false);
+  assert.equal(inspectJwtExpiryInfo(noExpJwt).expired, false);
+  assert.equal(inspectJwtExpiryInfo('opaque_token_string_12345').expired, false);
+
+  // ClassifyErrorDetails must keep RG_API_UNAUTHORIZED_401 even with [endpoint] tag
+  const classified = classifyErrorDetails(
+    'router',
+    'pullReservations',
+    'RG_API_UNAUTHORIZED_401 [reservation-extends/filter]: توكن Rental Gate غير مصرح به أو منتهي الصلاحية (401)'
+  );
+  assert.equal(classified.errorCode, 'RG_API_UNAUTHORIZED_401');
+
+  const prevEnvRg = process.env.RG_TOKEN;
+  try {
+    // When env RG_TOKEN is expired and DB has a valid non-expired rg_token_enc, DB must override env
+    process.env.RG_TOKEN = expiredJwt;
+    const encryptedFresh = encryptServerSecret(freshJwt);
+    const dbOnlySettingsExec: DbExecutor = {
+      async query<T extends QueryResultRow = any>(sql: string): Promise<QueryResult<T>> {
+        if (/FROM settings/i.test(sql)) {
+          return makeResult([{ key: 'rg_token_enc', value: encryptedFresh }] as unknown as T[], 1);
+        }
+        return makeResult([] as unknown as T[], 0);
+      },
+      async withTransaction<T>(fn: (c: DbClient) => Promise<T>): Promise<T> {
+        return fn({ query: (s, p) => dbOnlySettingsExec.query(s, p) });
+      }
+    };
+
+    const resolved = await resolveServerConfig(dbOnlySettingsExec);
+    assert.equal(resolved.rgToken, freshJwt, 'Valid DB rg_token_enc must override expired env RG_TOKEN');
+    const diag = await getRgTokenDiagnostics(dbOnlySettingsExec);
+    assert.equal(diag.source, 'db_encrypted');
+    assert.equal(diag.expired, false);
+
+    // saveApiToken rejects already-expired JWTs upfront
+    await assert.rejects(
+      () => saveApiToken(dbOnlySettingsExec, makeDevSession(), { token: expiredJwt }),
+      /VALIDATION_ERROR/
+    );
+
+    // When only expired JWT exists, testRgApiConnectionSafe fails fast without hitting network
+    const expiredOnlyExec: DbExecutor = {
+      async query<T extends QueryResultRow = any>(): Promise<QueryResult<T>> {
+        return makeResult([] as unknown as T[], 0);
+      },
+      async withTransaction<T>(fn: (c: DbClient) => Promise<T>): Promise<T> {
+        return fn({ query: (s, p) => expiredOnlyExec.query(s, p) });
+      }
+    };
+    let externalFetchCount = 0;
+    const countingFetch = (async () => {
+      externalFetchCount++;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const connTest = await testRgApiConnectionSafe(expiredOnlyExec, { fetchFn: countingFetch });
+    assert.equal(connTest.authValid, false);
+    assert.equal(connTest.statusCode, 401);
+    assert.equal(externalFetchCount, 0, 'Expired JWT must short-circuit testRgApiConnectionSafe with 0 HTTP calls');
+
+    // Router pullReservations returns clean RG_API_UNAUTHORIZED_401 without logging duplicate ROUTER_PULLRESERVATIONS critical error
+    const errorLogContexts: Array<{ context: string; action: string; message: string }> = [];
+    const checkpoints = new Map<string, any>();
+    const devSessionToken = 'sess_tok_dev_123456';
+    const routerExec: DbExecutor = {
+      async query<T extends QueryResultRow = any>(sql: string, params: any[] = []): Promise<QueryResult<T>> {
+        const clean = sql.trim();
+        if (/SELECT id FROM schema_migrations/i.test(clean)) {
+          return makeResult(EXPECTED_MIGRATION_IDS.map((id) => ({ id })) as unknown as T[]);
+        }
+        if (/SELECT COUNT\(\*\).*FROM employees/i.test(clean)) {
+          return makeResult([{ count: '1', c: '1' }] as unknown as T[], 1);
+        }
+        if (/FROM sessions s/i.test(clean) && /JOIN employees e/i.test(clean)) {
+          return makeResult([{
+            token_hash: hashToken(devSessionToken),
+            employee_id: 'EMP_DEV_RECOVERY',
+            username: 'dev_recovery',
+            role: 'developer',
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            is_revoked: false,
+            last_seen_at: new Date().toISOString(),
+            emp_id: 'EMP_DEV_RECOVERY',
+            name: 'Dev Recovery',
+            emp_username: 'dev_recovery',
+            phone: '',
+            email: '',
+            job_title: 'Developer',
+            emp_role: 'developer',
+            permissions: '[]',
+            ui_overrides: '{}',
+            emp_status: 'active',
+            last_activity: new Date().toISOString(),
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          }] as unknown as T[], 1);
+        }
+        if (/FROM sync_checkpoints/i.test(clean) && /SELECT/i.test(clean)) {
+          const ck = checkpoints.get('rental_gate_direct');
+          return makeResult((ck ? [ck] : []) as unknown as T[], ck ? 1 : 0);
+        }
+        if (/INSERT INTO sync_checkpoints/i.test(clean)) {
+          checkpoints.set('rental_gate_direct', {
+            source: 'rental_gate_direct',
+            last_status: 'auth_error',
+            last_error: params[2],
+            meta: params[3]
+          });
+          return makeResult([] as unknown as T[], 1);
+        }
+        if (/INSERT INTO error_logs/i.test(clean)) {
+          errorLogContexts.push({
+            context: String(params[1] || ''),
+            action: String(params[2] || ''),
+            message: String(params[3] || '')
+          });
+          return makeResult([] as unknown as T[], 1);
+        }
+        if (/INSERT INTO sync_locks/i.test(clean) || /UPDATE sync_locks/i.test(clean)) {
+          return makeResult([{ owner: 'lock' }] as unknown as T[], 1);
+        }
+        return makeResult([] as unknown as T[], 0);
+      },
+      async withTransaction<T>(fn: (c: DbClient) => Promise<T>): Promise<T> {
+        return fn({ query: (s, p) => routerExec.query(s, p) });
+      }
+    };
+
+    const res1 = await dispatchCrmRequest(routerExec, {
+      action: 'pullReservations',
+      token: devSessionToken,
+      payload: {}
+    });
+    assert.equal(res1.success, false);
+    assert.equal(res1.error, 'RG_API_UNAUTHORIZED_401');
+    assert.equal(
+      errorLogContexts.some((e) => e.context === 'router'),
+      false,
+      'router must NOT duplicate critical ROUTER_PULLRESERVATIONS logs for RG_API_UNAUTHORIZED_401'
+    );
+    const logsAfterFirst = errorLogContexts.length;
+
+    const res2 = await dispatchCrmRequest(routerExec, {
+      action: 'pullReservations',
+      token: devSessionToken,
+      payload: { clientRequestId: 'REQ_PULL_2', preset: 'all' }
+    });
+    assert.equal(res2.success, false);
+    assert.equal(res2.error, 'RG_API_UNAUTHORIZED_401');
+    assert.equal(
+      errorLogContexts.length,
+      logsAfterFirst,
+      'Repeated manual pullReservations clicks with the same expired token must NOT spam error_logs'
+    );
+    void pullFromRentalGateDirect;
+  } finally {
+    if (prevEnvRg === undefined) delete process.env.RG_TOKEN;
+    else process.env.RG_TOKEN = prevEnvRg;
+  }
 });

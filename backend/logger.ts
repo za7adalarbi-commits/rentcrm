@@ -72,8 +72,10 @@ export function classifyErrorDetails(
   const msg = String(message || '').trim();
   const lower = `${ctx} ${act} ${msg}`.toLowerCase();
 
-  let errorCode = msg.includes(':') ? msg.split(':')[0].trim().slice(0, 64) : '';
-  if (!errorCode || /\s/.test(errorCode)) {
+  const colonPrefix = msg.includes(':') ? msg.split(':')[0].trim() : '';
+  const candidateCode = colonPrefix.split(/\s+/)[0]?.trim().slice(0, 64) || '';
+  let errorCode = /^[A-Za-z0-9_.-]{2,64}$/.test(candidateCode) ? candidateCode : '';
+  if (!errorCode) {
     errorCode = meta?.pgCode ? `PG_${meta.pgCode}` : `${ctx.toUpperCase()}_${act.toUpperCase()}`.slice(0, 48);
   }
 

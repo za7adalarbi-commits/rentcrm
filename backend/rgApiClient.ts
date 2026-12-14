@@ -7,10 +7,14 @@ import {
 import { recordApiRequestMetric, sanitizeEndpointForMonitor } from './requestMonitor.js';
 import {
   getRgTokenDiagnostics,
+  inspectJwtExpiryInfo,
   normalizeBearerToken,
   resolveServerConfig,
+  type JwtExpiryInfo,
   type RgTokenDiagnostics
 } from './serverConfig.js';
+
+export { inspectJwtExpiryInfo, type JwtExpiryInfo };
 
 export interface RgTokenValidationResult {
   valid: boolean;
@@ -420,6 +424,28 @@ export async function testRgApiConnectionSafe(
             ? 'الربط يعمل عبر Google Apps Script المضبوط على الخادم (متغير RG_TOKEN غير مضبوط محلياً).'
             : 'متغير RG_TOKEN غير مضبوط في إعدادات بيئة الخادم (.env / Vercel).'
           : tokenCheck.message
+    };
+  }
+
+  const expInfo = inspectJwtExpiryInfo(tokenCheck.token);
+  if (expInfo.expired) {
+    return {
+      connected: false,
+      authValid: false,
+      statusCode: 401,
+      hasToken: true,
+      baseUrl,
+      tokenDiagnostics: {
+        ...diag,
+        looksLikeJwt: tokenCheck.looksLikeJwt,
+        reasonCode: 'TOKEN_EXPIRED',
+        expired: true,
+        expiresAt: expInfo.expiresAt
+      },
+      endpoints: [],
+      sampleCount: 0,
+      totalElements: 0,
+      message: `RG_API_UNAUTHORIZED_401: توكن Rental Gate منتهي الصلاحية (${expInfo.expiresAt || 'JWT expired'}) — يرجى تحديث RG_TOKEN من الإعدادات.`
     };
   }
 

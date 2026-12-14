@@ -89,7 +89,8 @@ export const EXPECTED_MIGRATION_IDS = [
   '2026_11_29_014_sync_observability_and_control',
   '2026_11_29_015_performance_composite_indexes',
   '2026_12_09_016_kanban_categories_error_center_and_request_monitor',
-  '2026_12_11_017_row_version_delta_sync_and_checkpoints_integrity'
+  '2026_12_11_017_row_version_delta_sync_and_checkpoints_integrity',
+  '2026_12_14_018_created_reservations_workflow'
 ];
 
 export const EXPECTED_ROW_VERSION_TABLES = [
@@ -110,6 +111,13 @@ export const CRITICAL_CODE_COLUMNS: Array<{ table: string; column: string; expec
   { table: 'settings', column: 'row_version', expectedType: 'integer' },
   { table: 'reservations', column: 'row_version', expectedType: 'integer' },
   { table: 'reservations', column: 'source_updated_at', expectedType: 'timestamp with time zone' },
+  { table: 'reservations', column: 'created_workflow_state', expectedType: 'text' },
+  { table: 'reservations', column: 'created_claimed_by_id', expectedType: 'text' },
+  { table: 'reservations', column: 'created_claimed_by_name', expectedType: 'text' },
+  { table: 'reservations', column: 'created_claimed_at', expectedType: 'timestamp with time zone' },
+  { table: 'reservations', column: 'created_transferred_at', expectedType: 'timestamp with time zone' },
+  { table: 'reservations', column: 'created_source_status', expectedType: 'text' },
+  { table: 'reservations', column: 'created_last_checked_at', expectedType: 'timestamp with time zone' },
   { table: 'follow_ups', column: 'row_version', expectedType: 'integer' },
   { table: 'problems', column: 'row_version', expectedType: 'integer' },
   { table: 'issues', column: 'row_version', expectedType: 'integer' },
@@ -134,7 +142,8 @@ export const CRITICAL_CODE_COLUMNS: Array<{ table: string; column: string; expec
 export const TABLE_CODE_REFERENCES: Record<string, string[]> = {
   users: ['backend/auth.ts', 'backend/queries.ts'],
   employees: ['backend/auth.ts', 'backend/queries.ts', 'backend/syncService.ts'],
-  reservations: ['backend/queries.ts', 'backend/syncService.ts', 'backend/dataIntegrity.ts', 'backend/integrityService.ts'],
+  reservations: ['backend/queries.ts', 'backend/syncService.ts', 'backend/createdWorkflow.ts', 'backend/dataIntegrity.ts', 'backend/integrityService.ts'],
+  created_reservation_history: ['backend/queries.ts', 'backend/syncService.ts', 'backend/createdWorkflow.ts'],
   extensions: ['backend/queries.ts', 'backend/syncService.ts', 'backend/dataIntegrity.ts'],
   assignments: ['backend/queries.ts'],
   follow_ups: ['backend/queries.ts', 'backend/syncService.ts'],

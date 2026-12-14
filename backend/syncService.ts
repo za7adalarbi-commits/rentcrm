@@ -41,11 +41,19 @@ import { isAllowedGasRedirectHost, normalizeAndValidateGasTarget } from './gasPr
 import {
   buildRentalGateEndpointUrl,
   getGasAuthFlowDiagnostics,
+  inspectJwtExpiryInfo,
   normalizeRgApiBaseUrl,
   resolveServerConfig,
   type GasAuthFlowDiagnostics
 } from './serverConfig.js';
 import { upsertCustomersFromReservationsTx } from './customerHelpers.js';
+import {
+  applyCreatedTransitionTx,
+  classifyCreatedApiTransition,
+  pullCreatedReservationsAndReconcile,
+  type CreatedWorkflowState,
+  type PullCreatedReservationsResult
+} from './createdWorkflow.js';
 
 export { buildRgHttpError };
 
@@ -230,6 +238,7 @@ export interface SyncIngestResult {
   batchNumber?: number;
   skippedCount?: number;
   resumedFromPage?: number;
+  createdSyncSummary?: PullCreatedReservationsResult | null;
 }
 
 function str(v: unknown, fallback = ''): string {
@@ -369,7 +378,14 @@ export function mapReservationRowToClient(row: any, includeRaw = false): Record<
       : ((row.sourceOrder !== null && row.sourceOrder !== undefined && Number(row.sourceOrder) > 0)
           ? Math.floor(Number(row.sourceOrder))
           : null),
-    statusHistory: crmCore.normalizeStatusHistory(row.status_history ?? row.statusHistory ?? [])
+    statusHistory: crmCore.normalizeStatusHistory(row.status_history ?? row.statusHistory ?? []),
+    createdWorkflowState: str(row.created_workflow_state ?? row.createdWorkflowState),
+    createdClaimedById: str(row.created_claimed_by_id ?? row.createdClaimedById),
+    createdClaimedByName: str(row.created_claimed_by_name ?? row.createdClaimedByName),
+    createdClaimedAt: row.created_claimed_at instanceof Date ? row.created_claimed_at.toISOString() : str(row.created_claimed_at ?? row.createdClaimedAt),
+    createdTransferredAt: row.created_transferred_at instanceof Date ? row.created_transferred_at.toISOString() : str(row.created_transferred_at ?? row.createdTransferredAt),
+    createdSourceStatus: str(row.created_source_status ?? row.createdSourceStatus),
+    createdLastCheckedAt: row.created_last_checked_at instanceof Date ? row.created_last_checked_at.toISOString() : str(row.created_last_checked_at ?? row.createdLastCheckedAt)
   };
   if (includeRaw) {
     obj.rawJson = str(row.raw_json ?? row.rawJson);
@@ -1589,6 +1605,27 @@ export async function ingestIncrementalSyncBatch(
           source: sourceName,
           overwriteProfileFields: false
         });
+        for (const r of persistedResList) {
+          const prev = existingById.get(r.id) || existingByNumber.get(r.reservationNumber) || (r.sourceReservationId ? existingBySourceId.get(r.sourceReservationId) : undefined);
+          const prevWf = str(prev?.createdWorkflowState) as CreatedWorkflowState;
+          if (prevWf === 'created' || prevWf === 'claimed') {
+            const decision = classifyCreatedApiTransition(r, prevWf, true);
+            if (decision.action !== 'noop') {
+              await runWithSavepoint(
+                tx,
+                `created_inc_trans_${successfullyPersistedRes.size}`,
+                () => applyCreatedTransitionTx(tx, {
+                  reservationId: r.id,
+                  decision,
+                  apiRaw: r,
+                  actor,
+                  nowIso: startedAt
+                }),
+                undefined
+              );
+            }
+          }
+        }
       }
 
       if (payload?.isFullSnapshot === true && reservationBatch.length > 0 && failedRecords.length === 0 && incompleteEndpoints.length === 0) {
@@ -6813,6 +6850,17 @@ export async function pullFromRentalGateDirect(
       );
     }
     resolvedRgTokenHash = computeRgTokenHash(tokenCheck.token);
+    const expInfo = inspectJwtExpiryInfo(tokenCheck.token);
+    if (expInfo.expired) {
+      const expErr: any = new Error(
+        `RG_API_UNAUTHORIZED_401: توكن Rental Gate منتهي الصلاحية (${expInfo.expiresAt || 'JWT expired'}) — يرجى تحديث RG_TOKEN من الإعدادات.`
+      );
+      expErr.httpStatus = 401;
+      expErr.isAuthError = true;
+      expErr.permanent = true;
+      expErr.noRetry = true;
+      throw expErr;
+    }
     const authHeaders = buildRgAuthHeaders(tokenCheck.token);
 
     const baseApi = normalizeRgApiBaseUrl(serverCfg.rgApiBaseUrl);
@@ -8189,6 +8237,43 @@ export async function pullFromRentalGateDirect(
       }
     }
 
+    let createdSyncSummary: PullCreatedReservationsResult | null = null;
+    if (!appliedRange?.hasCustomRange && payload?.skipCreatedSync !== true) {
+      try {
+        createdSyncSummary = await pullCreatedReservationsAndReconcile(executor, actor, {
+          fetchFn,
+          pageSize,
+          maxPages,
+          retryBaseDelayMs,
+          maxRetries,
+          strictCreatedSync: payload?.strictCreatedSync === true,
+          signal: runAbortController?.signal,
+          baseApi,
+          authHeaders
+        });
+        if (
+          createdSyncSummary &&
+          (createdSyncSummary.insertedCount > 0 ||
+            createdSyncSummary.transferredCount > 0 ||
+            createdSyncSummary.closedCount > 0)
+        ) {
+          await invalidateAndBumpVersion(
+            executor,
+            ['reservations', 'followUps', 'todayRadar', 'dashboard', 'employees', 'customers', 'activity'],
+            true
+          ).catch(() => undefined);
+        }
+      } catch (createdErr: any) {
+        if (createdErr?.httpStatus === 401 || createdErr?.httpStatus === 403 || createdErr?.isAuthError) {
+          throw createdErr;
+        }
+        if (payload?.strictCreatedSync === true) {
+          throw createdErr;
+        }
+        await logBackendError(executor, 'syncService', 'createdReservationsPullWarning', createdErr).catch(() => undefined);
+      }
+    }
+
     const dbProcessingMs = Math.max(1, Date.now() - dbProcessStartedMs);
     const totalDurationMs = Math.max(1, Date.now() - pullStartedMs);
     const retryCountOut = activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0;
@@ -8241,7 +8326,8 @@ export async function pullFromRentalGateDirect(
       batchSize: plan.batchSize,
       batchNumber: streamChunkCommittedCount + 1,
       skippedCount: incrementalSkippedCount,
-      resumedFromPage: Math.max(0, num(payload?.resumedFromPage, 0))
+      resumedFromPage: Math.max(0, num(payload?.resumedFromPage, 0)),
+      createdSyncSummary
     };
   } catch (err: any) {
     const errIso = new Date().toISOString();

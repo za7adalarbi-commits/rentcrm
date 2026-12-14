@@ -3217,6 +3217,43 @@ $$ LANGUAGE plpgsql`;
         await tx.query(`CREATE TRIGGER trg_rg_bump_rv_${tbl} BEFORE UPDATE ON ${tbl} FOR EACH ROW EXECUTE FUNCTION rg_bump_row_version()`);
       }
     }
+  },
+  {
+    id: '2026_12_14_018_created_reservations_workflow',
+    description: 'Add Created (CREATED) reservations workflow columns, audit history table, and partial composite indexes',
+    run: async (tx) => {
+      const ddls = [
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS created_workflow_state TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS created_claimed_by_id TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS created_claimed_by_name TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS created_claimed_at TIMESTAMPTZ DEFAULT NULL`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS created_transferred_at TIMESTAMPTZ DEFAULT NULL`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS created_source_status TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS created_last_checked_at TIMESTAMPTZ DEFAULT NULL`,
+        `CREATE TABLE IF NOT EXISTS created_reservation_history (
+          id TEXT PRIMARY KEY,
+          reservation_id TEXT NOT NULL REFERENCES reservations(id) ON DELETE CASCADE,
+          source_reservation_id TEXT NOT NULL DEFAULT '',
+          reservation_number TEXT NOT NULL DEFAULT '',
+          event_type TEXT NOT NULL DEFAULT '',
+          from_state TEXT NOT NULL DEFAULT '',
+          to_state TEXT NOT NULL DEFAULT '',
+          api_status_code TEXT NOT NULL DEFAULT '',
+          actor_id TEXT NOT NULL DEFAULT '',
+          actor_name TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE INDEX IF NOT EXISTS idx_reservations_created_wf_state ON reservations (created_workflow_state, updated_at DESC) WHERE deleted_at IS NULL AND created_workflow_state <> ''`,
+        `CREATE INDEX IF NOT EXISTS idx_reservations_created_claimer ON reservations (created_claimed_by_id, created_workflow_state) WHERE deleted_at IS NULL AND created_workflow_state IN ('created', 'claimed')`,
+        `CREATE INDEX IF NOT EXISTS idx_created_res_history_res_created ON created_reservation_history (reservation_id, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_created_res_history_event_created ON created_reservation_history (event_type, created_at DESC)`
+      ];
+      for (const ddl of ddls) {
+        await tx.query(ddl);
+      }
+    }
   }
 ];
 

@@ -1491,6 +1491,7 @@
       !(u.user && core && core.canUserPerform && core.canUserPerform(u.user, 'view_all_reservations'));
     var scoped = [];
     var activeCnt = 0;
+    var createdCnt = 0;
     var cancelledCnt = 0;
     var rejectedCnt = 0;
     for (var i = 0; i < rows.length; i++) {
@@ -1500,13 +1501,18 @@
         var assigned = Array.isArray(r.assignedEmployeeIds) ? r.assignedEmployeeIds : [];
         if (assigned.indexOf(u.employeeId) === -1) continue;
       }
-      scoped.push(r);
+      var isCreatedPend = core && core.isCreatedWorkflowPending ? core.isCreatedWorkflowPending(r) : false;
       var isCan = core && core.isCancelledStatus ? core.isCancelledStatus(r) : false;
       var isRej = core && core.isRejectedStatus ? core.isRejectedStatus(r) : false;
       var isInact = core && core.isInactiveReservation ? core.isInactiveReservation(r) : (isCan || isRej);
-      if (isCan) cancelledCnt++;
-      if (isRej) rejectedCnt++;
-      if (!isInact) activeCnt++;
+      if (isCreatedPend) {
+        createdCnt++;
+      } else {
+        scoped.push(r);
+        if (isCan) cancelledCnt++;
+        if (isRej) rejectedCnt++;
+        if (!isInact) activeCnt++;
+      }
     }
     var todayCnt = (core && core.computeTodayMovementsSummary)
       ? Number((core.computeTodayMovementsSummary(scoped, Date.now(), { subFilter: 'all' }) || {}).totalCount || 0)
@@ -1517,6 +1523,7 @@
     return {
       all: scoped.length,
       active: activeCnt,
+      created: createdCnt,
       cancelled: cancelledCnt,
       rejected: rejectedCnt,
       today: todayCnt,
@@ -3630,6 +3637,128 @@
         hasProblem: false,
         createdAt: t1 + 'T12:15:00.000Z',
         updatedAt: t1 + 'T14:10:00.000Z'
+      },
+      {
+        id: 'RES_CR_9001',
+        sourceReservationId: '991001',
+        reservationNumber: 'RG-2026-9910',
+        referenceNumber: 'RG-CRT-991001',
+        sourceCreatedAt: t0 + 'T08:40:00.000Z',
+        customerName: 'بدر ناصر الدوسري',
+        customerPhone: '0554433221',
+        customerEmail: 'b.aldossary@example.sa',
+        customerIdNumber: '1092233445',
+        companyName: 'بدجت السعودية',
+        companyNumber: 'COMP-04',
+        branchName: 'الرياض - مطار الملك خالد',
+        deliverBranchName: 'الرياض - مطار الملك خالد',
+        carName: 'تويوتا كامري 2026',
+        carCategory: 'سيدان فاخرة',
+        plateNumber: '',
+        startDate: todayIso(1),
+        startTime: '11:00',
+        originalEndDate: todayIso(4),
+        originalEndTime: '11:00',
+        endDate: todayIso(4),
+        endTime: '11:00',
+        extendedUntilDate: '',
+        extendedUntilTime: '',
+        daysCount: 3,
+        extendedDaysCount: 0,
+        totalDaysCount: 3,
+        originalStatusCode: 'created',
+        originalStatusAr: 'تم الإنشاء',
+        pickupTypeAr: 'استلام من الفرع',
+        returnTypeAr: 'تسليم في الفرع',
+        paymentMethod: 'مدى (Mada)',
+        paymentStatus: 'معلق',
+        dailyPrice: 280,
+        discountAmount: 0,
+        vatAmount: 126,
+        baseAmount: 966,
+        extensionsCount: 0,
+        extensionsAmount: 0,
+        totalAmount: 966,
+        hasExtensions: false,
+        internalStatus: 'تم الإنشاء',
+        priority: 'مرتفع',
+        assignedEmployeeIds: [],
+        assignedEmployeeNames: [],
+        createdWorkflowState: 'created',
+        createdClaimedById: '',
+        createdClaimedByName: '',
+        createdClaimedAt: '',
+        createdTransferredAt: '',
+        createdSourceStatus: 'created',
+        createdLastCheckedAt: t0 + 'T08:45:00.000Z',
+        lastUpdateText: 'وارد حديثاً من Rental Gate (CREATED) — متاح للاستلام',
+        lastUpdatedById: 'SYSTEM_AUTO_SYNC',
+        lastUpdatedByName: 'المزامنة التلقائية',
+        lastUpdatedAt: t0 + 'T08:45:00.000Z',
+        hasProblem: false,
+        createdAt: t0 + 'T08:40:00.000Z',
+        updatedAt: t0 + 'T08:45:00.000Z'
+      },
+      {
+        id: 'RES_CR_9002',
+        sourceReservationId: '991002',
+        reservationNumber: 'RG-2026-9911',
+        referenceNumber: 'RG-CRT-991002',
+        sourceCreatedAt: t0 + 'T07:55:00.000Z',
+        customerName: 'تركي فيصل الغامدي',
+        customerPhone: '0568877441',
+        customerEmail: 't.alghamdi@example.sa',
+        customerIdNumber: '1084455667',
+        companyName: 'ذيب لتأجير السيارات',
+        companyNumber: 'COMP-11',
+        branchName: 'جدة - طريق الملك عبدالعزيز',
+        deliverBranchName: 'جدة - طريق الملك عبدالعزيز',
+        carName: 'هيونداي سوناتا 2026',
+        carCategory: 'سيدان متوسطة',
+        plateNumber: '',
+        startDate: todayIso(0),
+        startTime: '17:30',
+        originalEndDate: todayIso(2),
+        originalEndTime: '17:30',
+        endDate: todayIso(2),
+        endTime: '17:30',
+        extendedUntilDate: '',
+        extendedUntilTime: '',
+        daysCount: 2,
+        extendedDaysCount: 0,
+        totalDaysCount: 2,
+        originalStatusCode: 'created',
+        originalStatusAr: 'تم الإنشاء',
+        pickupTypeAr: 'استلام من الفرع',
+        returnTypeAr: 'تسليم في الفرع',
+        paymentMethod: 'Apple Pay',
+        paymentStatus: 'معلق',
+        dailyPrice: 240,
+        discountAmount: 0,
+        vatAmount: 72,
+        baseAmount: 552,
+        extensionsCount: 0,
+        extensionsAmount: 0,
+        totalAmount: 552,
+        hasExtensions: false,
+        internalStatus: 'تم الإنشاء',
+        priority: 'عادي',
+        assignedEmployeeIds: ['EMP_AG1'],
+        assignedEmployeeNames: ['خالد الحربي'],
+        createdWorkflowState: 'claimed',
+        createdClaimedById: 'EMP_AG1',
+        createdClaimedByName: 'خالد الحربي',
+        createdClaimedAt: t0 + 'T08:15:00.000Z',
+        createdTransferredAt: '',
+        createdSourceStatus: 'created',
+        createdLastCheckedAt: t0 + 'T08:45:00.000Z',
+        lastUpdateText: 'تم استلام الحجز — بانتظار تأكيد الدفع من Rental Gate API',
+        lastUpdatedById: 'EMP_AG1',
+        lastUpdatedByName: 'خالد الحربي',
+        lastUpdatedAt: t0 + 'T08:15:00.000Z',
+        hasProblem: false,
+        createdAt: t0 + 'T07:55:00.000Z',
+        updatedAt: t0 + 'T08:15:00.000Z'
       }
     ];
 
@@ -4130,8 +4259,39 @@
       _schemaV3ExactRg: true,
       _schemaV4Ops: true,
       _schemaV5Categories: true,
+      _schemaV6Created: true,
       employees: employees,
       reservations: reservations,
+      createdReservationHistory: [
+        {
+          id: 'CRH_SB_1',
+          reservationId: 'RES_CR_9001',
+          sourceReservationId: '991001',
+          reservationNumber: 'RG-2026-9910',
+          eventType: 'ingested',
+          fromState: '',
+          toState: 'created',
+          apiStatusCode: 'created',
+          actorId: 'SYSTEM_AUTO_SYNC',
+          actorName: 'المزامنة التلقائية',
+          notes: 'استيراد مبدئي لحجز بحالة CREATED من Rental Gate API',
+          createdAt: t0 + 'T08:40:00.000Z'
+        },
+        {
+          id: 'CRH_SB_2',
+          reservationId: 'RES_CR_9002',
+          sourceReservationId: '991002',
+          reservationNumber: 'RG-2026-9911',
+          eventType: 'claimed',
+          fromState: 'created',
+          toState: 'claimed',
+          apiStatusCode: 'created',
+          actorId: 'EMP_AG1',
+          actorName: 'خالد الحربي',
+          notes: 'تم استلام الحجز بواسطة خالد الحربي — بانتظار تأكيد الحجز من Rental Gate API',
+          createdAt: t0 + 'T08:15:00.000Z'
+        }
+      ],
       extensions: extensions,
       assignments: assignments,
       followUps: followUps,
@@ -4213,12 +4373,23 @@
         });
       }
 
-      ['reservations', 'extensions', 'assignments', 'followUps', 'followUpHistory', 'problems', 'problemUpdates', 'activityLog', 'notifications', 'syncLog', 'announcements', 'customers', 'customerNotes', 'customerNoteStatuses', 'customerNoteHistory', 'dataIntegrityRuns', 'dataIntegrityIssues', 'dataIntegrityActions', 'kbCompanies', 'kbBranches', 'kbPolicies', 'kbFaqs', 'kbQuickReplies', 'kbRevisions', 'delegations', 'locks', 'sessions'].forEach(function (k) {
+      ['reservations', 'createdReservationHistory', 'extensions', 'assignments', 'followUps', 'followUpHistory', 'problems', 'problemUpdates', 'activityLog', 'notifications', 'syncLog', 'announcements', 'customers', 'customerNotes', 'customerNoteStatuses', 'customerNoteHistory', 'dataIntegrityRuns', 'dataIntegrityIssues', 'dataIntegrityActions', 'kbCompanies', 'kbBranches', 'kbPolicies', 'kbFaqs', 'kbQuickReplies', 'kbRevisions', 'delegations', 'locks', 'sessions'].forEach(function (k) {
         if (!Array.isArray(parsed[k])) {
           parsed[k] = defaults[k] || [];
           dirty = true;
         }
       });
+      if (!parsed._schemaV6Created && Array.isArray(parsed.reservations) && Array.isArray(defaults.reservations)) {
+        defaults.reservations.forEach(function (defR) {
+          if (defR && (defR.createdWorkflowState === 'created' || defR.createdWorkflowState === 'claimed')) {
+            if (!parsed.reservations.some(function (x) { return x && x.id === defR.id; })) {
+              parsed.reservations.push(defR);
+            }
+          }
+        });
+        parsed._schemaV6Created = true;
+        dirty = true;
+      }
       if (!parsed.customerNoteStatuses || parsed.customerNoteStatuses.length === 0) {
         parsed.customerNoteStatuses = defaults.customerNoteStatuses || [];
         dirty = true;
@@ -5128,11 +5299,271 @@
             assignments: db.assignments.filter(function (a) { return a.reservationId === res.id && a.status === 'active'; }),
             followUps: db.followUps.filter(function (f) { return f.reservationId === res.id; }).sort(function (a, b) { return b.createdAt.localeCompare(a.createdAt); }),
             followUpHistory: (db.followUpHistory || []).filter(function (h) { return h.reservationId === res.id; }).sort(function (a, b) { return String(b.changedAt).localeCompare(String(a.changedAt)); }),
+            createdHistory: (db.createdReservationHistory || []).filter(function (h) { return h.reservationId === res.id; }).sort(function (a, b) { return String(b.createdAt).localeCompare(String(a.createdAt)); }),
             problems: db.problems.filter(function (p) { return p.reservationId === res.id; }),
             problemUpdates: db.problemUpdates.filter(function (u) { return u.reservationNumber === res.reservationNumber; }),
             customerNotes: resNotesBundle.items,
             noteStatuses: resNotesBundle.statuses,
             notesConfig: resNotesBundle.config
+          },
+          error: null
+        };
+      }
+
+      case 'getCreatedReservations': {
+        var crResPool = (db.reservations || []).filter(function (r) {
+          return r && !r.deletedAt && core.isCreatedWorkflowPending && core.isCreatedWorkflowPending(r);
+        });
+        var crCompMap = {};
+        var crBranchMap = {};
+        var crUnclaimed = 0;
+        var crClaimed = 0;
+        var crMyClaimed = 0;
+        crResPool.forEach(function (r) {
+          if (r.companyName) crCompMap[r.companyName] = true;
+          if (r.branchName) crBranchMap[r.branchName] = true;
+          if (r.createdClaimedById) {
+            crClaimed++;
+            if (r.createdClaimedById === session.employeeId) crMyClaimed++;
+          } else {
+            crUnclaimed++;
+          }
+        });
+        var crFiltered = core.filterCreatedReservations(crResPool, payload || {}, {
+          employeeId: session.employeeId,
+          role: session.role,
+          user: session.user
+        });
+        var crPage = Math.max(1, Number((payload || {}).page || 1));
+        var crPageSize = Math.min(200, Math.max(1, Number((payload || {}).pageSize || 25)));
+        var crStart = (crPage - 1) * crPageSize;
+        var crItems = crFiltered.slice(crStart, crStart + crPageSize);
+        if (core && core.redactReservationSensitiveFields) {
+          crItems = crItems.map(function (r) { return core.redactReservationSensitiveFields(r, session.user); });
+        }
+        return {
+          success: true,
+          message: '',
+          data: {
+            items: crItems,
+            total: crFiltered.length,
+            page: crPage,
+            pageSize: crPageSize,
+            totalPages: Math.max(1, Math.ceil(crFiltered.length / crPageSize)),
+            facets: {
+              companies: Object.keys(crCompMap).sort(),
+              branches: Object.keys(crBranchMap).sort()
+            },
+            counts: {
+              total: crResPool.length,
+              unclaimedCount: crUnclaimed,
+              claimedCount: crClaimed,
+              myClaimedCount: crMyClaimed
+            }
+          },
+          error: null
+        };
+      }
+
+      case 'getCreatedPickupFollowUps': {
+        var isPrivFu = session.role === 'developer' || session.role === 'general_manager' || session.role === 'supervisor';
+        var crPickupAll = (db.reservations || []).filter(function (r) {
+          if (!r || r.deletedAt || !core.isCreatedWorkflowPending || !core.isCreatedWorkflowPending(r)) return false;
+          if (isPrivFu) return true;
+          return !r.createdClaimedById || r.createdClaimedById === session.employeeId;
+        });
+        var puUnclaimed = 0;
+        var puMine = 0;
+        var puTeamClaimed = 0;
+        crPickupAll.forEach(function (r) {
+          if (!r.createdClaimedById) puUnclaimed++;
+          else {
+            puTeamClaimed++;
+            if (r.createdClaimedById === session.employeeId) puMine++;
+          }
+        });
+        var puFiltered = core.filterCreatedReservations(crPickupAll, Object.assign({}, payload || {}, {
+          restrictAgentPickup: !isPrivFu
+        }), {
+          employeeId: session.employeeId,
+          role: session.role,
+          user: session.user
+        }).map(function (r) {
+          var relFus = (db.followUps || []).filter(function (f) { return f && f.reservationId === r.id; })
+            .sort(function (a, b) { return String(b.createdAt).localeCompare(String(a.createdAt)); });
+          return Object.assign({}, r, {
+            followUpsCount: relFus.length,
+            recentFollowUps: relFus.slice(0, 5)
+          });
+        });
+        var puPage = Math.max(1, Number((payload || {}).page || 1));
+        var puPageSize = Math.min(200, Math.max(1, Number((payload || {}).pageSize || 50)));
+        var puStart = (puPage - 1) * puPageSize;
+        var puItems = puFiltered.slice(puStart, puStart + puPageSize);
+        if (core && core.redactReservationSensitiveFields) {
+          puItems = puItems.map(function (r) { return core.redactReservationSensitiveFields(r, session.user); });
+        }
+        return {
+          success: true,
+          message: '',
+          data: {
+            items: puItems,
+            total: puFiltered.length,
+            page: puPage,
+            pageSize: puPageSize,
+            totalPages: Math.max(1, Math.ceil(puFiltered.length / puPageSize)),
+            isPrivilegedViewer: isPrivFu,
+            counts: {
+              total: crPickupAll.length,
+              unclaimedCount: puUnclaimed,
+              myClaimedCount: puMine,
+              teamClaimedCount: puTeamClaimed
+            }
+          },
+          error: null
+        };
+      }
+
+      case 'claimCreatedReservation': {
+        var crClmId = String((payload || {}).reservationId || (payload || {}).id || '').trim();
+        var crClmRec = (db.reservations || []).find(function (r) { return r && !r.deletedAt && r.id === crClmId; });
+        if (!crClmRec) return { success: false, message: 'NOT_FOUND: الحجز غير موجود.', data: null, error: 'NOT_FOUND' };
+        if (!core.isCreatedWorkflowPending(crClmRec)) {
+          return { success: false, message: 'VALIDATION_ERROR: هذا الحجز لم يعد ضمن قائمة تم الإنشاء.', data: null, error: 'VALIDATION_ERROR' };
+        }
+        if (crClmRec.createdClaimedById && crClmRec.createdClaimedById !== session.employeeId) {
+          return {
+            success: false,
+            message: 'CONFLICT_ALREADY_CLAIMED: تم استلام هذا الحجز بالفعل من قِبل ' + (crClmRec.createdClaimedByName || crClmRec.createdClaimedById) + '.',
+            data: null,
+            error: 'CONFLICT_ALREADY_CLAIMED'
+          };
+        }
+        var nowCrIso = new Date().toISOString();
+        var noteCrTxt = 'تم استلام الحجز (تم الإنشاء) بواسطة ' + session.user.name + ' — بانتظار تأكيد الحجز من Rental Gate API';
+        crClmRec.createdWorkflowState = 'claimed';
+        crClmRec.createdClaimedById = session.employeeId;
+        crClmRec.createdClaimedByName = session.user.name;
+        crClmRec.createdClaimedAt = nowCrIso;
+        if (!Array.isArray(crClmRec.assignedEmployeeIds)) crClmRec.assignedEmployeeIds = [];
+        if (!Array.isArray(crClmRec.assignedEmployeeNames)) crClmRec.assignedEmployeeNames = [];
+        if (crClmRec.assignedEmployeeIds.indexOf(session.employeeId) === -1) {
+          crClmRec.assignedEmployeeIds.push(session.employeeId);
+          crClmRec.assignedEmployeeNames.push(session.user.name);
+        }
+        crClmRec.lastUpdateText = noteCrTxt;
+        crClmRec.lastUpdatedById = session.employeeId;
+        crClmRec.lastUpdatedByName = session.user.name;
+        crClmRec.lastUpdatedAt = nowCrIso;
+        crClmRec.updatedAt = nowCrIso;
+        if (!Array.isArray(db.createdReservationHistory)) db.createdReservationHistory = [];
+        db.createdReservationHistory.unshift({
+          id: genId('CRH'),
+          reservationId: crClmRec.id,
+          sourceReservationId: crClmRec.sourceReservationId || crClmRec.reservationNumber,
+          reservationNumber: crClmRec.reservationNumber,
+          eventType: 'claimed',
+          fromState: 'created',
+          toState: 'claimed',
+          apiStatusCode: crClmRec.createdSourceStatus || 'created',
+          actorId: session.employeeId,
+          actorName: session.user.name,
+          notes: noteCrTxt,
+          createdAt: nowCrIso
+        });
+        appendSandboxActivity(db, session.user, 'استلام حجز تم الإنشاء', 'Reservation', crClmRec.reservationNumber, noteCrTxt);
+        saveSandboxDb(db);
+        return {
+          success: true,
+          message: 'تم استلام الحجز (تم الإنشاء) بنجاح.',
+          data: { claimed: true, reservation: crClmRec },
+          error: null
+        };
+      }
+
+      case 'updateCreatedReservationFollowUp': {
+        var crFuResId = String((payload || {}).reservationId || (payload || {}).id || '').trim();
+        var crFuNotes = String((payload || {}).notes || '').trim();
+        var crFuAction = String((payload || {}).action || 'متابعة حجز تم الإنشاء').trim();
+        if (!crFuResId || (!crFuNotes && !String((payload || {}).action || '').trim())) {
+          return { success: false, message: 'VALIDATION_ERROR: معرف الحجز ونص المتابعة مطلوبان.', data: null, error: 'VALIDATION_ERROR' };
+        }
+        var crFuRec = (db.reservations || []).find(function (r) { return r && !r.deletedAt && r.id === crFuResId; });
+        if (!crFuRec) return { success: false, message: 'NOT_FOUND: الحجز غير موجود.', data: null, error: 'NOT_FOUND' };
+        if (!core.isCreatedWorkflowPending(crFuRec)) {
+          return { success: false, message: 'VALIDATION_ERROR: هذا الحجز لم يعد ضمن قائمة تم الإنشاء.', data: null, error: 'VALIDATION_ERROR' };
+        }
+        var isPrivFuUpd = session.role === 'developer' || session.role === 'general_manager' || session.role === 'supervisor';
+        if (crFuRec.createdClaimedById && crFuRec.createdClaimedById !== session.employeeId && !isPrivFuUpd) {
+          return { success: false, message: 'FORBIDDEN: هذا الحجز مستلم لدى موظف آخر.', data: null, error: 'FORBIDDEN' };
+        }
+        var nowFuCr = new Date();
+        var nowFuCrIso = nowFuCr.toISOString();
+        var crFuObj = {
+          id: genId('FU'),
+          reservationId: crFuRec.id,
+          reservationNumber: crFuRec.reservationNumber,
+          customerName: crFuRec.customerName,
+          employeeId: session.employeeId,
+          employeeName: session.user.name,
+          status: crFuRec.internalStatus || 'تم الإنشاء',
+          action: crFuAction,
+          notes: crFuNotes,
+          followUpDate: nowFuCrIso.slice(0, 10),
+          followUpTime: nowFuCrIso.slice(11, 16),
+          createdAt: nowFuCrIso,
+          updatedAt: nowFuCrIso
+        };
+        db.followUps.unshift(crFuObj);
+        var lastFuTxt = crFuAction + (crFuNotes ? ' — ' + crFuNotes : '');
+        crFuRec.lastUpdateText = lastFuTxt;
+        crFuRec.lastUpdatedById = session.employeeId;
+        crFuRec.lastUpdatedByName = session.user.name;
+        crFuRec.lastUpdatedAt = nowFuCrIso;
+        crFuRec.updatedAt = nowFuCrIso;
+        crFuRec.isFollowed = true;
+        if (!Array.isArray(db.createdReservationHistory)) db.createdReservationHistory = [];
+        db.createdReservationHistory.unshift({
+          id: genId('CRH'),
+          reservationId: crFuRec.id,
+          sourceReservationId: crFuRec.sourceReservationId || crFuRec.reservationNumber,
+          reservationNumber: crFuRec.reservationNumber,
+          eventType: 'followup_logged',
+          fromState: crFuRec.createdWorkflowState || 'claimed',
+          toState: crFuRec.createdWorkflowState || 'claimed',
+          apiStatusCode: crFuRec.createdSourceStatus || 'created',
+          actorId: session.employeeId,
+          actorName: session.user.name,
+          notes: lastFuTxt,
+          createdAt: nowFuCrIso
+        });
+        appendSandboxActivity(db, session.user, 'تسجيل متابعة لحجز تم الإنشاء', 'FollowUp', crFuRec.reservationNumber, lastFuTxt);
+        saveSandboxDb(db);
+        return {
+          success: true,
+          message: 'تم تسجيل ملاحظة المتابعة بنجاح (بانتظار تأكيد Rental Gate API).',
+          data: { followUp: crFuObj, reservation: crFuRec },
+          error: null
+        };
+      }
+
+      case 'syncCreatedReservations': {
+        return {
+          success: true,
+          message: 'تمت مزامنة قائمة تم الإنشاء (وضع المحاكاة المحلي).',
+          data: {
+            fetchedCount: (db.reservations || []).filter(function (r) { return r && !r.deletedAt && core.isCreatedWorkflowPending(r); }).length,
+            insertedCount: 0,
+            updatedCount: 0,
+            skippedNonCreated: 0,
+            pagesFetched: 1,
+            reconcileCheckedCount: 0,
+            transferredCount: 0,
+            closedCount: 0,
+            failedChecks: 0,
+            endpointSupported: true,
+            complete: true,
+            syncedAt: new Date().toISOString()
           },
           error: null
         };
@@ -5757,7 +6188,12 @@
         var savedOrderMap = (db.followupCardOrders && db.followupCardOrders[session.employeeId]) || {};
         var todayRef = todayIso(0);
         var myAssignedList = db.reservations
-          .filter(function (r) { return r && !r.deletedAt && (r.assignedEmployeeIds || []).indexOf(session.employeeId) !== -1; })
+          .filter(function (r) {
+            return r && !r.deletedAt &&
+              !(core && core.isCreatedWorkflowPending && core.isCreatedWorkflowPending(r)) &&
+              String(r.createdWorkflowState || '') !== 'closed' &&
+              (r.assignedEmployeeIds || []).indexOf(session.employeeId) !== -1;
+          })
           .map(function (r) {
             var ordEntry = savedOrderMap[r.id];
             var hasOpenProb = Boolean(r.hasProblem || openProbMap[r.id]);
@@ -5769,6 +6205,11 @@
               cardCategory: catObj
             });
           });
+        var isPrivMyFu = session.role === 'developer' || session.role === 'general_manager' || session.role === 'supervisor';
+        var myCreatedQueueCnt = db.reservations.filter(function (r) {
+          return r && !r.deletedAt && core && core.isCreatedWorkflowPending && core.isCreatedWorkflowPending(r) &&
+            (isPrivMyFu || !r.createdClaimedById || r.createdClaimedById === session.employeeId);
+        }).length;
         if (core && core.sortKanbanCardsBySavedOrder) {
           myAssignedList = core.sortKanbanCardsBySavedOrder(myAssignedList, savedOrderMap);
         }
@@ -5782,7 +6223,8 @@
             mentionsTotal: myMentionFus.length,
             pinnedCriticalIds: myPinnedIds,
             assignedReservations: myAssignedList,
-            assignedTotal: myAssignedList.length
+            assignedTotal: myAssignedList.length,
+            createdQueueCount: myCreatedQueueCnt
           },
           error: null
         };

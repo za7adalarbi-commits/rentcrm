@@ -12274,10 +12274,219 @@ html.rg-dnd-active * {
   }
 }
 
+/* ---------- CREATED RESERVATIONS WORKFLOW UI ---------- */
+.rg-created-banner {
+  border-color: rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.06);
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
 
+.rg-created-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
 
+.rg-created-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
 
+.rg-created-stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--glass-l2);
+  border: 1px solid var(--border-hairline);
+}
 
+.rg-created-stat-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
 
+.rg-created-stat-val {
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 800;
+  color: var(--text-primary);
+}
 
+.rg-created-stat-val.is-unclaimed {
+  color: #b45309;
+}
 
+.rg-created-stat-val.is-mine {
+  color: #15803d;
+}
+
+html[data-theme="dark"] .rg-created-stat-val.is-unclaimed,
+html.dark .rg-created-stat-val.is-unclaimed {
+  color: #fbbf24;
+}
+
+html[data-theme="dark"] .rg-created-stat-val.is-mine,
+html.dark .rg-created-stat-val.is-mine {
+  color: #4ade80;
+}
+
+.rg-created-toolbar {
+  display: grid;
+  grid-template-columns: minmax(220px, 2fr) repeat(6, minmax(0, 1fr)) auto;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.rg-created-search-field {
+  min-width: 0;
+}
+
+.rg-created-pickup-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.rg-created-pickup-controls .segmented-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.rg-created-pickup-controls .segmented-btn {
+  white-space: nowrap;
+}
+
+.rg-created-pickup-search {
+  min-width: 240px;
+  flex: 1 1 260px;
+  max-width: 380px;
+}
+
+.rg-created-pickup-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 12px;
+}
+
+.rg-created-pickup-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 14px;
+  border-radius: 13px;
+  background: var(--glass-l2);
+  border: 1px solid var(--border-hairline);
+  border-inline-start-width: 4px;
+}
+
+.rg-created-pickup-card.is-unclaimed {
+  border-inline-start-color: #d97706;
+}
+
+.rg-created-pickup-card.is-mine {
+  border-inline-start-color: #16a34a;
+}
+
+.rg-created-pickup-card.is-team {
+  border-inline-start-color: #2563eb;
+}
+
+.rg-created-pickup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rg-created-pickup-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+}
+
+.rg-created-pickup-last {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.rg-created-pickup-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.rg-created-note-line {
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.rg-created-pickup-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: auto;
+}
+
+.rg-created-note-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 4px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.rg-created-history-card {
+  margin-bottom: 12px;
+  border-inline-start: 3px solid #2563eb;
+}
+
+@media (max-width: 1120px) {
+  .rg-created-toolbar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rg-created-search-field {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 768px) {
+  .rg-created-summary-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rg-created-toolbar {
+    grid-template-columns: 1fr;
+  }
+  .rg-created-pickup-grid {
+    grid-template-columns: 1fr;
+  }
+  .rg-created-pickup-search {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+}

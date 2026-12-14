@@ -114,6 +114,21 @@ export async function dispatchCrmRequest(
       case 'getReservations':
         result = await queries.getReservations(executor, session, payload);
         break;
+      case 'getCreatedReservations':
+        result = await queries.getCreatedReservations(executor, session, payload);
+        break;
+      case 'getCreatedPickupFollowUps':
+        result = await queries.getCreatedPickupFollowUps(executor, session, payload);
+        break;
+      case 'claimCreatedReservation':
+        result = await queries.claimCreatedReservation(executor, session, payload);
+        break;
+      case 'updateCreatedReservationFollowUp':
+        result = await queries.updateCreatedReservationFollowUp(executor, session, payload);
+        break;
+      case 'syncCreatedReservations':
+        result = await queries.syncCreatedReservations(executor, session, payload);
+        break;
       case 'syncLocalCache':
         result = await queries.syncLocalCache(executor, session, payload);
         break;
@@ -658,8 +673,9 @@ export async function dispatchCrmRequest(
     };
   } catch (err: any) {
     const msg = String(err?.message || 'حدث خطأ غير متوقع.');
-    const errorCode = msg.includes(':') ? msg.split(':')[0].trim() : 'SERVER_ERROR';
-    const isExpectedClientErr = /^(UNAUTHORIZED|FORBIDDEN|VALIDATION_ERROR|NOT_FOUND|INVALID_CREDENTIALS|ACCOUNT_DISABLED|DUPLICATE_USERNAME|DUPLICATE_ENTRY|NO_RG_TOKEN|DATABASE_CONNECTION_ERROR|CONFLICT_STALE_DATA|RATE_LIMITED|DUPLICATE_SUBMISSION|SYNC_IN_PROGRESS|UNKNOWN_ACTION)/.test(errorCode);
+    const rawCodePrefix = msg.includes(':') ? msg.split(':')[0].trim().split(/\s+/)[0].trim() : '';
+    const errorCode = /^[A-Za-z0-9_.-]{2,64}$/.test(rawCodePrefix) ? rawCodePrefix : 'SERVER_ERROR';
+    const isExpectedClientErr = /^(UNAUTHORIZED|FORBIDDEN|VALIDATION_ERROR|NOT_FOUND|INVALID_CREDENTIALS|ACCOUNT_DISABLED|DUPLICATE_USERNAME|DUPLICATE_ENTRY|NO_RG_TOKEN|RG_TOKEN_MALFORMED|RG_TOKEN_EXPIRED|RG_API_UNAUTHORIZED_401|RG_API_FORBIDDEN_403|RG_API_HTTP_401|RG_API_HTTP_403|DATABASE_CONNECTION_ERROR|CONFLICT_STALE_DATA|RATE_LIMITED|DUPLICATE_SUBMISSION|SYNC_IN_PROGRESS|SYNC_CANCELLED|SYNC_PAUSED|UNKNOWN_ACTION)$/.test(errorCode);
     if (!isExpectedClientErr) {
       await logBackendError(executor, 'router', action, err, { payload });
     }
