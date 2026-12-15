@@ -1490,21 +1490,23 @@
     var restrictAgent = u.role === 'agent' && u.allowAgentViewAll === false &&
       !(u.user && core && core.canUserPerform && core.canUserPerform(u.user, 'view_all_reservations'));
     var scoped = [];
+    var allCount = 0;
     var activeCnt = 0;
     var createdCnt = 0;
     var cancelledCnt = 0;
     var rejectedCnt = 0;
     for (var i = 0; i < rows.length; i++) {
       var r = rows[i];
-      if (!r || typeof r !== 'object') continue;
+      if (!r || typeof r !== 'object' || r.deletedAt) continue;
+      if (restrictAgent) {
+        var assigned = Array.isArray(r.assignedEmployeeIds) ? r.assignedEmployeeIds : [];
+        if (assigned.indexOf(u.employeeId) === -1) continue;
+      }
+      allCount++;
       var isCreatedPend = core && core.isCreatedWorkflowPending ? core.isCreatedWorkflowPending(r) : false;
       if (isCreatedPend) {
         createdCnt++;
         continue;
-      }
-      if (restrictAgent) {
-        var assigned = Array.isArray(r.assignedEmployeeIds) ? r.assignedEmployeeIds : [];
-        if (assigned.indexOf(u.employeeId) === -1) continue;
       }
       var isCan = core && core.isCancelledStatus ? core.isCancelledStatus(r) : false;
       var isRej = core && core.isRejectedStatus ? core.isRejectedStatus(r) : false;
@@ -1521,7 +1523,7 @@
       ? Number((core.computeExpiryRadarSummary(scoped, Date.now(), { subFilter: 'all', windowHours: 24, gracePastHours: 12 }) || {}).totalCount || 0)
       : 0;
     return {
-      all: scoped.length,
+      all: allCount,
       active: activeCnt,
       created: createdCnt,
       cancelled: cancelledCnt,
@@ -8253,6 +8255,7 @@
             handover_settings: core.normalizeHandoverSettings(db.settings.handover_settings),
             customer_notes_config: core.normalizeCustomerNotesConfig ? core.normalizeCustomerNotesConfig(db.settings.customer_notes_config) : {},
             auto_sync_enabled: db.settings.auto_sync_enabled !== false,
+            auto_sync_mode: core.normalizeAutoSyncMode ? core.normalizeAutoSyncMode(db.settings.auto_sync_mode) : (db.settings.auto_sync_mode || 'fetch_new_and_update_existing'),
             auto_sync_interval_seconds: getSecIv.intervalSeconds,
             auto_sync_interval_value: getSecIv.value,
             auto_sync_interval_unit: getSecIv.unit,
@@ -8272,6 +8275,7 @@
           payload.allow_agent_view_all !== undefined ||
           payload.default_language !== undefined ||
           payload.auto_sync_enabled !== undefined ||
+          payload.auto_sync_mode !== undefined ||
           payload.ui_simplification !== undefined ||
           payload.role_ui_defaults !== undefined ||
           payload.stats_control_config !== undefined ||
@@ -8324,6 +8328,11 @@
         if (typeof payload.allow_agent_view_all === 'boolean') db.settings.allow_agent_view_all = payload.allow_agent_view_all;
         if (payload.default_language) db.settings.default_language = payload.default_language;
         if (typeof payload.auto_sync_enabled === 'boolean') db.settings.auto_sync_enabled = payload.auto_sync_enabled;
+        if (payload.auto_sync_mode !== undefined) {
+          db.settings.auto_sync_mode = core.normalizeAutoSyncMode
+            ? core.normalizeAutoSyncMode(payload.auto_sync_mode)
+            : String(payload.auto_sync_mode || 'fetch_new_and_update_existing');
+        }
         if (payload.ui_simplification !== undefined) {
           db.settings.ui_simplification = core.normalizeUiSimplificationSettings(payload.ui_simplification);
         }

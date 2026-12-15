@@ -614,15 +614,17 @@ function createCreatedWorkflowMockDb(): DbExecutor & { state: Record<string, any
         }
 
         if (upper.includes('COUNT(*)::TEXT AS ACTIVE_CNT')) {
-          const nonCreated = targetState.reservations.filter(
-            (r) => !r.deleted_at && !['created', 'claimed'].includes(String(r.created_workflow_state || ''))
+          const allNonDeleted = targetState.reservations.filter((r) => !r.deleted_at);
+          const nonCreated = allNonDeleted.filter(
+            (r) => !['created', 'claimed'].includes(String(r.created_workflow_state || ''))
           );
-          const rej = nonCreated.filter((r) => r.is_source_rejected).length;
-          const can = nonCreated.filter((r) => !r.is_source_rejected && r.is_source_cancelled).length;
+          const rej = allNonDeleted.filter((r) => r.is_source_rejected).length;
+          const can = allNonDeleted.filter((r) => !r.is_source_rejected && r.is_source_cancelled).length;
+          const activeNonCreated = nonCreated.filter((r) => !r.is_source_rejected && !r.is_source_cancelled).length;
           return {
             rows: [{
-              total_cnt: String(nonCreated.length),
-              active_cnt: String(nonCreated.length - rej - can),
+              total_cnt: String(allNonDeleted.length),
+              active_cnt: String(activeNonCreated),
               rejected_cnt: String(rej),
               cancelled_cnt: String(can)
             }] as unknown as T[],
@@ -642,6 +644,9 @@ function createCreatedWorkflowMockDb(): DbExecutor & { state: Record<string, any
           list = list.filter((r) => !['created', 'claimed', 'closed'].includes(String(r.created_workflow_state || '')));
         } else if (whereSeg.includes("created_workflow_state, '') NOT IN ('created', 'claimed')")) {
           list = list.filter((r) => !['created', 'claimed'].includes(String(r.created_workflow_state || '')));
+        }
+        if (whereSeg.includes('is_source_rejected = FALSE') && whereSeg.includes('is_source_cancelled = FALSE')) {
+          list = list.filter((r) => !r.is_source_rejected && !r.is_source_cancelled);
         }
 
         // Claim status / pickup filters
@@ -872,10 +877,18 @@ test('3. CREATED bookings appear in getCreatedReservations and are completely is
   assert.equal(createdList.items.length, 1);
   assert.equal(createdList.items[0].reservationNumber, '9001');
 
-  const mainRes = await getReservations(db, supSession, { lifecycle: 'all' });
-  assert.equal(mainRes.items.length, 1);
-  assert.equal(mainRes.items[0].reservationNumber, '7001');
-  assert.equal(mainRes.lifecycleCounts.created, 1);
+  const activeRes = await getReservations(db, supSession, { lifecycle: 'active' });
+  assert.equal(activeRes.items.length, 1);
+  assert.equal(activeRes.items[0].reservationNumber, '7001');
+  assert.equal(activeRes.lifecycleCounts.created, 1);
+
+  const allRes = await getReservations(db, supSession, { lifecycle: 'all' });
+  assert.equal(allRes.items.length, 2);
+  assert.equal(allRes.lifecycleCounts.all, 2);
+  assert.deepEqual(
+    allRes.items.map((r: any) => r.reservationNumber).sort(),
+    ['7001', '9001']
+  );
 
   const myFu = await getMyFollowUps(db, supSession, {});
   assert.equal(myFu.assignedReservations.length, 1);
@@ -1271,14 +1284,36 @@ test('14. Shared RGCrmCore client helpers isolate pending CREATED items from mai
   assert.equal(crmCore.isCreatedWorkflowPending(activeStd), false);
   assert.equal(crmCore.isCreatedWorkflowPending(transferred), false);
 
-  const mainFiltered = crmCore.filterReservations(
+  const activeFiltered = crmCore.filterReservations(
+    [pendingCreated, pendingClaimed, activeStd, transferred],
+    [],
+    { lifecycle: 'active' },
+    { role: 'supervisor', employeeId: 'EMP_SUP' }
+  );
+  assert.deepEqual(
+    activeFiltered.map((r: any) => r.id).sort(),
+    ['RES_A1', 'RES_T1']
+  );
+
+  const allInclusive = crmCore.filterReservations(
     [pendingCreated, pendingClaimed, activeStd, transferred],
     [],
     { lifecycle: 'all' },
     { role: 'supervisor', employeeId: 'EMP_SUP' }
   );
   assert.deepEqual(
-    mainFiltered.map((r: any) => r.id).sort(),
+    allInclusive.map((r: any) => r.id).sort(),
+    ['RES_A1', 'RES_C1', 'RES_C2', 'RES_T1']
+  );
+
+  const excludedCreated = crmCore.filterReservations(
+    [pendingCreated, pendingClaimed, activeStd, transferred],
+    [],
+    { lifecycle: 'all', excludeCreatedPending: true },
+    { role: 'supervisor', employeeId: 'EMP_SUP' }
+  );
+  assert.deepEqual(
+    excludedCreated.map((r: any) => r.id).sort(),
     ['RES_A1', 'RES_T1']
   );
 

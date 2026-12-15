@@ -242,7 +242,7 @@
     var defaultCols = loadSavedVisibleCols(currentUser);
     var state = Object.assign({
       search: '', reservationNumber: '', company: '', branch: '', status: '', employeeId: '', priority: '',
-      dateFrom: '', dateTo: '', timeField: 'both', timeFrom: '', timeTo: '',
+      dateFrom: '', dateTo: '', dateField: 'auto', timeField: 'both', timeFrom: '', timeTo: '',
       unfollowedOnly: false, hasProblemsOnly: false, overdueUnpaidOnly: false,
       sortBy: 'sourceOrder', sortDir: 'asc', explicitSort: false, page: 1, pageSize: 20,
       visibleCols: defaultCols,
@@ -260,6 +260,7 @@
       createdClaimStatus: 'all',
       createdDateFrom: '',
       createdDateTo: '',
+      createdDateField: 'created_at',
       createdSortBy: 'createdAt',
       createdSortDir: 'desc',
       createdPage: 1,
@@ -545,13 +546,25 @@
                 '<select class="select" id="res-prio" aria-label="' + t('priority') + '"><option value="">' + t('all_priorities') + '</option>' +
                   root.RGCrmCore.PROBLEM_PRIORITIES.map(function (p) { return '<option value="' + esc(p) + '"' + (state.priority === p ? ' selected' : '') + '>' + esc(p) + '</option>'; }).join('') +
                 '</select>' +
+                '<div class="rg-res-date-field" id="res-date-field-wrap">' +
+                  '<label class="rg-res-date-label" for="res-date-field"><span>' + (isEn ? 'Date Field (Riyadh TZ)' : 'حقل التاريخ (توقيت الرياض)') + '</span></label>' +
+                  '<select class="select" id="res-date-field" aria-label="' + (isEn ? 'Date Filter Field' : 'حقل تصفية التاريخ') + '">' +
+                    '<option value="auto"' + ((state.dateField || 'auto') === 'auto' ? ' selected' : '') + '>' + (isEn ? 'Auto (Start, or Standalone End)' : 'تلقائي (البداية، أو النهاية المستقلة)') + '</option>' +
+                    '<option value="start_date"' + (state.dateField === 'start_date' ? ' selected' : '') + '>' + (isEn ? 'Booking Start Date' : 'تاريخ بداية الحجز') + '</option>' +
+                    '<option value="end_date"' + (state.dateField === 'end_date' ? ' selected' : '') + '>' + (isEn ? 'Effective End Date' : 'تاريخ نهاية الحجز / التمديد') + '</option>' +
+                    '<option value="source_created_at"' + (state.dateField === 'source_created_at' ? ' selected' : '') + '>' + (isEn ? 'Source Created Date' : 'تاريخ الإنشاء بالمصدر') + '</option>' +
+                    '<option value="created_at"' + (state.dateField === 'created_at' ? ' selected' : '') + '>' + (isEn ? 'CRM Pull / Created Date' : 'تاريخ السحب بالنظام') + '</option>' +
+                    '<option value="updated_at"' + (state.dateField === 'updated_at' ? ' selected' : '') + '>' + (isEn ? 'Last Updated Date' : 'تاريخ آخر تحديث') + '</option>' +
+                    '<option value="action_at"' + (state.dateField === 'action_at' ? ' selected' : '') + '>' + (isEn ? 'Rejected / Cancelled Date' : 'تاريخ الإلغاء / الرفض') + '</option>' +
+                  '</select>' +
+                '</div>' +
                 '<div class="rg-res-date-field" id="res-from-wrap">' +
-                  '<label class="rg-res-date-label" for="res-from"><span>' + (isEn ? 'Start Date (Optional)' : 'من تاريخ (البداية · اختياري)') + '</span></label>' +
+                  '<label class="rg-res-date-label" for="res-from"><span>' + (isEn ? 'From Date (Optional)' : 'من تاريخ (اختياري)') + '</span></label>' +
                   '<input type="date" class="input" id="res-from" data-rg-range-pair="res-filter-range" data-rg-range-role="start" value="' + esc(state.dateFrom || '') + '" aria-label="' + t('from_date') + '">' +
                 '</div>' +
                 '<div class="rg-res-date-field" id="res-to-wrap">' +
                   '<label class="rg-res-date-label" for="res-to">' +
-                    '<span>' + (isEn ? 'End Date (Works Standalone)' : 'تاريخ النهاية (يعمل بمفرده)') + '</span>' +
+                    '<span>' + (isEn ? 'To Date (Works Standalone in Auto)' : 'إلى تاريخ (يعمل بمفرده في التلقائي)') + '</span>' +
                     '<span class="rg-res-standalone-tag" id="res-to-standalone-tag">' + (isEn ? 'Standalone ✓' : 'مستقل ✓') + '</span>' +
                   '</label>' +
                   '<input type="date" class="input" id="res-to" data-rg-range-pair="res-filter-range" data-rg-range-role="end" value="' + esc(state.dateTo || '') + '" aria-label="' + t('to_date') + '">' +
@@ -1491,20 +1504,44 @@
     var lastPaintedSearch = String(state.search || '').trim();
     var lastPaintedResNumber = String(state.reservationNumber || '').trim();
 
+    function dateFieldLabel(df) {
+      var mapAr = {
+        auto: 'التاريخ التلقائي',
+        start_date: 'تاريخ بداية الحجز',
+        end_date: 'تاريخ النهاية / التمديد',
+        source_created_at: 'تاريخ الإنشاء بالمصدر',
+        created_at: 'تاريخ السحب بالنظام',
+        updated_at: 'تاريخ آخر تحديث',
+        action_at: 'تاريخ الإلغاء / الرفض'
+      };
+      var mapEn = {
+        auto: 'Auto Date',
+        start_date: 'Start Date',
+        end_date: 'Effective End Date',
+        source_created_at: 'Source Created At',
+        created_at: 'CRM Created At',
+        updated_at: 'Last Updated At',
+        action_at: 'Action Date'
+      };
+      return isEn ? (mapEn[df] || mapEn.auto) : (mapAr[df] || mapAr.auto);
+    }
+
     function updateDateFilterHint() {
       var hintEl = container.querySelector('#res-date-filter-hint');
       var toWrap = container.querySelector('#res-to-wrap');
       var fromWrap = container.querySelector('#res-from-wrap');
+      var dfEl = document.getElementById('res-date-field');
       var fromEl = document.getElementById('res-from');
       var toEl = document.getElementById('res-to');
+      var dField = String((dfEl ? dfEl.value : state.dateField) || 'auto');
       var dFrom = String((fromEl ? fromEl.value : state.dateFrom) || '').trim();
       var dTo = String((toEl ? toEl.value : state.dateTo) || '').trim();
-      var isStandaloneEnd = Boolean(dTo && !dFrom);
+      var isStandaloneEnd = Boolean(dField === 'auto' && dTo && !dFrom && state.viewMode !== 'rejected' && state.viewMode !== 'cancelled');
       if (toWrap) toWrap.classList.toggle('is-standalone-end-active', isStandaloneEnd);
       if (fromWrap) fromWrap.classList.toggle('is-range-start-active', Boolean(dFrom));
       if (!hintEl) return;
       hintEl.classList.toggle('is-standalone-end-active', isStandaloneEnd);
-      hintEl.classList.toggle('is-range-active', Boolean(dFrom && dTo));
+      hintEl.classList.toggle('is-range-active', Boolean(dFrom || dTo));
 
       if (isStandaloneEnd) {
         hintEl.innerHTML =
@@ -1531,24 +1568,24 @@
           '<span class="rg-date-filter-dot" aria-hidden="true"></span>' +
           '<span class="rg-date-filter-text">' +
             (isEn
-              ? ('<strong>Start Date Range:</strong> Showing bookings starting from <span class="mono" dir="ltr">' + esc(dFrom) + '</span> to <span class="mono" dir="ltr">' + esc(dTo) + '</span>.')
-              : ('<strong>نطاق تاريخ البداية:</strong> عرض الحجوزات التي تبدأ من <span class="mono" dir="ltr">' + esc(dFrom) + '</span> إلى <span class="mono" dir="ltr">' + esc(dTo) + '</span>.')) +
+              ? ('<strong>' + esc(dateFieldLabel(dField)) + ' (Asia/Riyadh):</strong> Showing bookings from <span class="mono" dir="ltr">' + esc(dFrom) + '</span> to <span class="mono" dir="ltr">' + esc(dTo) + '</span>.')
+              : ('<strong>' + esc(dateFieldLabel(dField)) + ' (توقيت الرياض):</strong> عرض الحجوزات من <span class="mono" dir="ltr">' + esc(dFrom) + '</span> إلى <span class="mono" dir="ltr">' + esc(dTo) + '</span>.')) +
           '</span>';
-      } else if (dFrom) {
+      } else if (dFrom || dTo) {
         hintEl.innerHTML =
           '<span class="rg-date-filter-dot" aria-hidden="true"></span>' +
           '<span class="rg-date-filter-text">' +
             (isEn
-              ? ('<strong>Start Date Filter:</strong> Showing bookings starting from <span class="mono" dir="ltr">' + esc(dFrom) + '</span> onwards.')
-              : ('<strong>فلتر البداية فقط:</strong> عرض الحجوزات التي تبدأ من تاريخ <span class="mono" dir="ltr">' + esc(dFrom) + '</span> فأعلى.')) +
+              ? ('<strong>' + esc(dateFieldLabel(dField)) + ' (Asia/Riyadh):</strong> ' + (dFrom ? 'From <span class="mono" dir="ltr">' + esc(dFrom) + '</span>' : 'Up to <span class="mono" dir="ltr">' + esc(dTo) + '</span>') + '.')
+              : ('<strong>' + esc(dateFieldLabel(dField)) + ' (توقيت الرياض):</strong> ' + (dFrom ? 'من <span class="mono" dir="ltr">' + esc(dFrom) + '</span> فأعلى' : 'حتى <span class="mono" dir="ltr">' + esc(dTo) + '</span>') + '.')) +
           '</span>';
       } else {
         hintEl.innerHTML =
           '<span class="rg-date-filter-dot" aria-hidden="true"></span>' +
           '<span class="rg-date-filter-text">' +
             (isEn
-              ? 'Tip: <strong>End Date</strong> works independently — select it alone without a Start Date to list bookings ending on that exact date.'
-              : 'معلومة: يمكنك اختيار <strong>تاريخ النهاية</strong> بمفرده (بدون تاريخ بداية) للبحث عن الحجوزات المنتهية في هذا التاريخ المحدد.') +
+              ? 'Tip: All date filters use <strong>Asia/Riyadh (UTC+3)</strong>. In Auto mode, selecting <strong>To Date</strong> alone shows bookings ending on that exact date.'
+              : 'معلومة: جميع فلاتر التاريخ تعمل بتوقيت <strong>الرياض (UTC+3)</strong>، وفي الوضع التلقائي يمكنك اختيار <strong>إلى تاريخ</strong> بمفرده لعرض المنتهية في ذلك اليوم.') +
           '</span>';
       }
     }
@@ -1907,7 +1944,7 @@
     }
 
     var advFiltersOpen = Boolean(
-      state.branch || state.priority || state.dateFrom || state.dateTo ||
+      state.branch || state.priority || (state.dateField && state.dateField !== 'auto') || state.dateFrom || state.dateTo ||
       state.timeFrom || state.timeTo || state.unfollowedOnly || state.hasProblemsOnly || state.overdueUnpaidOnly
     );
 
@@ -1919,6 +1956,7 @@
       var advActiveCount = 0;
       if (state.branch) advActiveCount += 1;
       if (state.priority) advActiveCount += 1;
+      if (state.dateField && state.dateField !== 'auto') advActiveCount += 1;
       if (state.dateFrom) advActiveCount += 1;
       if (state.dateTo) advActiveCount += 1;
       if (state.timeFrom || state.timeTo) advActiveCount += 1;
@@ -1946,6 +1984,7 @@
           chips.push({ key: 'employeeId', label: (empChipObj && empChipObj.name) || state.employeeId });
         }
         if (state.priority) chips.push({ key: 'priority', label: (isEn ? 'Priority: ' : 'أولوية: ') + state.priority });
+        if (state.dateField && state.dateField !== 'auto') chips.push({ key: 'dateField', label: (isEn ? 'Date Field: ' : 'حقل التاريخ: ') + dateFieldLabel(state.dateField) });
         if (state.dateFrom) chips.push({ key: 'dateFrom', label: (isEn ? 'From ' : 'من ') + state.dateFrom });
         if (state.dateTo) chips.push({ key: 'dateTo', label: (isEn ? 'To ' : 'حتى ') + state.dateTo });
         if (state.timeFrom || state.timeTo) chips.push({ key: 'time', label: (state.timeFrom || '00:00') + ' - ' + (state.timeTo || '23:59') });
@@ -1975,6 +2014,7 @@
               else if (key === 'status') { state.status = ''; var sEl = document.getElementById('res-status'); if (sEl) sEl.value = ''; }
               else if (key === 'employeeId') { state.employeeId = ''; var eEl = document.getElementById('res-emp'); if (eEl) eEl.value = ''; }
               else if (key === 'priority') { state.priority = ''; var pEl = document.getElementById('res-prio'); if (pEl) pEl.value = ''; }
+              else if (key === 'dateField') { state.dateField = 'auto'; var dFldEl = document.getElementById('res-date-field'); if (dFldEl) dFldEl.value = 'auto'; }
               else if (key === 'dateFrom') { state.dateFrom = ''; var dfEl = document.getElementById('res-from'); if (dfEl) dfEl.value = ''; }
               else if (key === 'dateTo') { state.dateTo = ''; var dtEl = document.getElementById('res-to'); if (dtEl) dtEl.value = ''; }
               else if (key === 'time') { state.timeFrom = ''; state.timeTo = ''; var tf1 = document.getElementById('res-time-from'); var tf2 = document.getElementById('res-time-to'); if (tf1) tf1.value = ''; if (tf2) tf2.value = ''; }
@@ -2006,6 +2046,8 @@
       state.status = document.getElementById('res-status').value;
       state.employeeId = document.getElementById('res-emp').value;
       state.priority = document.getElementById('res-prio').value;
+      var dfSelEl = document.getElementById('res-date-field');
+      state.dateField = dfSelEl ? (dfSelEl.value || 'auto') : 'auto';
       state.dateFrom = document.getElementById('res-from').value;
       state.dateTo = document.getElementById('res-to').value;
       var tfEl = document.getElementById('res-time-field');
@@ -2077,13 +2119,13 @@
       }
     });
 
-    ['res-company', 'res-branch', 'res-status', 'res-emp', 'res-prio', 'res-from', 'res-to', 'res-time-field', 'res-time-from', 'res-time-to', 'res-unfollowed', 'res-problems', 'res-overdue-unpaid'].forEach(function (id) {
+    ['res-company', 'res-branch', 'res-status', 'res-emp', 'res-prio', 'res-date-field', 'res-from', 'res-to', 'res-time-field', 'res-time-from', 'res-time-to', 'res-unfollowed', 'res-problems', 'res-overdue-unpaid'].forEach(function (id) {
       var el = document.getElementById(id);
       if (el) el.addEventListener('change', applyFilterChange);
     });
 
     document.getElementById('res-reset-filters').addEventListener('click', function () {
-      Object.assign(state, { search: '', reservationNumber: '', company: '', branch: '', status: '', employeeId: '', priority: '', dateFrom: '', dateTo: '', timeField: 'both', timeFrom: '', timeTo: '', unfollowedOnly: false, hasProblemsOnly: false, overdueUnpaidOnly: false, sortBy: 'sourceOrder', sortDir: 'asc', explicitSort: false, page: 1 });
+      Object.assign(state, { search: '', reservationNumber: '', company: '', branch: '', status: '', employeeId: '', priority: '', dateField: 'auto', dateFrom: '', dateTo: '', timeField: 'both', timeFrom: '', timeTo: '', unfollowedOnly: false, hasProblemsOnly: false, overdueUnpaidOnly: false, sortBy: 'sourceOrder', sortDir: 'asc', explicitSort: false, page: 1 });
       document.getElementById('res-search').value = '';
       var resNumResetEl = document.getElementById('res-number-search');
       if (resNumResetEl) resNumResetEl.value = '';
@@ -2092,6 +2134,8 @@
       document.getElementById('res-status').value = '';
       document.getElementById('res-emp').value = '';
       document.getElementById('res-prio').value = '';
+      var dfResetEl = document.getElementById('res-date-field');
+      if (dfResetEl) dfResetEl.value = 'auto';
       document.getElementById('res-from').value = '';
       document.getElementById('res-to').value = '';
       if (root.RGCrmDatePicker && root.RGCrmDatePicker.enhanceAll) {
@@ -3908,7 +3952,8 @@
         ? document.activeElement.selectionStart
         : null;
 
-      var advFilterCount = (state.createdDateFrom ? 1 : 0) + (state.createdDateTo ? 1 : 0) + (curSortVal !== 'createdAt:desc' ? 1 : 0);
+      var curCreatedDateField = String(state.createdDateField || 'created_at');
+      var advFilterCount = (curCreatedDateField !== 'created_at' ? 1 : 0) + (state.createdDateFrom ? 1 : 0) + (state.createdDateTo ? 1 : 0) + (curSortVal !== 'createdAt:desc' ? 1 : 0);
       var showAdvPanel = createdAdvOpen || advFilterCount > 0;
       var isCreatedFiltered = Boolean(
         state.createdSearch ||
@@ -3931,6 +3976,7 @@
       }
       if (state.createdCompany) createdChips.push({ key: 'createdCompany', label: t('company') + ': ' + state.createdCompany });
       if (state.createdBranch) createdChips.push({ key: 'createdBranch', label: t('branch') + ': ' + state.createdBranch });
+      if (curCreatedDateField !== 'created_at') createdChips.push({ key: 'createdDateField', label: (isEn ? 'Date Field: ' : 'حقل التاريخ: ') + dateFieldLabel(curCreatedDateField) });
       if (state.createdDateFrom) createdChips.push({ key: 'createdDateFrom', label: (isEn ? 'From: ' : 'من: ') + state.createdDateFrom });
       if (state.createdDateTo) createdChips.push({ key: 'createdDateTo', label: (isEn ? 'To: ' : 'إلى: ') + state.createdDateTo });
 
@@ -3970,6 +4016,16 @@
           '</div>' +
           '<div id="res-created-adv-panel" class="rg-filter-adv-panel' + (showAdvPanel ? '' : ' hidden') + '">' +
             '<div class="rg-res-extra-filter-grid">' +
+              '<div class="rg-res-date-field">' +
+                '<label class="rg-res-date-label" for="res-created-date-field"><span>' + (isEn ? 'Date Field (Riyadh TZ)' : 'حقل التاريخ (توقيت الرياض)') + '</span></label>' +
+                '<select class="select" id="res-created-date-field" aria-label="' + (isEn ? 'Created Date Field' : 'حقل تاريخ تم الإنشاء') + '">' +
+                  '<option value="created_at"' + (curCreatedDateField === 'created_at' ? ' selected' : '') + '>' + (isEn ? 'CRM Pull / Created Date' : 'تاريخ السحب بالنظام') + '</option>' +
+                  '<option value="source_created_at"' + (curCreatedDateField === 'source_created_at' ? ' selected' : '') + '>' + (isEn ? 'Source Created Date' : 'تاريخ الإنشاء بالمصدر') + '</option>' +
+                  '<option value="start_date"' + (curCreatedDateField === 'start_date' ? ' selected' : '') + '>' + (isEn ? 'Booking Start Date' : 'تاريخ بداية الحجز') + '</option>' +
+                  '<option value="end_date"' + (curCreatedDateField === 'end_date' ? ' selected' : '') + '>' + (isEn ? 'Booking End Date' : 'تاريخ نهاية الحجز') + '</option>' +
+                  '<option value="updated_at"' + (curCreatedDateField === 'updated_at' ? ' selected' : '') + '>' + (isEn ? 'Last Updated Date' : 'تاريخ آخر تحديث') + '</option>' +
+                '</select>' +
+              '</div>' +
               '<div class="rg-res-date-field">' +
                 '<label class="rg-res-date-label" for="res-created-from"><span>' + t('from_date') + '</span></label>' +
                 '<input type="date" class="input" id="res-created-from" aria-label="' + t('from_date') + '" value="' + esc(state.createdDateFrom || '') + '">' +
@@ -4179,6 +4235,7 @@
           var k = chipBtn.getAttribute('data-chip-key');
           if (!k) return;
           if (k === 'createdClaimStatus') state.createdClaimStatus = 'all';
+          else if (k === 'createdDateField') state.createdDateField = 'created_at';
           else state[k] = '';
           state.createdPage = 1;
           if (ctx.saveRouteFilters) ctx.saveRouteFilters();
@@ -4276,6 +4333,15 @@
           refreshCreatedViewData({ forceRefresh: true });
         });
       }
+      var createdDfEl = host.querySelector('#res-created-date-field');
+      if (createdDfEl) {
+        createdDfEl.addEventListener('change', function () {
+          state.createdDateField = createdDfEl.value || 'created_at';
+          state.createdPage = 1;
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshCreatedViewData({ forceRefresh: true });
+        });
+      }
       var fromEl = host.querySelector('#res-created-from');
       if (fromEl) {
         fromEl.addEventListener('change', function () {
@@ -4312,6 +4378,7 @@
           state.createdCompany = '';
           state.createdBranch = '';
           state.createdClaimStatus = 'all';
+          state.createdDateField = 'created_at';
           state.createdDateFrom = '';
           state.createdDateTo = '';
           state.createdSortBy = 'createdAt';
@@ -4410,6 +4477,7 @@
           company: state.createdCompany || '',
           branch: state.createdBranch || '',
           claimStatus: state.createdClaimStatus || 'all',
+          dateField: state.createdDateField || 'created_at',
           dateFrom: state.createdDateFrom || '',
           dateTo: state.createdDateTo || '',
           sortBy: state.createdSortBy || 'createdAt',

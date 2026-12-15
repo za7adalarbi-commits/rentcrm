@@ -90,7 +90,8 @@ export const EXPECTED_MIGRATION_IDS = [
   '2026_11_29_015_performance_composite_indexes',
   '2026_12_09_016_kanban_categories_error_center_and_request_monitor',
   '2026_12_11_017_row_version_delta_sync_and_checkpoints_integrity',
-  '2026_12_14_018_created_reservations_workflow'
+  '2026_12_14_018_created_reservations_workflow',
+  '2026_12_15_019_autosync_modes_dates_and_indexes'
 ];
 
 export const EXPECTED_ROW_VERSION_TABLES = [

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { crmCore, generateId, parseJsonArray } from './auth.js';
 import {
+  AUTO_SYNC_MODES,
   DEFAULT_SYNC_BATCH_SIZE,
   DEFAULT_SYNC_OVERLAP_MINUTES,
   DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES,
@@ -10,8 +11,10 @@ import {
   extractSourceUpdatedTimestampMs,
   filterIncrementalRows,
   normalizeAutoSyncConfig,
+  normalizeAutoSyncMode,
   resolveSyncExecutionPlan,
   toCanonicalSyncLifecycleState,
+  type AutoSyncMode,
   type ReconciliationSummaryResult,
   type SyncCanonicalLifecycleState,
   type SyncExecutionMode
@@ -134,6 +137,8 @@ export interface SyncReconciliationReport {
   unfetchedSourceGap: number;
   syncComplete: boolean;
   verifiedAt: string;
+  unchangedCount?: number;
+  skippedNewCount?: number;
 }
 
 export interface SyncBatchPayload {
@@ -168,6 +173,9 @@ export interface SyncBatchPayload {
   duplicateSourceRowsSkipped?: number;
   isIncrementalChunk?: boolean;
   syncMode?: SyncExecutionMode | string;
+  autoSyncMode?: AutoSyncMode | string;
+  skipUnchangedExisting?: boolean;
+  preSkippedNewIds?: string[];
   batchSize?: number;
   batchNumber?: number;
   skippedCount?: number;
@@ -188,9 +196,14 @@ export interface SyncBatchPayload {
 export interface SyncIngestResult {
   syncId: string;
   status: 'success' | 'partial' | 'error';
+  ok?: boolean;
+  partial?: boolean;
   syncComplete: boolean;
   importedCount: number;
   updatedCount: number;
+  unchangedCount?: number;
+  skippedNewCount?: number;
+  skippedNewIds?: string[];
   extensionsCount: number;
   pagesFetched: number;
   durationMs: number;
@@ -233,6 +246,7 @@ export interface SyncIngestResult {
   paused?: boolean;
   lastCursor?: string;
   syncMode?: SyncExecutionMode;
+  autoSyncMode?: AutoSyncMode;
   canonicalStatus?: SyncCanonicalLifecycleState;
   batchSize?: number;
   batchNumber?: number;
@@ -1123,6 +1137,66 @@ function execExtensionUpsertBatch(
   );
 }
 
+export function hasTrackedReservationChanges(
+  incoming: Record<string, any>,
+  existing: Record<string, any> | null | undefined
+): boolean {
+  if (!existing) return true;
+  const textFields = [
+    'referenceNumber',
+    'originalStatusCode',
+    'originalStatusAr',
+    'internalStatus',
+    'customerName',
+    'customerPhone',
+    'customerEmail',
+    'customerIdNumber',
+    'companyName',
+    'companyNumber',
+    'newCompanyName',
+    'branchName',
+    'deliverBranchName',
+    'carName',
+    'plateNumber',
+    'carCategory',
+    'startDate',
+    'startTime',
+    'endDate',
+    'endTime',
+    'extendedUntilDate',
+    'extendedUntilTime',
+    'paymentMethod',
+    'paymentStatus',
+    'rccStatus',
+    'rccReason',
+    'rejectionReason',
+    'cancellationReason',
+    'deliveryFailureReason',
+    'driverNotes'
+  ];
+  for (const k of textFields) {
+    if (str(incoming[k]) !== str(existing[k])) return true;
+  }
+  const numFields = [
+    'daysCount',
+    'extendedDaysCount',
+    'totalDaysCount',
+    'baseAmount',
+    'extensionsCount',
+    'extensionsAmount',
+    'totalAmount',
+    'paidAmount',
+    'refundAmount',
+    'penaltyAmount'
+  ];
+  for (const k of numFields) {
+    if (Math.abs(num(incoming[k], 0) - num(existing[k], 0)) > 0.001) return true;
+  }
+  if (Boolean(incoming.isSourceCancelled) !== Boolean(existing.isSourceCancelled)) return true;
+  if (Boolean(incoming.isSourceRejected) !== Boolean(existing.isSourceRejected)) return true;
+  return false;
+}
+
 export async function ingestIncrementalSyncBatch(
   executor: DbExecutor,
   payload: SyncBatchPayload
@@ -1146,8 +1220,11 @@ export async function ingestIncrementalSyncBatch(
     ? Array.from(new Set(payload.backfillFailedIds.map((s) => str(s)).filter(Boolean)))
     : [];
 
+  let autoSyncMode: AutoSyncMode = normalizeAutoSyncMode(payload?.autoSyncMode);
   let importedCount = 0;
   let updatedCount = 0;
+  let unchangedCount = 0;
+  let skippedNewCount = 0;
   let extensionsCount = 0;
   let duplicateHandledCount = num(payload?.duplicateSourceRowsSkipped, 0);
   let dbTotalReservations = 0;
@@ -1180,14 +1257,36 @@ export async function ingestIncrementalSyncBatch(
     : [];
 
   const safeExec = ensureDbExecutor(executor);
+  if (payload?.autoSyncMode === undefined) {
+    try {
+      const modeRes = await safeExec.query<{ value: string }>(
+        `SELECT value FROM settings WHERE key = 'auto_sync_mode' LIMIT 1`
+      );
+      if (modeRes?.rows?.[0]?.value) {
+        autoSyncMode = normalizeAutoSyncMode(modeRes.rows[0].value);
+      }
+    } catch {
+      // Fallback to default fetch_new_and_update_existing
+    }
+  }
   const normLookupKey = (val: unknown) => str(val).replace(/^#+/, '').trim();
   const existingByNumber = new Map<string, Record<string, any>>();
   const existingBySourceId = new Map<string, Record<string, any>>();
   const existingById = new Map<string, Record<string, any>>();
   const resIdByRef = new Map<string, string>();
   const knownDbResIds = new Set<string>();
+  const skippedNewKeys = new Set<string>();
+  if (Array.isArray(payload?.preSkippedNewIds)) {
+    for (const skRaw of payload.preSkippedNewIds) {
+      const s = str(skRaw);
+      const clean = normLookupKey(s);
+      if (s) skippedNewKeys.add(s);
+      if (clean) skippedNewKeys.add(clean);
+    }
+  }
   let normalizedExts: Record<string, any>[] = [];
   let reservationBatch: Record<string, any>[] = [];
+  let upsertBatch: Record<string, any>[] = [];
   let historyBatch: Record<string, any>[] = [];
   const successfullyPersistedRes = new Set<string>();
   let persistedResList: Record<string, any>[] = [];
@@ -1390,6 +1489,15 @@ export async function ingestIncrementalSyncBatch(
           const existing = resolved.existing;
           const targetResNum = resolved.targetResNum;
 
+          // Mode 1: update_existing_only -> never insert reservations that do not already exist in CRM DB
+          if (!existing && autoSyncMode === AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY) {
+            skippedNewCount++;
+            for (const sk of [srcId, normLookupKey(srcId), rawResNum, normLookupKey(rawResNum), targetResNum, normLookupKey(targetResNum)]) {
+              if (sk) skippedNewKeys.add(sk);
+            }
+            continue;
+          }
+
           if (existing && existing.reservationNumber && existing.reservationNumber !== targetResNum && !existingByNumber.has(targetResNum) && !existingByNumber.has(normLookupKey(targetResNum))) {
             const renamed = await runWithSavepoint(
               tx,
@@ -1514,6 +1622,25 @@ export async function ingestIncrementalSyncBatch(
       }
 
       reservationBatch = Array.from(resDedupMap.values());
+      const unchangedSet = new Set<string>();
+      const skipIdenticalUpdates =
+        autoSyncMode === AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY || payload?.skipUnchangedExisting === true;
+      upsertBatch = [];
+      for (const r of reservationBatch) {
+        const existingMatch =
+          existingById.get(r.id) ||
+          existingByNumber.get(r.reservationNumber) ||
+          (r.sourceReservationId ? existingBySourceId.get(r.sourceReservationId) : undefined);
+        if (existingMatch && !hasTrackedReservationChanges(r, existingMatch)) {
+          unchangedCount++;
+          unchangedSet.add(r.id);
+          if (skipIdenticalUpdates) {
+            successfullyPersistedRes.add(str(r.reservationNumber));
+            continue;
+          }
+        }
+        upsertBatch.push(r);
+      }
 
       const recordCommittedReservationChunk = (savedRows: Record<string, any>[], upsertRows: Array<{ inserted?: boolean }>) => {
         for (const row of upsertRows) {
@@ -1525,22 +1652,13 @@ export async function ingestIncrementalSyncBatch(
           const { rawJson: _omitRaw, ...clientRes } = r;
           changedReservations.push(clientRes);
           const prev = existingByNumber.get(r.reservationNumber) || (r.sourceReservationId ? existingBySourceId.get(r.sourceReservationId) : undefined);
-          const genuinelyChanged =
-            !prev ||
-            str(prev.originalStatusCode) !== str(r.originalStatusCode) ||
-            str(prev.internalStatus) !== str(r.internalStatus) ||
-            str(prev.endDate) !== str(r.endDate) ||
-            num(prev.extensionsCount, 0) !== num(r.extensionsCount, 0) ||
-            num(prev.totalAmount, 0) !== num(r.totalAmount, 0) ||
-            prev.isSourceCancelled !== r.isSourceCancelled ||
-            prev.isSourceRejected !== r.isSourceRejected;
-          if (genuinelyChanged) {
+          if (hasTrackedReservationChanges(r, prev)) {
             mutatedReservations.push(clientRes);
           }
         }
         if (typeof payload?.onProgress === 'function') {
           try {
-            payload.onProgress(successfullyPersistedRes.size, reservationBatch.length);
+            payload.onProgress(successfullyPersistedRes.size, Math.max(upsertBatch.length, 1));
           } catch {
             // Non-fatal UI telemetry callback
           }
@@ -1549,7 +1667,7 @@ export async function ingestIncrementalSyncBatch(
 
       // Chunked UNNEST upserts for Reservations with SAVEPOINT + single-row fallback isolation + safe PK collision retry
       let resChunkIndex = 0;
-      for (const chunk of chunkList(reservationBatch, 200)) {
+      for (const chunk of chunkList(upsertBatch, 200)) {
         resChunkIndex++;
         const spChunk = `rg_res_chunk_${resChunkIndex}`;
         await trySavepoint(tx, spChunk);
@@ -1599,7 +1717,7 @@ export async function ingestIncrementalSyncBatch(
         }
       }
 
-      persistedResList = reservationBatch.filter((r) => successfullyPersistedRes.has(str(r.reservationNumber)));
+      persistedResList = upsertBatch.filter((r) => successfullyPersistedRes.has(str(r.reservationNumber)));
       if (persistedResList.length > 0) {
         await upsertCustomersFromReservationsTx(tx, persistedResList, {
           source: sourceName,
@@ -1725,9 +1843,21 @@ export async function ingestIncrementalSyncBatch(
             }
           }
 
+          // Filter out extensions whose parent reservation was intentionally skipped in update_existing_only mode
+          const extToPersist = autoSyncMode === AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY
+            ? normalizedExts.filter((ext) => {
+                const resolvedParentId = str(
+                  resIdByRef.get(ext.reservationNumber) ||
+                  resIdByRef.get(ext.sourceReservationId) ||
+                  ext.reservationId
+                );
+                return Boolean(resolvedParentId && knownDbResIds.has(resolvedParentId));
+              })
+            : normalizedExts;
+
           // Chunked UNNEST upserts for Extensions with SAVEPOINT + single-row fallback
           let extChunkIndex = 0;
-          for (const extChunk of chunkList(normalizedExts, 250)) {
+          for (const extChunk of chunkList(extToPersist, 250)) {
             extChunkIndex++;
             const spExt = `rg_ext_chunk_${extChunkIndex}`;
             await trySavepoint(tx, spExt);
@@ -1914,6 +2044,14 @@ export async function ingestIncrementalSyncBatch(
       for (const r of reservationBatch) {
         const rn = str(r.reservationNumber);
         const sid = str(r.sourceReservationId || rn);
+        if (
+          skippedNewKeys.has(sid) ||
+          skippedNewKeys.has(normLookupKey(sid)) ||
+          skippedNewKeys.has(rn) ||
+          skippedNewKeys.has(normLookupKey(rn))
+        ) {
+          continue;
+        }
         if (!verifiedNums.has(rn) && !verifiedSrcIds.has(sid) && !verifiedSrcIds.has(normLookupKey(sid))) {
           missingSet.add(sid || rn);
         }
@@ -1921,6 +2059,7 @@ export async function ingestIncrementalSyncBatch(
       for (const esid of expectedSourceIds) {
         const cleanEsid = normLookupKey(esid);
         if (excludedSrcSet.has(cleanEsid)) continue;
+        if (skippedNewKeys.has(esid) || skippedNewKeys.has(cleanEsid)) continue;
         if (!verifiedSrcIds.has(esid) && !verifiedSrcIds.has(cleanEsid) && !verifiedNums.has(esid) && !verifiedNums.has(cleanEsid)) {
           missingSet.add(esid);
         }
@@ -1947,10 +2086,38 @@ export async function ingestIncrementalSyncBatch(
           cancelledAt: row.cancelled_at ?? row.cancelledAt
         }) === 'active';
 
-      const batchActiveCount = reservationBatch.filter((r) => rowIsEligible(r)).length;
-      const sourceEligibleCount = payload?.sourceEligibleCount !== undefined
-        ? num(payload.sourceEligibleCount, 0)
-        : (expectedEligibleSourceIds.length > 0 ? expectedEligibleSourceIds.length : batchActiveCount);
+      const batchActiveCount = reservationBatch.filter((r) => {
+        const rn = str(r.reservationNumber);
+        const sid = str(r.sourceReservationId || rn);
+        if (
+          skippedNewKeys.has(sid) ||
+          skippedNewKeys.has(normLookupKey(sid)) ||
+          skippedNewKeys.has(rn) ||
+          skippedNewKeys.has(normLookupKey(rn))
+        ) {
+          return false;
+        }
+        return rowIsEligible(r);
+      }).length;
+      const effectiveExpectedEligSourceList = (expectedEligibleSourceIds.length > 0
+        ? expectedEligibleSourceIds
+        : reservationBatch
+            .filter(rowIsEligible)
+            .map((r) => str(r.sourceReservationId || r.reservationNumber))
+            .filter(Boolean)
+      ).filter((esid) => {
+        const clean = normLookupKey(esid);
+        return !excludedSrcSet.has(clean) && !skippedNewKeys.has(esid) && !skippedNewKeys.has(clean);
+      });
+
+      const sourceEligibleCount =
+        autoSyncMode === AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY
+          ? (expectedEligibleSourceIds.length > 0 || skippedNewKeys.size > 0
+              ? effectiveExpectedEligSourceList.length
+              : batchActiveCount)
+          : (payload?.sourceEligibleCount !== undefined
+              ? num(payload.sourceEligibleCount, 0)
+              : (expectedEligibleSourceIds.length > 0 ? expectedEligibleSourceIds.length : batchActiveCount));
 
       let dbEligibleCount = 0;
       let missingEligibleIds: string[] = [];
@@ -2025,18 +2192,13 @@ export async function ingestIncrementalSyncBatch(
             dbEligibleKeySet.add(normLookupKey(rn));
           }
         }
-        const expectedEligSourceList = expectedEligibleSourceIds.length > 0
-          ? expectedEligibleSourceIds
-          : reservationBatch
-              .filter(rowIsEligible)
-              .map((r) => str(r.sourceReservationId || r.reservationNumber))
-              .filter(Boolean);
+        const expectedEligSourceList = effectiveExpectedEligSourceList;
         missingEligibleIds = expectedEligSourceList.filter((esid) => {
           const clean = normLookupKey(esid);
           if (excludedSrcSet.has(clean)) return false;
           return !dbEligibleKeySet.has(esid) && !dbEligibleKeySet.has(clean);
         });
-        if (!payload?.appliedRange?.hasCustomRange) {
+        if (!payload?.appliedRange?.hasCustomRange && autoSyncMode !== AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY) {
           const expectedEligKeySet = new Set<string>();
           for (const esid of expectedEligSourceList) {
             expectedEligKeySet.add(esid);
@@ -2060,7 +2222,7 @@ export async function ingestIncrementalSyncBatch(
         eligibleCountGap = Math.max(0, batchActiveCount - dbEligibleCount);
       }
 
-      sourceEligibleCountOut = sourceEligibleCount;
+      sourceEligibleCountOut = autoSyncMode === AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY ? effectiveExpectedEligSourceList.length : sourceEligibleCount;
       dbEligibleCountOut = dbEligibleCount;
       eligibleCountGapOut = eligibleCountGap;
       missingEligibleIdsOut = missingEligibleIds;
@@ -2073,11 +2235,11 @@ export async function ingestIncrementalSyncBatch(
       const resDupPageCnt = Math.max(0, num((payload as any)?.resNonProbeDuplicatesSkipped, 0));
       const totalInSource = num(
         payload?.totalInSource,
-        reservationBatch.length + failedRecords.filter((f) => f.entityType !== 'extension').length
+        reservationBatch.length + skippedNewCount + failedRecords.filter((f) => f.entityType !== 'extension').length
       );
       const streamCommittedCnt = Math.max(0, num((payload as any)?.streamCommittedCount, 0));
       unfetchedSourceGap = (!payload?.isRetryPass && payload?.totalInSource !== undefined)
-        ? Math.max(0, totalInSource - (reservationBatch.length + streamCommittedCnt + backfillFailedIds.length + excludedCnt + rangeCnt + dedupeCollapsedCnt + resDupPageCnt))
+        ? Math.max(0, totalInSource - (reservationBatch.length + skippedNewCount + streamCommittedCnt + backfillFailedIds.length + excludedCnt + rangeCnt + dedupeCollapsedCnt + resDupPageCnt))
         : 0;
 
       const syncComplete =
@@ -2138,6 +2300,14 @@ export async function ingestIncrementalSyncBatch(
               Math.max(0, Math.round(num((payload as any)?.remainingCount, 0)))
             ]
           );
+          await tx.query(
+            `UPDATE sync_log
+             SET sync_mode = $2,
+                 unchanged_count = $3,
+                 canonical_status = $4
+             WHERE id = $1`,
+            [syncId, autoSyncMode, unchangedCount, syncComplete ? 'Completed' : 'Partial']
+          ).catch(() => undefined);
         },
         undefined
       );
@@ -2156,8 +2326,10 @@ export async function ingestIncrementalSyncBatch(
         savedOrUpdatedCount,
         importedCount,
         updatedCount,
+        unchangedCount,
+        skippedNewCount,
         dbTotalReservations,
-        sourceEligibleCount,
+        sourceEligibleCount: sourceEligibleCountOut,
         dbEligibleCount,
         eligibleCountGap,
         missingEligibleIds: missingEligibleIds.slice(0, 100),
@@ -2208,7 +2380,7 @@ export async function ingestIncrementalSyncBatch(
             fetchedCount: incomingRes.length,
             savedOrUpdatedCount,
             dbTotalReservations,
-            sourceEligibleCount,
+            sourceEligibleCount: sourceEligibleCountOut,
             dbEligibleCount,
             eligibleCountGap,
             missingEligibleIds: missingEligibleIds.slice(0, 100),
@@ -2354,9 +2526,14 @@ export async function ingestIncrementalSyncBatch(
       return {
         syncId,
         status: failedRecords.length === 0 ? 'success' : 'partial',
+        ok: failedRecords.length === 0,
+        partial: failedRecords.length > 0,
         syncComplete: failedRecords.length === 0,
         importedCount,
         updatedCount,
+        unchangedCount,
+        skippedNewCount,
+        skippedNewIds: Array.from(skippedNewKeys),
         extensionsCount,
         pagesFetched,
         durationMs: Date.now() - startMs,
@@ -2384,6 +2561,7 @@ export async function ingestIncrementalSyncBatch(
         unfetchedSourceGap: 0,
         excludedSourceIds: [],
         reconciliation: emptyReconciliation,
+        autoSyncMode,
         batchNumber: num(payload?.batchNumber, 1),
         batchSize: num(payload?.batchSize, DEFAULT_SYNC_BATCH_SIZE)
       };
@@ -2456,9 +2634,14 @@ export async function ingestIncrementalSyncBatch(
     return {
       syncId,
       status: syncComplete ? 'success' : 'partial',
+      ok: syncComplete,
+      partial: !syncComplete,
       syncComplete,
       importedCount,
       updatedCount,
+      unchangedCount,
+      skippedNewCount,
+      skippedNewIds: Array.from(skippedNewKeys),
       extensionsCount,
       pagesFetched,
       durationMs: Date.now() - startMs,
@@ -2490,6 +2673,8 @@ export async function ingestIncrementalSyncBatch(
       sourceBreakdown: payload?.sourceBreakdown,
       excludedFilteredCount: num(payload?.excludedFilteredCount, excludedSourceIds.length),
       rangeFilteredCount: num(payload?.rangeFilteredCount, 0),
+      autoSyncMode,
+      canonicalStatus: syncComplete ? 'Completed' : 'Partial',
       missingNationalIdCount: missingIdResNumsOut.length,
       missingNationalIdReservations: missingIdResNumsOut.slice(0, 20)
     };
@@ -6193,6 +6378,7 @@ interface ActiveSyncRunState {
     | 'paused'
     | 'stopping'
     | 'completed'
+    | 'partial'
     | 'cancelled'
     | 'error';
   cancelRequested: boolean;
@@ -6513,7 +6699,8 @@ async function readNormalizedSyncSettings(executor: DbExecutor) {
         'auto_sync_interval_value',
         'auto_sync_interval_unit',
         'auto_sync_interval_hours',
-        'auto_sync_interval_minutes'
+        'auto_sync_interval_minutes',
+        'auto_sync_mode'
       )`
     );
     const map: Record<string, any> = {};
@@ -6647,7 +6834,10 @@ export async function recordWorkerSyncOutcome(
     finishedAt: string;
     durationMs: number;
     ok: boolean;
+    partial?: boolean;
     cancelled?: boolean;
+    canonicalStatus?: SyncCanonicalLifecycleState;
+    autoSyncMode?: AutoSyncMode;
     runId?: string;
     apiResponseMs?: number;
     dbProcessingMs?: number;
@@ -6656,6 +6846,7 @@ export async function recordWorkerSyncOutcome(
     remainingCount?: number;
     importedCount?: number;
     updatedCount?: number;
+    unchangedCount?: number;
     extensionsCount?: number;
     errorMessage?: string;
   }
@@ -6666,15 +6857,25 @@ export async function recordWorkerSyncOutcome(
       () => readWorkerStateRow(executor)
     ], 2);
     const isCancelled = Boolean(params.cancelled);
+    const isPartial = Boolean(params.partial && !params.ok && !isCancelled);
     const prevConsec = num(prevRow?.consecutive_errors, 0);
-    const nextConsec = params.ok ? 0 : (isCancelled ? prevConsec : prevConsec + 1);
+    const nextConsec = (params.ok || isPartial) ? 0 : (isCancelled ? prevConsec : prevConsec + 1);
     const nextErrMsg = params.ok ? '' : str(params.errorMessage).slice(0, 500);
     const nextStatus = deriveWorkerStatus({
       enabled: cfg.enabled,
       isSyncing: false,
       consecutiveErrors: nextConsec,
-      lastError: isCancelled ? '' : nextErrMsg
+      lastError: (isCancelled || isPartial) ? '' : nextErrMsg
     });
+    const nextCanonical: SyncCanonicalLifecycleState = params.canonicalStatus
+      ? params.canonicalStatus
+      : isCancelled
+        ? 'Stopped'
+        : isPartial
+          ? 'Partial'
+          : params.ok
+            ? 'Completed'
+            : 'Failed';
     const nextRunAt = computeNextScheduledRunAt({
       enabled: cfg.enabled,
       intervalSeconds: cfg.intervalSeconds,
@@ -6685,7 +6886,7 @@ export async function recordWorkerSyncOutcome(
       reason:
         params.triggerType === 'manual'
           ? 'manual_completed'
-          : params.ok || isCancelled
+          : params.ok || isCancelled || isPartial
             ? 'auto_completed'
             : 'auto_error'
     });
@@ -6729,11 +6930,11 @@ export async function recordWorkerSyncOutcome(
         params.ok ? params.finishedAt : null,
         nextRunAt,
         durMs,
-        params.ok,
+        Boolean(params.ok || isPartial),
         num(params.importedCount, 0),
         num(params.updatedCount, 0),
         num(params.extensionsCount, 0),
-        params.ok || isCancelled ? 0 : 1,
+        (params.ok || isCancelled || isPartial) ? 0 : 1,
         nextConsec,
         nextErrMsg,
         params.triggerType
@@ -6760,6 +6961,19 @@ export async function recordWorkerSyncOutcome(
         Math.max(0, Math.round(num(params.failedCount, 0))),
         Math.max(0, Math.round(num(params.retryCount, 0))),
         Math.max(0, Math.round(num(params.remainingCount, 0)))
+      ]
+    ).catch(() => undefined);
+
+    await executor.query(
+      `UPDATE sync_worker_state
+       SET auto_sync_mode = $1::text,
+           last_unchanged_count = $2::int,
+           canonical_status = $3::text
+       WHERE id = 'primary'`,
+      [
+        normalizeAutoSyncMode(params.autoSyncMode ?? cfg.autoSyncMode),
+        Math.max(0, Math.round(num(params.unchangedCount, 0))),
+        nextCanonical
       ]
     ).catch(() => undefined);
   } catch {
@@ -6880,11 +7094,12 @@ export async function pullFromRentalGateDirect(
     let syncConfigOverlapMin = DEFAULT_SYNC_OVERLAP_MINUTES;
     let syncConfigDelayMs = 0;
     let excludedStatusesRaw = '';
+    let settingsAutoSyncMode = '';
     let existingPrimaryCk: any = null;
     try {
       const [cfgRes, ckRes] = await Promise.all([
         executor.query<{ key: string; value: string }>(
-          `SELECT key, value FROM settings WHERE key IN ('sync_batch_size', 'sync_page_size', 'sync_overlap_minutes', 'sync_request_delay_ms', 'excluded_statuses')`
+          `SELECT key, value FROM settings WHERE key IN ('sync_batch_size', 'sync_page_size', 'sync_overlap_minutes', 'sync_request_delay_ms', 'excluded_statuses', 'auto_sync_mode')`
         ).catch(() => ({ rows: [] as Array<{ key: string; value: string }> })),
         executor.query<any>(
           `SELECT source, last_sync_at, last_successful_at, last_cursor, last_status, meta FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
@@ -6896,11 +7111,13 @@ export async function pullFromRentalGateDirect(
         if (r.key === 'sync_overlap_minutes' && Number(r.value) >= 0) syncConfigOverlapMin = Number(r.value);
         if (r.key === 'sync_request_delay_ms' && Number(r.value) >= 0) syncConfigDelayMs = Number(r.value);
         if (r.key === 'excluded_statuses' && r.value) excludedStatusesRaw = String(r.value);
+        if (r.key === 'auto_sync_mode' && r.value) settingsAutoSyncMode = String(r.value);
       }
       existingPrimaryCk = (ckRes.rows || []).find((c: any) => str(c.source) === 'rental_gate_direct') || ckRes.rows?.[0] || null;
     } catch {
       // Non-fatal on partial mocks
     }
+    const autoSyncMode: AutoSyncMode = normalizeAutoSyncMode(payload?.autoSyncMode ?? settingsAutoSyncMode);
     const pageSize = Math.min(200, Math.max(10, Math.floor(num(payload?.pageSize ?? syncConfigPageSize, 100))));
     let excludedStatuses: string[] = [];
     if (excludedStatusesRaw) {
@@ -6939,6 +7156,8 @@ export async function pullFromRentalGateDirect(
     let streamChunkCommittedCount = 0;
     let streamChunkImportedTotal = 0;
     let streamChunkUpdatedTotal = 0;
+    let streamChunkUnchangedTotal = 0;
+    let streamChunkSkippedNewTotal = 0;
     let streamOrderCursor = 0;
     let streamEnrichedCount = 0;
     let streamUniqueCount = 0;
@@ -6957,6 +7176,7 @@ export async function pullFromRentalGateDirect(
     const streamCommittedKeys = new Set<string>();
     const streamAllKeys = new Set<string>();
     const streamEligibleKeys = new Set<string>();
+    const streamSkippedNewIds = new Set<string>();
     const streamExpectedIds: string[] = [];
     const streamExcludedSourceIds: string[] = [];
     const streamChunkFailedRecords: SyncFailedRecord[] = [];
@@ -7556,6 +7776,7 @@ export async function pullFromRentalGateDirect(
             actor,
             isIncrementalChunk: true,
             syncMode: preparedChunk.chunkIncrementalActive ? 'incremental' : plan.mode,
+            autoSyncMode,
             batchSize: plan.batchSize,
             batchNumber: nextBatchNo,
             cursor: chunkCursor,
@@ -7570,6 +7791,14 @@ export async function pullFromRentalGateDirect(
           streamChunkCommittedCount++;
           streamChunkImportedTotal += num(chunkOut.importedCount, 0);
           streamChunkUpdatedTotal += num(chunkOut.updatedCount, 0);
+          streamChunkUnchangedTotal += num(chunkOut.unchangedCount, 0);
+          streamChunkSkippedNewTotal += num(chunkOut.skippedNewCount, 0);
+          for (const sk of chunkOut.skippedNewIds || []) {
+            const s = str(sk);
+            const clean = s.replace(/^#+/, '').trim();
+            if (s) streamSkippedNewIds.add(s);
+            if (clean) streamSkippedNewIds.add(clean);
+          }
           if (Array.isArray(chunkOut.failedRecords) && chunkOut.failedRecords.length > 0) {
             for (const fr of chunkOut.failedRecords) {
               if (streamChunkFailedRecords.length < 200) streamChunkFailedRecords.push(fr);
@@ -7930,6 +8159,8 @@ export async function pullFromRentalGateDirect(
       reservations: finalCommitRes,
       extensions: dedupedExt,
       syncMode: effectiveIncrementalActive ? 'incremental' : plan.mode,
+      autoSyncMode,
+      preSkippedNewIds: Array.from(streamSkippedNewIds),
       batchSize: plan.batchSize,
       pageSize,
       batchNumber: streamChunkCommittedCount + 1,
@@ -7958,6 +8189,8 @@ export async function pullFromRentalGateDirect(
     if (streamChunkCommittedCount > 0) {
       syncResult.importedCount = streamChunkImportedTotal + num(syncResult.importedCount, 0);
       syncResult.updatedCount = streamChunkUpdatedTotal + num(syncResult.updatedCount, 0);
+      syncResult.unchangedCount = streamChunkUnchangedTotal + num(syncResult.unchangedCount, 0);
+      syncResult.skippedNewCount = streamChunkSkippedNewTotal + num(syncResult.skippedNewCount, 0);
       syncResult.savedOrUpdatedCount = syncResult.importedCount + syncResult.updatedCount;
       if (streamChunkFailedRecords.length > 0) {
         const combinedFailed = [...streamChunkFailedRecords, ...(syncResult.failedRecords || [])];
@@ -7984,13 +8217,26 @@ export async function pullFromRentalGateDirect(
       activeSyncRunState.phase = 'verifying_integrity';
     }
 
+    const allSkippedNewIds = new Set<string>(streamSkippedNewIds);
+    for (const sk of syncResult.skippedNewIds || []) {
+      const s = str(sk);
+      const clean = s.replace(/^#+/, '').trim();
+      if (s) allSkippedNewIds.add(s);
+      if (clean) allSkippedNewIds.add(clean);
+    }
+    const isSkippedNewKey = (idVal: string) => {
+      const s = str(idVal);
+      const clean = s.replace(/^#+/, '').trim();
+      return Boolean(s && (allSkippedNewIds.has(s) || allSkippedNewIds.has(clean)));
+    };
+
     // Automatic targeted recovery pass if any source or eligible booking IDs are missing/mismatched
     const recoveryTargetIds = (!appliedRange?.hasCustomRange)
       ? Array.from(new Set([
           ...(syncResult.missingSourceIds || []),
           ...(syncResult.missingEligibleIds || []),
           ...(syncResult.backfillFailedIds || [])
-        ].map((s) => str(s)).filter(Boolean)))
+        ].map((s) => str(s)).filter((s) => Boolean(s) && !isSkippedNewKey(s))))
       : [];
     if (recoveryTargetIds.length > 0 && recoveryTargetIds.length <= 100) {
       const filteredByKey = new Map<string, any>(streamKeyToRawSample);
@@ -8017,6 +8263,8 @@ export async function pullFromRentalGateDirect(
         const recoveryRes = await ingestIncrementalSyncBatch(executor, {
           source: 'rental_gate_direct',
           actor,
+          autoSyncMode,
+          preSkippedNewIds: Array.from(allSkippedNewIds),
           isFullSnapshot: false,
           isRetryPass: true,
           pagesFetched: recoveredBatch.length,
@@ -8026,6 +8274,12 @@ export async function pullFromRentalGateDirect(
           reservations: recoveredBatch,
           extensions: []
         });
+        for (const sk of recoveryRes.skippedNewIds || []) {
+          const s = str(sk);
+          const clean = s.replace(/^#+/, '').trim();
+          if (s) allSkippedNewIds.add(s);
+          if (clean) allSkippedNewIds.add(clean);
+        }
         const recSet = new Set(recoveredBatch.map((r) => str(crmCore.extractSourceReservationId(r) || crmCore.extractReservationNumber(r)).replace(/^#+/, '').trim()).filter(Boolean));
         const recFailSet = new Set((recoveryRes.failedRecords || []).map((f) => str(f.sourceReservationId || f.reservationNumber || f.identifier).replace(/^#+/, '').trim()).filter(Boolean));
         const checkDbRes = await executor.query(
@@ -8057,7 +8311,9 @@ export async function pullFromRentalGateDirect(
               if (k2) { dbEligSet.add(k2); dbEligSet.add(k2.replace(/^#+/, '').trim()); }
             }
           }
-          const nextMissingElig = filteredEligibleSourceIds.filter((esid: string) => {
+          const recoveryEligibleExpected = filteredEligibleSourceIds.filter((esid: string) => !isSkippedNewKey(esid));
+          const recoveryExpectedAll = expectedSourceIds.filter((esid: string) => !isSkippedNewKey(esid));
+          const nextMissingElig = recoveryEligibleExpected.filter((esid: string) => {
             const clean = esid.replace(/^#+/, '').trim();
             return !dbEligSet.has(esid) && !dbEligSet.has(clean);
           });
@@ -8068,11 +8324,16 @@ export async function pullFromRentalGateDirect(
             if (k1) { nextDbAllSet.add(k1); nextDbAllSet.add(k1.replace(/^#+/, '').trim()); }
             if (k2) { nextDbAllSet.add(k2); nextDbAllSet.add(k2.replace(/^#+/, '').trim()); }
           }
-          const nextMissingSrc = expectedSourceIds.filter((esid: string) => {
+          const nextMissingSrc = recoveryExpectedAll.filter((esid: string) => {
             const clean = esid.replace(/^#+/, '').trim();
             return !nextDbAllSet.has(esid) && !nextDbAllSet.has(clean);
           });
-          const nextEligGap = Math.max(Math.abs(filteredEligibleSourceIds.length - nextDbElig), nextMissingElig.length);
+          const nextSourceEligCount = autoSyncMode === AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY
+            ? recoveryEligibleExpected.length
+            : filteredEligibleSourceIds.length;
+          const nextEligGap = autoSyncMode === AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY
+            ? nextMissingElig.length
+            : Math.max(Math.abs(nextSourceEligCount - nextDbElig), nextMissingElig.length);
           const nextBackfillFailed = (syncResult.backfillFailedIds || []).filter((id) => !recSet.has(str(id).replace(/^#+/, '').trim()) || recFailSet.has(str(id).replace(/^#+/, '').trim()));
           const nextComplete =
             recoveryRes.failedRecords.length === 0 &&
@@ -8086,9 +8347,11 @@ export async function pullFromRentalGateDirect(
             ...syncResult,
             importedCount: syncResult.importedCount + recoveryRes.importedCount,
             updatedCount: syncResult.updatedCount + recoveryRes.updatedCount,
+            unchangedCount: num(syncResult.unchangedCount, 0) + num(recoveryRes.unchangedCount, 0),
+            skippedNewCount: num(syncResult.skippedNewCount, 0) + num(recoveryRes.skippedNewCount, 0),
             savedOrUpdatedCount: syncResult.savedOrUpdatedCount + recoveryRes.savedOrUpdatedCount,
             dbTotalReservations: verifyRows.length,
-            sourceEligibleCount: filteredEligibleSourceIds.length,
+            sourceEligibleCount: nextSourceEligCount,
             dbEligibleCount: nextDbElig,
             eligibleCountGap: nextEligGap,
             missingEligibleIds: nextMissingElig,
@@ -8103,9 +8366,11 @@ export async function pullFromRentalGateDirect(
               ...syncResult.reconciliation,
               importedCount: syncResult.importedCount + recoveryRes.importedCount,
               updatedCount: syncResult.updatedCount + recoveryRes.updatedCount,
+              unchangedCount: num(syncResult.unchangedCount, 0) + num(recoveryRes.unchangedCount, 0),
+              skippedNewCount: num(syncResult.skippedNewCount, 0) + num(recoveryRes.skippedNewCount, 0),
               savedOrUpdatedCount: syncResult.savedOrUpdatedCount + recoveryRes.savedOrUpdatedCount,
               dbTotalReservations: verifyRows.length,
-              sourceEligibleCount: filteredEligibleSourceIds.length,
+              sourceEligibleCount: nextSourceEligCount,
               dbEligibleCount: nextDbElig,
               eligibleCountGap: nextEligGap,
               missingEligibleIds: nextMissingElig.slice(0, 100),
@@ -8130,7 +8395,7 @@ export async function pullFromRentalGateDirect(
               'rental_gate_direct',
               syncResult.status,
               recoveryRes.finishedAt,
-              nextComplete ? '' : `فرق المستحقة (${filteredEligibleSourceIds.length}/${nextDbElig}) · مفقود ${nextMissingSrc.length}`,
+              nextComplete ? '' : `فرق المستحقة (${nextSourceEligCount}/${nextDbElig}) · مفقود ${nextMissingSrc.length}`,
               JSON.stringify(syncResult.reconciliation)
             ]
           ).catch(() => undefined);
@@ -8238,6 +8503,7 @@ export async function pullFromRentalGateDirect(
     }
 
     let createdSyncSummary: PullCreatedReservationsResult | null = null;
+    let createdSyncWarning = '';
     if (!appliedRange?.hasCustomRange && payload?.skipCreatedSync !== true) {
       try {
         createdSyncSummary = await pullCreatedReservationsAndReconcile(executor, actor, {
@@ -8247,6 +8513,7 @@ export async function pullFromRentalGateDirect(
           retryBaseDelayMs,
           maxRetries,
           strictCreatedSync: payload?.strictCreatedSync === true,
+          autoSyncMode,
           signal: runAbortController?.signal,
           baseApi,
           authHeaders
@@ -8254,6 +8521,7 @@ export async function pullFromRentalGateDirect(
         if (
           createdSyncSummary &&
           (createdSyncSummary.insertedCount > 0 ||
+            createdSyncSummary.updatedCount > 0 ||
             createdSyncSummary.transferredCount > 0 ||
             createdSyncSummary.closedCount > 0)
         ) {
@@ -8270,6 +8538,7 @@ export async function pullFromRentalGateDirect(
         if (payload?.strictCreatedSync === true) {
           throw createdErr;
         }
+        createdSyncWarning = str(createdErr?.message || 'CREATED_SYNC_PARTIAL_ERROR').slice(0, 240);
         await logBackendError(executor, 'syncService', 'createdReservationsPullWarning', createdErr).catch(() => undefined);
       }
     }
@@ -8277,6 +8546,22 @@ export async function pullFromRentalGateDirect(
     const dbProcessingMs = Math.max(1, Date.now() - dbProcessStartedMs);
     const totalDurationMs = Math.max(1, Date.now() - pullStartedMs);
     const retryCountOut = activeSyncRunState?.runId === runId ? activeSyncRunState.retryCount : 0;
+    const isMainComplete = syncResult.syncComplete !== false && syncResult.status !== 'partial';
+    const isCreatedPartial = Boolean(
+      createdSyncWarning ||
+      (createdSyncSummary &&
+        createdSyncSummary.endpointSupported !== false &&
+        (createdSyncSummary.complete === false || num(createdSyncSummary.failedChecks, 0) > 0))
+    );
+    const overallComplete = isMainComplete && !isCreatedPartial;
+    const overallStatus: 'success' | 'partial' = overallComplete ? 'success' : 'partial';
+    const canonicalOutcomeStatus: SyncCanonicalLifecycleState = overallComplete ? 'Completed' : 'Partial';
+    const partialErrorMsg = overallComplete
+      ? ''
+      : (createdSyncWarning ||
+          (isCreatedPartial ? `مزامنة تم الإنشاء غير مكتملة (فشل فحص ${num(createdSyncSummary?.failedChecks, 0)})` : '') ||
+          `مزامنة جزئية: مفقود ${num(syncResult.missingLocalCount, 0)} · فاشل ${num(syncResult.failedCount, 0)}`);
+
     if (activeSyncRunState?.runId === runId) {
       activeSyncRunState.dbProcessingMs = dbProcessingMs;
       activeSyncRunState.importedCount = num(syncResult.importedCount, 0);
@@ -8293,7 +8578,10 @@ export async function pullFromRentalGateDirect(
       startedAt: pullStartedIso,
       finishedAt: finishedIso,
       durationMs: totalDurationMs,
-      ok: true,
+      ok: overallComplete,
+      partial: !overallComplete,
+      canonicalStatus: canonicalOutcomeStatus,
+      autoSyncMode,
       runId,
       apiResponseMs,
       dbProcessingMs,
@@ -8302,16 +8590,22 @@ export async function pullFromRentalGateDirect(
       remainingCount: num(syncResult.missingLocalCount, 0),
       importedCount: syncResult.importedCount,
       updatedCount: syncResult.updatedCount,
-      extensionsCount: syncResult.extensionsCount
+      unchangedCount: num(syncResult.unchangedCount, 0),
+      extensionsCount: syncResult.extensionsCount,
+      errorMessage: partialErrorMsg
     });
     if (activeSyncRunState?.runId === runId) {
-      activeSyncRunState.phase = 'completed';
-      activeSyncRunState.canonicalStatus = 'Completed';
+      activeSyncRunState.phase = overallComplete ? 'completed' : 'partial';
+      activeSyncRunState.canonicalStatus = canonicalOutcomeStatus;
     }
     await emitSyncWorkerStatusRealtime(executor, 'syncWorkerCompleted', actor?.id || 'SYSTEM_AUTO_SYNC').catch(() => undefined);
 
     return {
       ...syncResult,
+      status: overallStatus,
+      ok: overallComplete,
+      partial: !overallComplete,
+      syncComplete: overallComplete,
       runId,
       apiResponseMs,
       dbProcessingMs,
@@ -8322,7 +8616,10 @@ export async function pullFromRentalGateDirect(
       excludedFilteredCount,
       rangeFilteredCount,
       syncMode: effectiveIncrementalActive ? 'incremental' : plan.mode,
-      canonicalStatus: 'Completed',
+      autoSyncMode,
+      unchangedCount: num(syncResult.unchangedCount, 0),
+      skippedNewCount: num(syncResult.skippedNewCount, 0),
+      canonicalStatus: canonicalOutcomeStatus,
       batchSize: plan.batchSize,
       batchNumber: streamChunkCommittedCount + 1,
       skippedCount: incrementalSkippedCount,

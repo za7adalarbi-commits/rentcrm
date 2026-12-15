@@ -292,7 +292,10 @@ test('Sandbox E2E: unified lifecycle tabs, forbidden manual reject/cancel/restor
   assert.equal(allList.success, true);
   assert.equal(
     allList.data.total,
-    activeList.data.lifecycleCounts.active + activeList.data.lifecycleCounts.rejected + activeList.data.lifecycleCounts.cancelled
+    activeList.data.lifecycleCounts.active +
+      activeList.data.lifecycleCounts.rejected +
+      activeList.data.lifecycleCounts.cancelled +
+      (activeList.data.lifecycleCounts.created || 0)
   );
   assert.equal(typeof activeList.data.lifecycleCounts.today, 'number');
   assert.equal(typeof activeList.data.lifecycleCounts.radar, 'number');

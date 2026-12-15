@@ -173,13 +173,21 @@ test('2. filterCreatedReservations supports claimStatus=claimed, employeeId, com
   );
   assert.deepEqual(claimedAg1.map((r: any) => r.id), ['RES_Q2']);
 
-  // Company + branch + date range filter
+  // Company + branch + explicit start_date range filter
   const filteredRange = crmCore.filterCreatedReservations(
     rows,
-    { company: 'الوفاق', branch: 'جدة', dateFrom: '2026-12-15', dateTo: '2026-12-15' },
+    { company: 'الوفاق', branch: 'جدة', dateField: 'start_date', dateFrom: '2026-12-15', dateTo: '2026-12-15' },
     { role: 'supervisor', employeeId: 'EMP_SUP' }
   );
   assert.deepEqual(filteredRange.map((r: any) => r.id), ['RES_Q2']);
+
+  // Default created_at date filter (Riyadh TZ) matches RES_Q2 pulled on 2026-12-14
+  const filteredCreatedAt = crmCore.filterCreatedReservations(
+    rows,
+    { company: 'الوفاق', branch: 'جدة', dateFrom: '2026-12-14', dateTo: '2026-12-14' },
+    { role: 'supervisor', employeeId: 'EMP_SUP' }
+  );
+  assert.deepEqual(filteredCreatedAt.map((r: any) => r.id), ['RES_Q2']);
 
   // Default priority ordering puts unclaimed first
   const prioritized = crmCore.filterCreatedReservations(

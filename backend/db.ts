@@ -3254,6 +3254,31 @@ $$ LANGUAGE plpgsql`;
         await tx.query(ddl);
       }
     }
+  },
+  {
+    id: '2026_12_15_019_autosync_modes_dates_and_indexes',
+    description: 'Add auto_sync_mode, sync_log & worker unchanged/canonical columns, and Riyadh-TZ date/lifecycle indexes',
+    run: async (tx) => {
+      const ddls = [
+        `INSERT INTO settings (key, value, updated_by, updated_at)
+         VALUES ('auto_sync_mode', 'fetch_new_and_update_existing', 'SYSTEM', NOW())
+         ON CONFLICT (key) DO NOTHING`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS sync_mode TEXT NOT NULL DEFAULT 'fetch_new_and_update_existing'`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS unchanged_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_log ADD COLUMN IF NOT EXISTS canonical_status TEXT NOT NULL DEFAULT ''`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS auto_sync_mode TEXT NOT NULL DEFAULT 'fetch_new_and_update_existing'`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS last_unchanged_count INTEGER NOT NULL DEFAULT 0`,
+        `ALTER TABLE sync_worker_state ADD COLUMN IF NOT EXISTS canonical_status TEXT NOT NULL DEFAULT 'Idle'`,
+        `CREATE INDEX IF NOT EXISTS idx_reservations_created_at_riyadh_date ON reservations (((created_at AT TIME ZONE 'Asia/Riyadh')::date)) WHERE deleted_at IS NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_reservations_updated_at_riyadh_date ON reservations (((updated_at AT TIME ZONE 'Asia/Riyadh')::date)) WHERE deleted_at IS NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_reservations_start_date_prefix ON reservations (LEFT(start_date, 10), source_order ASC NULLS LAST) WHERE deleted_at IS NULL`,
+        `CREATE INDEX IF NOT EXISTS idx_reservations_created_wf_created_at ON reservations (created_workflow_state, created_at DESC) WHERE deleted_at IS NULL AND created_workflow_state IN ('created', 'claimed')`,
+        `CREATE INDEX IF NOT EXISTS idx_sync_log_mode_started ON sync_log (sync_mode, started_at DESC)`
+      ];
+      for (const ddl of ddls) {
+        await tx.query(ddl);
+      }
+    }
   }
 ];
 

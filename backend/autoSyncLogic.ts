@@ -16,6 +16,24 @@ export function isShortIntervalWarning(intervalSeconds: number): boolean {
 
 export type AutoSyncUnit = 'seconds' | 'minutes' | 'hours';
 export type AutoSyncWorkerStatus = 'running' | 'stopped' | 'error';
+export const AUTO_SYNC_MODES = {
+  UPDATE_EXISTING_ONLY: 'update_existing_only',
+  FETCH_NEW_AND_UPDATE_EXISTING: 'fetch_new_and_update_existing'
+} as const;
+export type AutoSyncMode = (typeof AUTO_SYNC_MODES)[keyof typeof AUTO_SYNC_MODES];
+
+export function normalizeAutoSyncMode(rawMode: unknown): AutoSyncMode {
+  const clean = String(rawMode ?? '').trim().toLowerCase();
+  if (
+    clean === 'update_existing_only' ||
+    clean === 'update_only' ||
+    clean === 'existing_only' ||
+    clean === 'mode1'
+  ) {
+    return AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY;
+  }
+  return AUTO_SYNC_MODES.FETCH_NEW_AND_UPDATE_EXISTING;
+}
 
 export interface AutoSyncConfigNormalized {
   enabled: boolean;
@@ -24,6 +42,7 @@ export interface AutoSyncConfigNormalized {
   unit: AutoSyncUnit;
   legacyHours: number;
   legacyMinutes: number;
+  autoSyncMode: AutoSyncMode;
 }
 
 export interface AutoSyncValidationResult {
@@ -302,13 +321,15 @@ export function normalizeAutoSyncConfig(settingsMap: Record<string, any> = {}): 
   }
 
   const legacy = computeLegacyHoursMinutes(intervalSeconds);
+  const autoSyncMode = normalizeAutoSyncMode(settingsMap.auto_sync_mode ?? settingsMap.autoSyncMode);
   return {
     enabled,
     intervalSeconds,
     value,
     unit,
     legacyHours: legacy.hours,
-    legacyMinutes: legacy.minutes
+    legacyMinutes: legacy.minutes,
+    autoSyncMode
   };
 }
 
@@ -402,12 +423,14 @@ export type SyncExecutionMode = 'initial' | 'incremental' | 'reconcile';
 
 export type SyncCanonicalLifecycleState =
   | 'Idle'
+  | 'Pending'
   | 'Initializing'
   | 'Running'
   | 'Pausing'
   | 'Paused'
   | 'Stopping'
   | 'Stopped'
+  | 'Partial'
   | 'Completed'
   | 'Failed';
 
@@ -599,8 +622,14 @@ export function toCanonicalSyncLifecycleState(input: {
   ) {
     return 'Failed';
   }
+  if (phase === 'pending' || (!isSyncing && lastStatus === 'pending')) {
+    return 'Pending';
+  }
   if (phase === 'initializing' || phase === 'connecting' || phase === 'verifying_connection' || phase === 'starting') {
     return 'Initializing';
+  }
+  if (phase === 'partial' || (!isSyncing && lastStatus === 'partial')) {
+    return 'Partial';
   }
   if (phase === 'completed' || (!isSyncing && lastStatus === 'completed')) {
     return 'Completed';

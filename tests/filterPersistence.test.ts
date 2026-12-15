@@ -112,6 +112,7 @@ test('buildReservationQueryPayload strips UI-only keys and preserves backend fil
     branch: 'الرياض',
     priority: 'مرتفع',
     employeeId: 'EMP_2',
+    dateField: 'auto',
     dateFrom: '',
     dateTo: '',
     timeField: 'both',

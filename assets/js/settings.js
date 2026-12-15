@@ -227,6 +227,14 @@
     var lastSync = syncData.lastSync || null;
 
     var autoSyncEnabled = settings.auto_sync_enabled !== undefined ? Boolean(settings.auto_sync_enabled) : (syncData.autoSyncEnabled !== false);
+    var autoSyncModeVal = (root.RGCrmCore && root.RGCrmCore.normalizeAutoSyncMode)
+      ? root.RGCrmCore.normalizeAutoSyncMode(settings.auto_sync_mode !== undefined ? settings.auto_sync_mode : syncData.autoSyncMode)
+      : (String(settings.auto_sync_mode || syncData.autoSyncMode || '').trim() === 'update_existing_only' ? 'update_existing_only' : 'fetch_new_and_update_existing');
+    var formatAutoSyncModeAr = function (mode) {
+      return String(mode || '').trim() === 'update_existing_only'
+        ? 'تحديث الحجوزات الموجودة فقط'
+        : 'سحب الحجوزات الجديدة + تحديث الموجودة';
+    };
     var autoSyncNorm = (root.RGCrmCore && root.RGCrmCore.normalizeAutoSyncIntervalSeconds)
       ? root.RGCrmCore.normalizeAutoSyncIntervalSeconds({
           auto_sync_interval_seconds: settings.auto_sync_interval_seconds !== undefined ? settings.auto_sync_interval_seconds : syncData.autoSyncIntervalSeconds,
@@ -245,7 +253,9 @@
       if (sVal < 3600) return 'كل ' + Math.round(sVal / 60) + ' دقيقة';
       return 'كل ' + Math.round(sVal / 3600) + ' ساعة';
     };
-    var autoSyncBadgeText = autoSyncEnabled ? ('مفعل — ' + formatIntervalSecondsAr(autoSyncNorm.intervalSeconds)) : 'متوقف حاليًا';
+    var autoSyncBadgeText = autoSyncEnabled
+      ? ('مفعل — ' + formatIntervalSecondsAr(autoSyncNorm.intervalSeconds) + ' · ' + formatAutoSyncModeAr(autoSyncModeVal))
+      : 'متوقف حاليًا';
     var syncBatchSizeVal = Math.max(50, Math.min(2000, Number(settings.sync_batch_size !== undefined ? settings.sync_batch_size : (syncData.batchSize || 500)) || 500));
     var syncOverlapMinVal = Math.max(1, Math.min(180, Number(settings.sync_overlap_minutes !== undefined ? settings.sync_overlap_minutes : 10) || 10));
     var syncReconcileMinVal = Math.max(5, Math.min(1440, Number(settings.sync_reconcile_interval_minutes !== undefined ? settings.sync_reconcile_interval_minutes : 60) || 60));
@@ -257,12 +267,14 @@
           lifecycleStatus: syncData.lifecycleStatus || (syncData.isSyncing ? 'Running' : 'Idle'),
           isSyncing: Boolean(syncData.isSyncing),
           autoSyncEnabled: autoSyncEnabled,
+          autoSyncMode: autoSyncModeVal,
           intervalSeconds: autoSyncNorm.intervalSeconds,
           intervalValue: autoSyncNorm.value,
           intervalUnit: autoSyncNorm.unit,
           syncMode: String(syncData.syncMode || (syncData.activeRun && syncData.activeRun.mode) || 'hybrid'),
           batchSize: Number(syncData.batchSize || (syncData.activeRun && syncData.activeRun.batchSize) || syncBatchSizeVal || 500),
           batchNumber: Number(syncData.batchNumber || (syncData.activeRun && syncData.activeRun.batchNumber) || 0),
+          unchangedCount: Number(syncData.unchangedCount || (lastSync && lastSync.unchangedCount) || 0),
           skippedCount: Number(syncData.skippedCount || (lastSync && lastSync.skippedCount) || 0),
           lastRunAt: syncData.lastRunAt || (lastSync && (lastSync.startedAt || lastSync.finishedAt)) || '',
           lastSuccessAt: syncData.lastSuccessAt || '',
@@ -303,12 +315,14 @@
       }
       var map = {
         Idle: { code: 'Idle', label: 'خامل (Idle)', cls: 'status-info' },
+        Pending: { code: 'Pending', label: 'قيد الانتظار (Pending)', cls: 'status-warning' },
         Initializing: { code: 'Initializing', label: 'جارٍ التهيئة (Initializing)', cls: 'status-info' },
         Running: { code: 'Running', label: 'قيد التشغيل (Running)', cls: 'status-success' },
         Pausing: { code: 'Pausing', label: 'جارٍ الإيقاف المؤقت (Pausing)', cls: 'status-warning' },
         Paused: { code: 'Paused', label: 'متوقف مؤقتاً (Paused)', cls: 'status-warning' },
         Stopping: { code: 'Stopping', label: 'جارٍ الإيقاف (Stopping)', cls: 'status-warning' },
         Stopped: { code: 'Stopped', label: 'متوقف (Stopped)', cls: 'status-warning' },
+        Partial: { code: 'Partial', label: 'مكتمل جزئياً (Partial)', cls: 'status-warning' },
         Completed: { code: 'Completed', label: 'مكتمل (Completed)', cls: 'status-success' },
         Failed: { code: 'Failed', label: 'فشل (Failed)', cls: 'status-danger' }
       };
@@ -702,8 +716,9 @@
                 '</strong>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
-                '<span class="rg-sync-metric-k">الحجوزات (جديد / محدث / متخطى)</span>' +
-                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-imported">' + Number(workerTelemetry.importedCount || 0) + ' / ' + Number(workerTelemetry.updatedCount || 0) + ' / ' + Number(workerTelemetry.skippedCount || 0) + '</strong>' +
+                '<span class="rg-sync-metric-k">الحجوزات (جديد / محدث / بدون تغيير / متخطى)</span>' +
+                '<strong class="rg-sync-metric-v tabular-nums" id="sync-monitor-imported">' + Number(workerTelemetry.importedCount || 0) + ' / ' + Number(workerTelemetry.updatedCount || 0) + ' / ' + Number(workerTelemetry.unchangedCount || 0) + ' / ' + Number(workerTelemetry.skippedCount || 0) + '</strong>' +
+                '<span class="rg-sync-next-ts" id="sync-monitor-mode-text">' + escapeHtml(formatAutoSyncModeAr(workerTelemetry.autoSyncMode || autoSyncModeVal)) + '</span>' +
               '</div>' +
               '<div class="rg-sync-metric-card">' +
                 '<span class="rg-sync-metric-k">زمن API مقابل معالجة Neon DB</span>' +
@@ -754,6 +769,13 @@
               '</div>' +
 
               '<div class="rg-autosync-inputs-grid">' +
+                '<div class="form-group">' +
+                  '<label class="form-label" for="set-auto-sync-mode">وضع المزامنة التلقائية</label>' +
+                  '<select class="select" id="set-auto-sync-mode">' +
+                    '<option value="fetch_new_and_update_existing"' + (autoSyncModeVal === 'fetch_new_and_update_existing' ? ' selected' : '') + '>سحب الحجوزات الجديدة + تحديث الموجودة</option>' +
+                    '<option value="update_existing_only"' + (autoSyncModeVal === 'update_existing_only' ? ' selected' : '') + '>تحديث الحجوزات الموجودة فقط</option>' +
+                  '</select>' +
+                '</div>' +
                 '<div class="form-group">' +
                   '<label class="form-label" for="set-auto-sync-value">الفترة الزمنية (قيمة مخصصة)</label>' +
                   '<input class="input tabular-nums" type="number" min="1" step="1" id="set-auto-sync-value" value="' + escapeHtml(autoSyncNorm.value) + '" placeholder="مثال: 5">' +
@@ -919,7 +941,7 @@
           (syncLogs.length === 0
             ? '<div class="empty-state" style="padding:20px;">لا توجد عمليات مزامنة مسجلة بعد.</div>'
             : '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-                '<th>Run ID / المعرف</th><th>المنفذ</th><th>الحالة</th><th>مستورد / محدث / تمديد</th><th>API / DB (ms)</th><th>المدة</th><th>الصفحات</th><th>الرسالة</th><th>التوقيت</th>' +
+                '<th>Run ID / المعرف</th><th>المنفذ</th><th>الحالة</th><th>مستورد / محدث / تمديد / دون تغيير</th><th>API / DB (ms)</th><th>المدة</th><th>الصفحات</th><th>الرسالة</th><th>التوقيت</th>' +
               '</tr></thead><tbody>' +
                 syncLogs.map(function (l) {
                   var stCls = l.status === 'success' ? 'status-success' : (l.status === 'partial' ? 'status-warning' : 'status-danger');
@@ -928,7 +950,7 @@
                     '<td class="mono" dir="ltr">' + escapeHtml(l.runId || l.id) + '</td>' +
                     '<td>' + escapeHtml(l.triggeredByName || '') + '</td>' +
                     '<td><span class="status-tag ' + stCls + '">' + stText + '</span></td>' +
-                    '<td class="tabular-nums">' + Number(l.importedCount || 0) + ' / ' + Number(l.updatedCount || 0) + ' / ' + Number(l.extensionsCount || 0) + '</td>' +
+                    '<td class="tabular-nums">' + Number(l.importedCount || 0) + ' / ' + Number(l.updatedCount || 0) + ' / ' + Number(l.extensionsCount || 0) + ' / ' + Number(l.unchangedCount || 0) + '</td>' +
                     '<td class="mono tabular-nums" dir="ltr">' + (Number(l.apiResponseMs || 0) || '-') + ' / ' + (Number(l.dbProcessingMs || 0) || '-') + '</td>' +
                     '<td class="mono tabular-nums" dir="ltr">' + (Number(l.durationMs || 0) > 0 ? ((Number(l.durationMs) / 1000).toFixed(2) + 's') : '-') + '</td>' +
                     '<td class="tabular-nums">' + Number(l.pagesFetched || 0) + '</td>' +
@@ -1536,6 +1558,7 @@
       lifecycleStatus: initialSyncCanonical.code,
       isSyncing: Boolean(workerTelemetry.isSyncing),
       autoSyncEnabled: Boolean(autoSyncEnabled),
+      autoSyncMode: String(workerTelemetry.autoSyncMode || autoSyncModeVal || 'fetch_new_and_update_existing'),
       intervalSeconds: Number(workerTelemetry.intervalSeconds || autoSyncNorm.intervalSeconds || 300),
       syncMode: String(workerTelemetry.syncMode || 'hybrid'),
       batchSize: Number(workerTelemetry.batchSize || syncBatchSizeVal || 500),
@@ -1551,6 +1574,7 @@
       importedCount: Number(workerTelemetry.importedCount || 0),
       updatedCount: Number(workerTelemetry.updatedCount || 0),
       extensionsCount: Number(workerTelemetry.extensionsCount || 0),
+      unchangedCount: Number(workerTelemetry.unchangedCount || 0),
       skippedCount: Number(workerTelemetry.skippedCount || 0),
       errorCount: Number(workerTelemetry.errorCount || 0),
       failedCount: Number(workerTelemetry.failedCount || 0),
@@ -1611,7 +1635,7 @@
         return '<div class="empty-state" style="padding:20px;">لا توجد عمليات مزامنة مسجلة بعد.</div>';
       }
       return '<div class="table-wrap"><table class="data-table"><thead><tr>' +
-        '<th>Run ID / المعرف</th><th>المنفذ</th><th>الحالة</th><th>مستورد / محدث / تمديد</th><th>API / DB (ms)</th><th>المدة</th><th>الصفحات</th><th>الرسالة</th><th>التوقيت</th>' +
+        '<th>Run ID / المعرف</th><th>المنفذ</th><th>الحالة</th><th>مستورد / محدث / تمديد / دون تغيير</th><th>API / DB (ms)</th><th>المدة</th><th>الصفحات</th><th>الرسالة</th><th>التوقيت</th>' +
       '</tr></thead><tbody>' +
         list.map(function (l) {
           var stCls = l.status === 'success' ? 'status-success' : (l.status === 'partial' ? 'status-warning' : 'status-danger');
@@ -1620,7 +1644,7 @@
             '<td class="mono" dir="ltr">' + escapeHtml(l.runId || l.id) + '</td>' +
             '<td>' + escapeHtml(l.triggeredByName || '') + '</td>' +
             '<td><span class="status-tag ' + stCls + '">' + stText + '</span></td>' +
-            '<td class="tabular-nums">' + Number(l.importedCount || 0) + ' / ' + Number(l.updatedCount || 0) + ' / ' + Number(l.extensionsCount || 0) + '</td>' +
+            '<td class="tabular-nums">' + Number(l.importedCount || 0) + ' / ' + Number(l.updatedCount || 0) + ' / ' + Number(l.extensionsCount || 0) + ' / ' + Number(l.unchangedCount || 0) + '</td>' +
             '<td class="mono tabular-nums" dir="ltr">' + (Number(l.apiResponseMs || 0) || '-') + ' / ' + (Number(l.dbProcessingMs || 0) || '-') + '</td>' +
             '<td class="mono tabular-nums" dir="ltr">' + (Number(l.durationMs || 0) > 0 ? ((Number(l.durationMs) / 1000).toFixed(2) + 's') : '-') + '</td>' +
             '<td class="tabular-nums">' + Number(l.pagesFetched || 0) + '</td>' +
@@ -1637,6 +1661,7 @@
         if (workerPatch.lifecycleStatus !== undefined) monitorState.lifecycleStatus = workerPatch.lifecycleStatus;
         if (workerPatch.isSyncing !== undefined) monitorState.isSyncing = Boolean(workerPatch.isSyncing);
         if (workerPatch.autoSyncEnabled !== undefined) monitorState.autoSyncEnabled = Boolean(workerPatch.autoSyncEnabled);
+        if (workerPatch.autoSyncMode !== undefined) monitorState.autoSyncMode = String(workerPatch.autoSyncMode || monitorState.autoSyncMode);
         if (workerPatch.intervalSeconds !== undefined) monitorState.intervalSeconds = Number(workerPatch.intervalSeconds || monitorState.intervalSeconds);
         if (workerPatch.syncMode !== undefined) monitorState.syncMode = String(workerPatch.syncMode || monitorState.syncMode);
         if (workerPatch.batchSize !== undefined) monitorState.batchSize = Number(workerPatch.batchSize || monitorState.batchSize);
@@ -1652,6 +1677,7 @@
         if (workerPatch.importedCount !== undefined) monitorState.importedCount = Number(workerPatch.importedCount || 0);
         if (workerPatch.updatedCount !== undefined) monitorState.updatedCount = Number(workerPatch.updatedCount || 0);
         if (workerPatch.extensionsCount !== undefined) monitorState.extensionsCount = Number(workerPatch.extensionsCount || 0);
+        if (workerPatch.unchangedCount !== undefined) monitorState.unchangedCount = Number(workerPatch.unchangedCount || 0);
         if (workerPatch.skippedCount !== undefined) monitorState.skippedCount = Number(workerPatch.skippedCount || 0);
         if (workerPatch.errorCount !== undefined) monitorState.errorCount = Number(workerPatch.errorCount || 0);
         if (workerPatch.failedCount !== undefined) monitorState.failedCount = Number(workerPatch.failedCount || 0);
@@ -1666,9 +1692,11 @@
       }
       if (fullSyncPayload && typeof fullSyncPayload === 'object') {
         if (fullSyncPayload.lifecycleStatus) monitorState.lifecycleStatus = fullSyncPayload.lifecycleStatus;
+        if (fullSyncPayload.autoSyncMode) monitorState.autoSyncMode = String(fullSyncPayload.autoSyncMode);
         if (fullSyncPayload.syncMode) monitorState.syncMode = String(fullSyncPayload.syncMode);
         if (fullSyncPayload.batchSize !== undefined) monitorState.batchSize = Number(fullSyncPayload.batchSize || monitorState.batchSize);
         if (fullSyncPayload.batchNumber !== undefined) monitorState.batchNumber = Number(fullSyncPayload.batchNumber || 0);
+        if (fullSyncPayload.unchangedCount !== undefined) monitorState.unchangedCount = Number(fullSyncPayload.unchangedCount || 0);
         if (fullSyncPayload.skippedCount !== undefined) monitorState.skippedCount = Number(fullSyncPayload.skippedCount || 0);
       }
       if (!monitorState.autoSyncEnabled) {
@@ -1690,6 +1718,7 @@
       var lastRunEl = document.getElementById('sync-monitor-last-run');
       var nextRunWrap = document.getElementById('sync-monitor-next-run');
       var importedEl = document.getElementById('sync-monitor-imported');
+      var modeTextEl = document.getElementById('sync-monitor-mode-text');
       var apiDbEl = document.getElementById('sync-monitor-api-db-ms');
       var errDurEl = document.getElementById('sync-monitor-errors-duration');
       var retryConcEl = document.getElementById('sync-monitor-retry-concurrent');
@@ -1725,7 +1754,7 @@
       if (lastOkRunEl) lastOkRunEl.textContent = monitorState.lastSuccessfulRunId || '-';
       var ivLabel = formatIntervalSecondsAr(monitorState.intervalSeconds);
       if (intervalEl) intervalEl.textContent = ivLabel;
-      if (autoBadgeEl) autoBadgeEl.textContent = monitorState.autoSyncEnabled ? ('مفعل — ' + ivLabel) : 'متوقف حاليًا';
+      if (autoBadgeEl) autoBadgeEl.textContent = monitorState.autoSyncEnabled ? ('مفعل — ' + ivLabel + ' · ' + formatAutoSyncModeAr(monitorState.autoSyncMode)) : 'متوقف حاليًا';
       if (lastRunEl) {
         lastRunEl.textContent = monitorState.lastRunAt ? formatSettingDateTime(monitorState.lastRunAt, ctx) : 'لم يتم السحب بعد';
       }
@@ -1738,7 +1767,8 @@
           nextRunWrap.textContent = 'متوقف';
         }
       }
-      if (importedEl) importedEl.textContent = monitorState.importedCount + ' / ' + monitorState.updatedCount + ' / ' + monitorState.skippedCount;
+      if (importedEl) importedEl.textContent = monitorState.importedCount + ' / ' + monitorState.updatedCount + ' / ' + monitorState.unchangedCount + ' / ' + monitorState.skippedCount;
+      if (modeTextEl) modeTextEl.textContent = formatAutoSyncModeAr(monitorState.autoSyncMode);
       if (apiDbEl) {
         apiDbEl.textContent = (monitorState.apiResponseMs > 0 ? Math.round(monitorState.apiResponseMs) + 'ms' : '-') + ' / ' +
           (monitorState.dbProcessingMs > 0 ? Math.round(monitorState.dbProcessingMs) + 'ms' : '-');
@@ -2242,6 +2272,7 @@
 
     var autoSyncForm = document.getElementById('auto-sync-settings-form');
     var autoEnabledInput = document.getElementById('set-auto-sync-enabled');
+    var autoSyncModeSelect = document.getElementById('set-auto-sync-mode');
     var autoValueInput = document.getElementById('set-auto-sync-value');
     var autoUnitSelect = document.getElementById('set-auto-sync-unit');
     var syncBatchSizeInput = document.getElementById('set-sync-batch-size');
@@ -2254,6 +2285,10 @@
 
     function validateAutoSyncFormInputs(showErrorMsg) {
       var isEn = autoEnabledInput ? Boolean(autoEnabledInput.checked) : true;
+      var rawMode = autoSyncModeSelect ? autoSyncModeSelect.value : autoSyncModeVal;
+      var normMode = (root.RGCrmCore && root.RGCrmCore.normalizeAutoSyncMode)
+        ? root.RGCrmCore.normalizeAutoSyncMode(rawMode)
+        : (String(rawMode || '').trim() === 'update_existing_only' ? 'update_existing_only' : 'fetch_new_and_update_existing');
       var rawVal = autoValueInput ? autoValueInput.value : '';
       var rawUnit = autoUnitSelect ? autoUnitSelect.value : 'seconds';
       var check = (root.RGCrmCore && root.RGCrmCore.validateAutoSyncInterval)
@@ -2285,7 +2320,9 @@
           autoPreviewEl.classList.add('is-invalid');
         } else {
           autoPreviewEl.classList.remove('is-invalid');
-          autoPreviewEl.textContent = isEn ? ('مفعل — ' + formatIntervalSecondsAr(check.intervalSeconds)) : ('متوقف (' + formatIntervalSecondsAr(check.intervalSeconds) + ')');
+          autoPreviewEl.textContent = isEn
+            ? ('مفعل — ' + formatIntervalSecondsAr(check.intervalSeconds) + ' · ' + formatAutoSyncModeAr(normMode))
+            : ('متوقف (' + formatIntervalSecondsAr(check.intervalSeconds) + ' · ' + formatAutoSyncModeAr(normMode) + ')');
         }
       }
 
@@ -2320,6 +2357,11 @@
 
     if (autoEnabledInput) {
       autoEnabledInput.addEventListener('change', function () {
+        validateAutoSyncFormInputs(false);
+      });
+    }
+    if (autoSyncModeSelect) {
+      autoSyncModeSelect.addEventListener('change', function () {
         validateAutoSyncFormInputs(false);
       });
     }
@@ -2842,6 +2884,9 @@
       var prevBtnTxt = saveAutoBtn ? saveAutoBtn.textContent : '';
       if (saveAutoBtn) saveAutoBtn.textContent = 'جاري الحفظ والتطبيق...';
 
+      var nextAutoSyncMode = (root.RGCrmCore && root.RGCrmCore.normalizeAutoSyncMode)
+        ? root.RGCrmCore.normalizeAutoSyncMode(autoSyncModeSelect ? autoSyncModeSelect.value : autoSyncModeVal)
+        : (String(autoSyncModeSelect ? autoSyncModeSelect.value : autoSyncModeVal).trim() === 'update_existing_only' ? 'update_existing_only' : 'fetch_new_and_update_existing');
       var nextBatchSize = Math.max(50, Math.min(2000, Math.round(Number(syncBatchSizeInput ? syncBatchSizeInput.value : syncBatchSizeVal) || 500)));
       var nextOverlapMin = Math.max(1, Math.min(180, Math.round(Number(syncOverlapMinutesInput ? syncOverlapMinutesInput.value : syncOverlapMinVal) || 10)));
       var nextReconcileMin = Math.max(5, Math.min(1440, Math.round(Number(syncReconcileIntervalInput ? syncReconcileIntervalInput.value : syncReconcileMinVal) || 60)));
@@ -2850,6 +2895,7 @@
         var res = await root.RGApi.callApi('updateSettings', {
           _spamChecked: true,
           auto_sync_enabled: check.enabled,
+          auto_sync_mode: nextAutoSyncMode,
           auto_sync_interval_seconds: check.intervalSeconds,
           auto_sync_interval_value: check.value,
           auto_sync_interval_unit: check.unit,
@@ -2868,14 +2914,16 @@
           ctx.toast(errMsg, true);
           return false;
         }
+        autoSyncModeVal = nextAutoSyncMode;
         initialAutoSyncSnapshot = captureAutoSyncSnapshot();
         var nextWorkerPatch = (res.data && res.data.syncWorkerState) ? res.data.syncWorkerState : {
           autoSyncEnabled: check.enabled,
+          autoSyncMode: nextAutoSyncMode,
           intervalSeconds: check.intervalSeconds,
           status: check.enabled ? (monitorState.consecutiveErrors > 0 && monitorState.lastError ? 'error' : 'running') : 'stopped',
           nextRunAt: check.enabled ? new Date(Date.now() + check.intervalSeconds * 1000).toISOString() : ''
         };
-        updateSyncMonitorDom(nextWorkerPatch, null);
+        updateSyncMonitorDom(nextWorkerPatch, { autoSyncMode: nextAutoSyncMode });
         if (autoValidationMsgEl) {
           autoValidationMsgEl.className = 'form-success';
           autoValidationMsgEl.textContent = check.enabled
@@ -2993,6 +3041,7 @@
       if (!autoSyncForm) return '';
       return JSON.stringify({
         autoEnabled: Boolean(autoEnabledInput && autoEnabledInput.checked),
+        autoSyncMode: autoSyncModeSelect ? String(autoSyncModeSelect.value || 'fetch_new_and_update_existing') : 'fetch_new_and_update_existing',
         autoValue: autoValueInput ? String(autoValueInput.value || '') : '',
         autoUnit: autoUnitSelect ? String(autoUnitSelect.value || 'seconds') : 'seconds',
         batchSize: syncBatchSizeInput ? String(syncBatchSizeInput.value || '500') : '500',

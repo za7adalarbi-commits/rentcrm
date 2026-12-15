@@ -116,6 +116,7 @@
       createdSearch: '',
       createdCompany: '',
       createdBranch: '',
+      createdDateField: 'created_at',
       createdDateFrom: '',
       createdDateTo: '',
       createdEmployeeId: '',
@@ -129,6 +130,7 @@
     if (fuState.createdSearch === undefined) fuState.createdSearch = '';
     if (fuState.createdCompany === undefined) fuState.createdCompany = '';
     if (fuState.createdBranch === undefined) fuState.createdBranch = '';
+    if (!fuState.createdDateField) fuState.createdDateField = 'created_at';
     if (fuState.createdDateFrom === undefined) fuState.createdDateFrom = '';
     if (fuState.createdDateTo === undefined) fuState.createdDateTo = '';
     if (fuState.createdEmployeeId === undefined) fuState.createdEmployeeId = '';
@@ -753,7 +755,24 @@
       var curSortBy = String(fuState.createdSortBy || 'queueDefault');
       var curSortDir = fuState.createdSortDir === 'asc' ? 'asc' : 'desc';
       var curSortVal = curSortBy === 'queueDefault' ? 'queueDefault:desc' : (curSortBy + ':' + curSortDir);
+      var curCreatedDateField = String(fuState.createdDateField || 'created_at');
+      var createdDateFieldLabels = isEn
+        ? {
+            created_at: 'Pulled at (CRM)',
+            source_created_at: 'Created at Source',
+            start_date: 'Pickup Date',
+            end_date: 'Return Date',
+            updated_at: 'Last Updated'
+          }
+        : {
+            created_at: 'تاريخ السحب للنظام',
+            source_created_at: 'تاريخ الإنشاء بالمصدر',
+            start_date: 'تاريخ الاستلام',
+            end_date: 'تاريخ الإرجاع',
+            updated_at: 'تاريخ آخر تحديث'
+          };
       var advFilterCount =
+        (curCreatedDateField !== 'created_at' ? 1 : 0) +
         (fuState.createdDateFrom ? 1 : 0) +
         (fuState.createdDateTo ? 1 : 0) +
         (isPrivilegedViewer && fuState.createdEmployeeId ? 1 : 0) +
@@ -764,6 +783,7 @@
         (curFilter && curFilter !== 'all') ||
         fuState.createdCompany ||
         fuState.createdBranch ||
+        (curCreatedDateField !== 'created_at' && (fuState.createdDateFrom || fuState.createdDateTo)) ||
         fuState.createdDateFrom ||
         fuState.createdDateTo ||
         (isPrivilegedViewer && fuState.createdEmployeeId)
@@ -781,6 +801,9 @@
       }
       if (fuState.createdCompany) createdChips.push({ key: 'createdCompany', label: t('company') + ': ' + fuState.createdCompany });
       if (fuState.createdBranch) createdChips.push({ key: 'createdBranch', label: t('branch') + ': ' + fuState.createdBranch });
+      if (curCreatedDateField !== 'created_at') {
+        createdChips.push({ key: 'createdDateField', label: (isEn ? 'Date Field: ' : 'حقل التاريخ: ') + (createdDateFieldLabels[curCreatedDateField] || curCreatedDateField) });
+      }
       if (fuState.createdDateFrom) createdChips.push({ key: 'createdDateFrom', label: (isEn ? 'From: ' : 'من: ') + fuState.createdDateFrom });
       if (fuState.createdDateTo) createdChips.push({ key: 'createdDateTo', label: (isEn ? 'To: ' : 'إلى: ') + fuState.createdDateTo });
       if (isPrivilegedViewer && fuState.createdEmployeeId) {
@@ -826,6 +849,16 @@
           '</div>' +
           '<div id="myfu-created-adv-panel" class="rg-filter-adv-panel' + (showAdvPanel ? '' : ' hidden') + '">' +
             '<div class="rg-res-extra-filter-grid">' +
+              '<div class="rg-res-date-field">' +
+                '<label class="rg-res-date-label" for="myfu-created-date-field"><span>' + (isEn ? 'Date Field' : 'حقل التاريخ') + '</span></label>' +
+                '<select class="select" id="myfu-created-date-field" aria-label="' + (isEn ? 'Date Field' : 'حقل التاريخ') + '">' +
+                  '<option value="created_at"' + (curCreatedDateField === 'created_at' ? ' selected' : '') + '>' + esc(createdDateFieldLabels.created_at) + '</option>' +
+                  '<option value="source_created_at"' + (curCreatedDateField === 'source_created_at' ? ' selected' : '') + '>' + esc(createdDateFieldLabels.source_created_at) + '</option>' +
+                  '<option value="start_date"' + (curCreatedDateField === 'start_date' ? ' selected' : '') + '>' + esc(createdDateFieldLabels.start_date) + '</option>' +
+                  '<option value="end_date"' + (curCreatedDateField === 'end_date' ? ' selected' : '') + '>' + esc(createdDateFieldLabels.end_date) + '</option>' +
+                  '<option value="updated_at"' + (curCreatedDateField === 'updated_at' ? ' selected' : '') + '>' + esc(createdDateFieldLabels.updated_at) + '</option>' +
+                '</select>' +
+              '</div>' +
               '<div class="rg-res-date-field">' +
                 '<label class="rg-res-date-label" for="myfu-created-from"><span>' + t('from_date') + '</span></label>' +
                 '<input type="date" class="input" id="myfu-created-from" aria-label="' + t('from_date') + '" value="' + esc(fuState.createdDateFrom || '') + '">' +
@@ -1760,6 +1793,7 @@
             var k = chipBtn.getAttribute('data-chip-key');
             if (!k) return;
             if (k === 'createdFilterMode') fuState.createdFilterMode = 'all';
+            else if (k === 'createdDateField') fuState.createdDateField = 'created_at';
             else fuState[k] = '';
             fuState.createdPage = 1;
             if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
@@ -1858,6 +1892,15 @@
             loadCreatedPickupQueue({ forceRefresh: true });
           });
         }
+        var cDateFieldEl = container.querySelector('#myfu-created-date-field');
+        if (cDateFieldEl) {
+          cDateFieldEl.addEventListener('change', function () {
+            fuState.createdDateField = cDateFieldEl.value || 'created_at';
+            fuState.createdPage = 1;
+            if (ctx && ctx.saveRouteFilters) ctx.saveRouteFilters();
+            loadCreatedPickupQueue({ forceRefresh: true });
+          });
+        }
         var cFromEl = container.querySelector('#myfu-created-from');
         if (cFromEl) {
           cFromEl.addEventListener('change', function () {
@@ -1903,6 +1946,7 @@
             fuState.createdFilterMode = 'all';
             fuState.createdCompany = '';
             fuState.createdBranch = '';
+            fuState.createdDateField = 'created_at';
             fuState.createdDateFrom = '';
             fuState.createdDateTo = '';
             fuState.createdEmployeeId = '';
@@ -2057,6 +2101,7 @@
           search: fuState.createdSearch || '',
           company: fuState.createdCompany || '',
           branch: fuState.createdBranch || '',
+          dateField: fuState.createdDateField || 'created_at',
           dateFrom: fuState.createdDateFrom || '',
           dateTo: fuState.createdDateTo || '',
           employeeId: fuState.createdEmployeeId || '',

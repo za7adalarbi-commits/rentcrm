@@ -1,5 +1,10 @@
 import { crmCore, generateId, parseJsonArray } from './auth.js';
-import { extractSourceUpdatedTimestampMs } from './autoSyncLogic.js';
+import {
+  AUTO_SYNC_MODES,
+  extractSourceUpdatedTimestampMs,
+  normalizeAutoSyncMode,
+  type AutoSyncMode
+} from './autoSyncLogic.js';
 import { recordChangeEvent } from './changeTracker.js';
 import { upsertCustomersFromReservationsTx } from './customerHelpers.js';
 import {
@@ -748,15 +753,18 @@ export async function ingestCreatedChunkTx(
   rawRows: any[],
   actor: { id: string; name: string },
   seenSourceIds: Set<string>,
-  nowIso: string
-): Promise<{ inserted: number; updated: number; skippedNonCreated: number; syncedIds: string[] }> {
+  nowIso: string,
+  opts: { autoSyncMode?: AutoSyncMode } = {}
+): Promise<{ inserted: number; updated: number; skippedNonCreated: number; skippedNew: number; syncedIds: string[] }> {
+  const autoSyncMode = normalizeAutoSyncMode(opts.autoSyncMode);
   if (!Array.isArray(rawRows) || rawRows.length === 0) {
-    return { inserted: 0, updated: 0, skippedNonCreated: 0, syncedIds: [] };
+    return { inserted: 0, updated: 0, skippedNonCreated: 0, skippedNew: 0, syncedIds: [] };
   }
 
   let inserted = 0;
   let updated = 0;
   let skippedNonCreated = 0;
+  let skippedNew = 0;
   const syncedIds: string[] = [];
 
   await withTransientTransactionRetry(executor, async (tx) => {
@@ -899,6 +907,8 @@ export async function ingestCreatedChunkTx(
             createdAt: nowIso
           });
         }
+      } else if (autoSyncMode === AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY) {
+        skippedNew++;
       } else {
         await tx.query(
           `INSERT INTO reservations (
@@ -1044,7 +1054,7 @@ export async function ingestCreatedChunkTx(
     }
   });
 
-  return { inserted, updated, skippedNonCreated, syncedIds };
+  return { inserted, updated, skippedNonCreated, skippedNew, syncedIds };
 }
 
 export async function reconcilePendingCreatedWithApi(
@@ -1176,6 +1186,8 @@ export interface PullCreatedReservationsResult {
   insertedCount: number;
   updatedCount: number;
   skippedNonCreated: number;
+  skippedNewCount?: number;
+  autoSyncMode?: AutoSyncMode;
   pagesFetched: number;
   reconcileCheckedCount: number;
   transferredCount: number;
@@ -1195,11 +1207,13 @@ export async function pullCreatedReservationsAndReconcile(
     retryBaseDelayMs?: number;
     maxRetries?: number;
     strictCreatedSync?: boolean;
+    autoSyncMode?: AutoSyncMode | string;
     signal?: AbortSignal;
     baseApi?: string;
     authHeaders?: Record<string, string>;
   } = {}
 ): Promise<PullCreatedReservationsResult> {
+  const autoSyncMode = normalizeAutoSyncMode(opts.autoSyncMode);
   const safeExec = ensureDbExecutor(executor);
   const fetchFn = opts.fetchFn || fetch;
   let baseApi = str(opts.baseApi);
@@ -1238,6 +1252,7 @@ export async function pullCreatedReservationsAndReconcile(
   let insertedCount = 0;
   let updatedCount = 0;
   let skippedNonCreated = 0;
+  let skippedNewCount = 0;
   let complete = true;
   let endpointSupported = true;
   const nowIso = new Date().toISOString();
@@ -1304,10 +1319,11 @@ export async function pullCreatedReservationsAndReconcile(
 
     // Stream-commit each page directly to PostgreSQL without accumulating all pages in memory
     if (parsed.rows.length > 0) {
-      const chunkRes = await ingestCreatedChunkTx(safeExec, parsed.rows, actor, seenCreatedSourceIds, nowIso);
+      const chunkRes = await ingestCreatedChunkTx(safeExec, parsed.rows, actor, seenCreatedSourceIds, nowIso, { autoSyncMode });
       insertedCount += chunkRes.inserted;
       updatedCount += chunkRes.updated;
       skippedNonCreated += chunkRes.skippedNonCreated;
+      skippedNewCount += chunkRes.skippedNew;
     }
 
     // Release page payload reference promptly
@@ -1373,6 +1389,8 @@ export async function pullCreatedReservationsAndReconcile(
     insertedCount,
     updatedCount,
     skippedNonCreated,
+    skippedNewCount,
+    autoSyncMode,
     pagesFetched,
     reconcileCheckedCount,
     transferredCount,

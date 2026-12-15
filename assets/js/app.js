@@ -35,6 +35,7 @@
               status: r.status || '',
               employeeId: r.employeeId || '',
               priority: r.priority || '',
+              dateField: r.dateField || 'auto',
               dateFrom: r.dateFrom || '',
               dateTo: r.dateTo || '',
               timeField: r.timeField || 'both',
@@ -90,6 +91,7 @@
           createdSearch: state.myFollowUps.createdSearch || '',
           createdCompany: state.myFollowUps.createdCompany || '',
           createdBranch: state.myFollowUps.createdBranch || '',
+          createdDateField: state.myFollowUps.createdDateField || 'created_at',
           createdDateFrom: state.myFollowUps.createdDateFrom || '',
           createdDateTo: state.myFollowUps.createdDateTo || '',
           createdEmployeeId: state.myFollowUps.createdEmployeeId || '',
@@ -148,6 +150,9 @@
         if (!restoredResFilters.viewMode || restoredResFilters.viewMode === 'active') {
           restoredResFilters.viewMode = 'all';
         }
+        if (!restoredResFilters.dateField) {
+          restoredResFilters.dateField = 'auto';
+        }
         state.reservations = restoredResFilters;
       }
       if (f.problems && typeof f.problems === 'object' && !state.problems) {
@@ -165,6 +170,7 @@
           createdSearch: '',
           createdCompany: '',
           createdBranch: '',
+          createdDateField: 'created_at',
           createdDateFrom: '',
           createdDateTo: '',
           createdEmployeeId: '',

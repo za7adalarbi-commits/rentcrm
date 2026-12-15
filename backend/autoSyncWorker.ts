@@ -62,7 +62,8 @@ async function readSettingsMapForWorker(executor: DbExecutor): Promise<Record<st
       'sync_batch_size',
       'sync_overlap_minutes',
       'sync_request_delay_ms',
-      'sync_reconcile_interval_minutes'
+      'sync_reconcile_interval_minutes',
+      'auto_sync_mode'
     )`
   );
   const out: Record<string, any> = {};
@@ -233,7 +234,7 @@ export async function runAutoSyncCycle(
       const syncResult = await pullFromRentalGateDirect(
         executor,
         SYSTEM_SYNC_ACTOR,
-        { triggerType: 'auto', syncMode: 'hybrid' },
+        { triggerType: 'auto', syncMode: 'hybrid', autoSyncMode: cfg.autoSyncMode },
         fetchFn
       );
       const reconcileIntervalMin = Math.max(

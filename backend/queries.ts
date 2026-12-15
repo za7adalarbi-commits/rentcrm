@@ -46,6 +46,7 @@ import {
   getSetupCapabilities as readSetupCapabilities
 } from './setupService.js';
 import {
+  AUTO_SYNC_MODES,
   DEFAULT_AUTO_SYNC_SECONDS,
   DEFAULT_SYNC_BATCH_SIZE,
   DEFAULT_SYNC_OVERLAP_MINUTES,
@@ -53,6 +54,7 @@ import {
   computeNextScheduledRunAt,
   deriveWorkerStatus,
   normalizeAutoSyncConfig,
+  normalizeAutoSyncMode,
   toCanonicalSyncLifecycleState,
   validateAutoSyncSettingsInput
 } from './autoSyncLogic.js';
@@ -1292,9 +1294,27 @@ export async function getDashboard(
         typeof crmCore.canUserViewSubSection !== 'function' ||
         crmCore.canUserViewSubSection(session.user, 'sub_view_myfu_created') ||
         crmCore.canUserViewSubSection(session.user, 'sub_view_created_tab');
-      const createdQueueScopeClause = isPrivilegedCreatedViewer
-        ? `deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed')`
-        : `deleted_at IS NULL AND COALESCE(created_workflow_state, '') IN ('created', 'claimed') AND (COALESCE(created_claimed_by_id, '') = '' OR created_claimed_by_id = $1)`;
+      const createdQueueParams: any[] = [session.user.id];
+      const createdQueueClauses: string[] = [
+        `deleted_at IS NULL`,
+        `COALESCE(created_workflow_state, '') IN ('created', 'claimed')`
+      ];
+      if (!isPrivilegedCreatedViewer) {
+        createdQueueClauses.push(`(COALESCE(created_claimed_by_id, '') = '' OR created_claimed_by_id = $1)`);
+      }
+      if (dateFrom) {
+        createdQueueParams.push(dateFrom);
+        createdQueueClauses.push(
+          `created_at >= (($${createdQueueParams.length}::text || ' 00:00:00')::timestamp AT TIME ZONE 'Asia/Riyadh')`
+        );
+      }
+      if (dateTo) {
+        createdQueueParams.push(dateTo);
+        createdQueueClauses.push(
+          `created_at < ((($${createdQueueParams.length}::text || ' 00:00:00')::timestamp AT TIME ZONE 'Asia/Riyadh') + INTERVAL '1 day')`
+        );
+      }
+      const createdQueueScopeClause = createdQueueClauses.join(' AND ');
 
       const [
         resTotalsQuery,
@@ -1370,7 +1390,7 @@ export async function getDashboard(
                  COUNT(*) FILTER (WHERE COALESCE(created_claimed_by_id, '') <> '')::text AS team_claimed_cnt
                FROM reservations
                WHERE ${createdQueueScopeClause}`,
-              [session.user.id]
+              createdQueueParams
             ).catch(() => ({ rows: [{ total_cnt: '0', unclaimed_cnt: '0', my_claimed_cnt: '0', team_claimed_cnt: '0' }] }))
           : Promise.resolve({ rows: [{ total_cnt: '0', unclaimed_cnt: '0', my_claimed_cnt: '0', team_claimed_cnt: '0' }], rowCount: 1 })
       ], 3);
@@ -1696,6 +1716,7 @@ export async function getAppBootstrap(
       customer_notes_config: customerNotesConfig,
       gas_webapp_url: serverCfg.gasWebAppUrl,
       auto_sync_enabled: settings.auto_sync_enabled !== false,
+      auto_sync_mode: normalizeAutoSyncMode(settings.auto_sync_mode),
       auto_sync_interval_hours: syncInterval.hours,
       auto_sync_interval_minutes: syncInterval.minutes,
       hasRgToken: Boolean(serverCfg.rgToken || serverCfg.gasWebAppUrl),
@@ -1729,6 +1750,76 @@ export async function getAppBootstrap(
 
 // ---------- RESERVATIONS (100k+ SCALABLE PARAMETERIZED SQL) ----------
 
+function normalizeRiyadhYmdParam(raw: unknown): string {
+  const s = str(raw).trim();
+  if (!s) return '';
+  if (typeof crmCore?.toRiyadhDateStr === 'function') {
+    return str(crmCore.toRiyadhDateStr(s));
+  }
+  const iso = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return iso ? iso[1] : '';
+}
+
+function normalizeQueryDateField(
+  raw: unknown
+): 'auto' | 'start_date' | 'end_date' | 'source_created_at' | 'created_at' | 'updated_at' | 'action_at' {
+  const f = str(raw).toLowerCase();
+  if (
+    f === 'start_date' ||
+    f === 'end_date' ||
+    f === 'source_created_at' ||
+    f === 'created_at' ||
+    f === 'updated_at' ||
+    f === 'action_at'
+  ) {
+    return f;
+  }
+  return 'auto';
+}
+
+function pgTextTimestampToRiyadhDateExpr(colExpr: string): string {
+  return `(CASE
+    WHEN NULLIF(BTRIM(COALESCE(${colExpr}, '')), '') IS NULL THEN ''
+    WHEN ${colExpr} ~ '^\\d{4}-\\d{2}-\\d{2}[T ].*(Z|[+-]\\d{2}:?\\d{2})$'
+      THEN to_char((${colExpr})::timestamptz AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD')
+    ELSE LEFT(BTRIM(${colExpr}), 10)
+  END)`;
+}
+
+function pushRiyadhTimestamptzDateRange(
+  clauses: string[],
+  params: any[],
+  colExpr: string,
+  dateFrom: string,
+  dateTo: string
+): void {
+  if (dateFrom) {
+    params.push(dateFrom);
+    clauses.push(`${colExpr} >= (($${params.length}::text || ' 00:00:00')::timestamp AT TIME ZONE 'Asia/Riyadh')`);
+  }
+  if (dateTo) {
+    params.push(dateTo);
+    clauses.push(`${colExpr} < ((($${params.length}::text || ' 00:00:00')::timestamp AT TIME ZONE 'Asia/Riyadh') + INTERVAL '1 day')`);
+  }
+}
+
+function pushTextDateRange(
+  clauses: string[],
+  params: any[],
+  dateExpr: string,
+  dateFrom: string,
+  dateTo: string
+): void {
+  if (dateFrom) {
+    params.push(dateFrom);
+    clauses.push(`(${dateExpr} <> '' AND ${dateExpr} >= $${params.length})`);
+  }
+  if (dateTo) {
+    params.push(dateTo);
+    clauses.push(`(${dateExpr} <> '' AND ${dateExpr} <= $${params.length})`);
+  }
+}
+
 export async function getReservations(
   executor: DbExecutor,
   session: AuthSession,
@@ -1756,7 +1847,7 @@ export async function getReservations(
     clauses.push(`(${SQL_REJECTED_TAB_CONDITION} OR ${SQL_CANCELLED_CONDITION})`);
   } else if (lifecycle !== 'all') {
     clauses.push(`${SQL_ACTIVE_CONDITION} AND COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed')`);
-  } else if (!toBool(payload.includeCreatedPending)) {
+  } else if (toBool(payload.excludeCreatedPending)) {
     clauses.push(`COALESCE(r.created_workflow_state, '') NOT IN ('created', 'claimed')`);
   }
 
@@ -1834,21 +1925,59 @@ export async function getReservations(
     )`);
   }
 
-  const dateFrom = str(payload.dateFrom).slice(0, 10);
-  const dateTo = str(payload.dateTo).slice(0, 10);
-  if (dateFrom && dateTo) {
-    params.push(dateFrom);
-    clauses.push(`r.start_date >= $${params.length}`);
-    params.push(dateTo);
-    clauses.push(`r.start_date <= $${params.length}`);
-  } else if (dateFrom) {
-    params.push(dateFrom);
-    clauses.push(`r.start_date >= $${params.length}`);
-  } else if (dateTo) {
-    params.push(dateTo);
-    clauses.push(
-      `LEFT(COALESCE(NULLIF(r.extended_until_date, ''), NULLIF(r.end_date, ''), NULLIF(r.original_end_date, '')), 10) = $${params.length}`
-    );
+  const dateField = normalizeQueryDateField(payload.dateField);
+  const dateFrom = normalizeRiyadhYmdParam(payload.dateFrom);
+  const dateTo = normalizeRiyadhYmdParam(payload.dateTo);
+  if (dateFrom || dateTo) {
+    if (dateField === 'created_at') {
+      pushRiyadhTimestamptzDateRange(clauses, params, 'r.created_at', dateFrom, dateTo);
+    } else if (dateField === 'updated_at') {
+      pushRiyadhTimestamptzDateRange(clauses, params, 'r.updated_at', dateFrom, dateTo);
+    } else if (dateField === 'source_created_at') {
+      const srcExpr = `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.source_created_at')}, ''), to_char(r.created_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'))`;
+      pushTextDateRange(clauses, params, srcExpr, dateFrom, dateTo);
+    } else if (dateField === 'end_date') {
+      const effEndExpr = `LEFT(COALESCE(NULLIF(r.extended_until_date, ''), NULLIF(r.end_date, ''), NULLIF(r.original_end_date, '')), 10)`;
+      pushTextDateRange(clauses, params, effEndExpr, dateFrom, dateTo);
+    } else if (dateField === 'action_at') {
+      const actionExpr = lifecycle === 'rejected'
+        ? `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.rejected_at')}, ''), to_char(r.updated_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'), LEFT(COALESCE(r.start_date, ''), 10))`
+        : lifecycle === 'cancelled'
+          ? `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.cancelled_at')}, ''), to_char(r.updated_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'), LEFT(COALESCE(r.start_date, ''), 10))`
+          : `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.rejected_at')}, ''), NULLIF(${pgTextTimestampToRiyadhDateExpr('r.cancelled_at')}, ''), to_char(r.updated_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'), LEFT(COALESCE(r.start_date, ''), 10))`;
+      pushTextDateRange(clauses, params, actionExpr, dateFrom, dateTo);
+    } else if (dateField === 'start_date') {
+      if (dateFrom) {
+        params.push(dateFrom);
+        clauses.push(`r.start_date >= $${params.length}`);
+      }
+      if (dateTo) {
+        params.push(dateTo);
+        clauses.push(`r.start_date <= $${params.length}`);
+      }
+    } else if (lifecycle === 'created') {
+      pushRiyadhTimestamptzDateRange(clauses, params, 'r.created_at', dateFrom, dateTo);
+    } else if (lifecycle === 'rejected' || lifecycle === 'cancelled' || lifecycle === 'inactive') {
+      const actionAutoExpr = lifecycle === 'rejected'
+        ? `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.rejected_at')}, ''), to_char(r.updated_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'), LEFT(COALESCE(r.start_date, ''), 10))`
+        : lifecycle === 'cancelled'
+          ? `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.cancelled_at')}, ''), to_char(r.updated_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'), LEFT(COALESCE(r.start_date, ''), 10))`
+          : `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.rejected_at')}, ''), NULLIF(${pgTextTimestampToRiyadhDateExpr('r.cancelled_at')}, ''), to_char(r.updated_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'), LEFT(COALESCE(r.start_date, ''), 10))`;
+      pushTextDateRange(clauses, params, actionAutoExpr, dateFrom, dateTo);
+    } else if (dateFrom && dateTo) {
+      params.push(dateFrom);
+      clauses.push(`r.start_date >= $${params.length}`);
+      params.push(dateTo);
+      clauses.push(`r.start_date <= $${params.length}`);
+    } else if (dateFrom) {
+      params.push(dateFrom);
+      clauses.push(`r.start_date >= $${params.length}`);
+    } else if (dateTo) {
+      params.push(dateTo);
+      clauses.push(
+        `LEFT(COALESCE(NULLIF(r.extended_until_date, ''), NULLIF(r.end_date, ''), NULLIF(r.original_end_date, '')), 10) = $${params.length}`
+      );
+    }
   }
 
   if (toBool(payload.hasProblem) || toBool(payload.hasProblemsOnly)) {
@@ -2034,6 +2163,7 @@ export async function getReservations(
     const timeField = str(payload.timeField || 'both').toLowerCase();
     const filtered = crmCore.filterReservations(mappedItems, [], {
       lifecycle: str(payload.lifecycle || 'active').toLowerCase(),
+      excludeCreatedPending: toBool(payload.excludeCreatedPending),
       search: str(payload.search),
       reservationNumber: resNumberQuery,
       companyNumber: str(payload.companyNumber),
@@ -2042,6 +2172,9 @@ export async function getReservations(
       rejectionReason: str(payload.rejectionReason),
       cancellationReason: str(payload.cancellationReason),
       confirmedByEmployee: str(payload.confirmedByEmployee || payload.actionByEmployee),
+      dateFrom,
+      dateTo,
+      dateField,
       timeField,
       timeFrom: str(payload.timeFrom),
       timeTo: str(payload.timeTo),
@@ -6069,6 +6202,7 @@ export async function getSettings(executor: DbExecutor, session: AuthSession) {
     gas_webapp_url: serverCfg.gasWebAppUrl,
     rg_api_base_url: serverCfg.rgApiBaseUrl,
     auto_sync_enabled: syncCfg.enabled,
+    auto_sync_mode: syncCfg.autoSyncMode,
     auto_sync_interval_seconds: syncCfg.intervalSeconds,
     auto_sync_interval_value: syncCfg.value,
     auto_sync_interval_unit: syncCfg.unit,
@@ -6121,6 +6255,7 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
     payload.allow_agent_view_all !== undefined ||
     payload.default_language !== undefined ||
     payload.auto_sync_enabled !== undefined ||
+    payload.auto_sync_mode !== undefined ||
     payload.ui_simplification !== undefined ||
     payload.role_ui_defaults !== undefined ||
     payload.stats_control_config !== undefined ||
@@ -6162,6 +6297,9 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
   if (typeof payload.allow_agent_view_all === 'boolean') updates.push(['allow_agent_view_all', String(payload.allow_agent_view_all)]);
   if (payload.default_language) updates.push(['default_language', str(payload.default_language)]);
   if (typeof payload.auto_sync_enabled === 'boolean') updates.push(['auto_sync_enabled', String(payload.auto_sync_enabled)]);
+  if (payload.auto_sync_mode !== undefined) {
+    updates.push(['auto_sync_mode', normalizeAutoSyncMode(payload.auto_sync_mode)]);
+  }
   if (payload.ui_simplification !== undefined) {
     const normUi = crmCore.normalizeUiSimplificationSettings(payload.ui_simplification);
     updates.push(['ui_simplification', JSON.stringify(normUi)]);
@@ -6294,7 +6432,9 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
     }
   });
 
-  if (typeof payload.auto_sync_enabled === 'boolean' || hasAutoSyncIntervalChange) {
+  invalidateScopes(executor, ['settings', 'dashboard', 'reports', 'sync']);
+
+  if (typeof payload.auto_sync_enabled === 'boolean' || hasAutoSyncIntervalChange || payload.auto_sync_mode !== undefined) {
     try {
       const [freshMap, prevWorker] = await runBoundedPromises([
         () => getSettingsMap(executor),
@@ -6323,6 +6463,7 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
         `UPDATE sync_worker_state
          SET status = $1::text,
              auto_sync_enabled = $2::boolean,
+             auto_sync_mode = $7::text,
              interval_seconds = $3::int,
              interval_value = $4::int,
              interval_unit = $5::text,
@@ -6330,7 +6471,7 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
              consecutive_errors = CASE WHEN $2::boolean THEN consecutive_errors ELSE 0 END,
              updated_at = NOW()
          WHERE id = 'primary'`,
-        [nextStatus, finalCfg.enabled, finalCfg.intervalSeconds, finalCfg.value, finalCfg.unit, nextRunAt]
+        [nextStatus, finalCfg.enabled, finalCfg.intervalSeconds, finalCfg.value, finalCfg.unit, nextRunAt, finalCfg.autoSyncMode]
       ).catch(() => undefined);
       notifyAutoSyncConfigChanged();
       void emitSyncWorkerStatusRealtime(executor, 'syncWorkerConfigUpdated', session.user.id).catch(() => undefined);
@@ -6339,7 +6480,6 @@ export async function updateSettings(executor: DbExecutor, session: AuthSession,
     }
   }
 
-  invalidateScopes(executor, ['settings', 'dashboard', 'reports', 'sync']);
   void flushSheetsMirrorOutbox(executor).catch(() => undefined);
   const settingsOut = await getSettings(executor, session);
   const settingsEvent = settingsEventRef.current;
@@ -6791,17 +6931,25 @@ function buildWorkerTelemetrySummary(
     isSyncing,
     pauseRequested: activeRun?.pauseRequested,
     cancelRequested: activeRun?.cancelRequested,
-    lastStatus: str(latestLog?.status || ''),
+    lastStatus: str(latestLog?.status || workerRow?.canonical_status || ''),
     lastError
   });
+
+  const resolvedAutoSyncMode = normalizeAutoSyncMode(workerRow?.auto_sync_mode ?? syncCfg.autoSyncMode);
+  const unchangedCount = workerRow?.last_run_at
+    ? num(workerRow?.last_unchanged_count, 0)
+    : num((latestLog as any)?.unchangedCount, 0);
 
   return {
     status,
     lifecycleStatus,
-    syncMode: activeRun?.syncMode || str((latestLog as any)?.syncMode || ''),
+    canonicalStatus: lifecycleStatus,
+    autoSyncMode: resolvedAutoSyncMode,
+    syncMode: activeRun?.syncMode || str((latestLog as any)?.syncMode || resolvedAutoSyncMode),
     batchSize: activeRun?.batchSize || 0,
     batchNumber: activeRun?.batchNumber || 0,
     skippedCount: activeRun?.skippedCount || 0,
+    unchangedCount,
     isSyncing,
     autoSyncEnabled: syncCfg.enabled,
     intervalSeconds: syncCfg.intervalSeconds,
@@ -6852,8 +7000,11 @@ export async function getSyncStatus(executor: DbExecutor, session: AuthSession) 
     triggeredById: str(s.triggered_by_id),
     triggeredByName: str(s.triggered_by_name),
     status: str(s.status),
+    syncMode: str(s.sync_mode || ''),
+    canonicalStatus: str(s.canonical_status || ''),
     importedCount: num(s.imported_count),
     updatedCount: num(s.updated_count),
+    unchangedCount: num(s.unchanged_count),
     extensionsCount: num(s.extensions_count),
     pagesFetched: num(s.pages_fetched),
     errorMessage: str(s.error_message),
@@ -6894,6 +7045,7 @@ export async function getSyncStatus(executor: DbExecutor, session: AuthSession) 
     hasToken: Boolean(serverCfg.rgToken || serverCfg.gasWebAppUrl),
     hasDirectToken: Boolean(serverCfg.rgToken),
     autoSyncEnabled: syncCfg.enabled,
+    autoSyncMode: worker.autoSyncMode,
     autoSyncIntervalSeconds: syncCfg.intervalSeconds,
     autoSyncIntervalValue: syncCfg.value,
     autoSyncIntervalUnit: syncCfg.unit,
@@ -6901,10 +7053,12 @@ export async function getSyncStatus(executor: DbExecutor, session: AuthSession) 
     autoSyncIntervalMinutes: syncInterval.minutes,
     workerStatus: worker.status,
     lifecycleStatus: worker.lifecycleStatus,
+    canonicalStatus: worker.canonicalStatus,
     syncMode: worker.syncMode,
     batchSize: worker.batchSize,
     batchNumber: worker.batchNumber,
     skippedCount: worker.skippedCount,
+    unchangedCount: worker.unchangedCount,
     isSyncing: worker.isSyncing,
     currentRunId: worker.currentRunId,
     lastSuccessfulRunId: worker.lastSuccessfulRunId,
@@ -11856,15 +12010,25 @@ export async function getCreatedReservations(
     clauses.push(`r.branch_name = $${params.length}`);
   }
 
-  const dateFrom = str(payload.dateFrom).slice(0, 10);
-  const dateTo = str(payload.dateTo).slice(0, 10);
-  if (dateFrom) {
-    params.push(dateFrom);
-    clauses.push(`COALESCE(NULLIF(LEFT(r.start_date, 10), ''), LEFT(r.source_created_at, 10), TO_CHAR(r.created_at, 'YYYY-MM-DD')) >= $${params.length}`);
-  }
-  if (dateTo) {
-    params.push(dateTo);
-    clauses.push(`COALESCE(NULLIF(LEFT(r.start_date, 10), ''), LEFT(r.source_created_at, 10), TO_CHAR(r.created_at, 'YYYY-MM-DD')) <= $${params.length}`);
+  const createdDateField = normalizeQueryDateField(payload.dateField || 'created_at');
+  const dateFrom = normalizeRiyadhYmdParam(payload.dateFrom);
+  const dateTo = normalizeRiyadhYmdParam(payload.dateTo);
+  if (dateFrom || dateTo) {
+    if (createdDateField === 'start_date') {
+      pushTextDateRange(clauses, params, `LEFT(COALESCE(NULLIF(r.start_date, ''), ''), 10)`, dateFrom, dateTo);
+    } else if (createdDateField === 'end_date') {
+      pushTextDateRange(clauses, params, `LEFT(COALESCE(NULLIF(r.extended_until_date, ''), NULLIF(r.end_date, ''), NULLIF(r.original_end_date, '')), 10)`, dateFrom, dateTo);
+    } else if (createdDateField === 'source_created_at') {
+      const srcExpr = `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.source_created_at')}, ''), to_char(r.created_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'))`;
+      pushTextDateRange(clauses, params, srcExpr, dateFrom, dateTo);
+    } else if (createdDateField === 'updated_at') {
+      pushRiyadhTimestamptzDateRange(clauses, params, 'r.updated_at', dateFrom, dateTo);
+    } else if (createdDateField === 'action_at') {
+      const actExpr = `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.created_claimed_at')}, ''), to_char(r.updated_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'))`;
+      pushTextDateRange(clauses, params, actExpr, dateFrom, dateTo);
+    } else {
+      pushRiyadhTimestamptzDateRange(clauses, params, 'r.created_at', dateFrom, dateTo);
+    }
   }
 
   if (payload.search) {
@@ -12023,15 +12187,25 @@ export async function getCreatedPickupFollowUps(
     clauses.push(`r.branch_name = $${params.length}`);
   }
 
-  const dateFrom = str(payload.dateFrom).slice(0, 10);
-  const dateTo = str(payload.dateTo).slice(0, 10);
-  if (dateFrom) {
-    params.push(dateFrom);
-    clauses.push(`COALESCE(NULLIF(LEFT(r.start_date, 10), ''), LEFT(r.source_created_at, 10), TO_CHAR(r.created_at, 'YYYY-MM-DD')) >= $${params.length}`);
-  }
-  if (dateTo) {
-    params.push(dateTo);
-    clauses.push(`COALESCE(NULLIF(LEFT(r.start_date, 10), ''), LEFT(r.source_created_at, 10), TO_CHAR(r.created_at, 'YYYY-MM-DD')) <= $${params.length}`);
+  const pickupDateField = normalizeQueryDateField(payload.dateField || 'created_at');
+  const dateFrom = normalizeRiyadhYmdParam(payload.dateFrom);
+  const dateTo = normalizeRiyadhYmdParam(payload.dateTo);
+  if (dateFrom || dateTo) {
+    if (pickupDateField === 'start_date') {
+      pushTextDateRange(clauses, params, `LEFT(COALESCE(NULLIF(r.start_date, ''), ''), 10)`, dateFrom, dateTo);
+    } else if (pickupDateField === 'end_date') {
+      pushTextDateRange(clauses, params, `LEFT(COALESCE(NULLIF(r.extended_until_date, ''), NULLIF(r.end_date, ''), NULLIF(r.original_end_date, '')), 10)`, dateFrom, dateTo);
+    } else if (pickupDateField === 'source_created_at') {
+      const srcExpr = `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.source_created_at')}, ''), to_char(r.created_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'))`;
+      pushTextDateRange(clauses, params, srcExpr, dateFrom, dateTo);
+    } else if (pickupDateField === 'updated_at') {
+      pushRiyadhTimestamptzDateRange(clauses, params, 'r.updated_at', dateFrom, dateTo);
+    } else if (pickupDateField === 'action_at') {
+      const actExpr = `COALESCE(NULLIF(${pgTextTimestampToRiyadhDateExpr('r.created_claimed_at')}, ''), to_char(r.updated_at AT TIME ZONE 'Asia/Riyadh', 'YYYY-MM-DD'))`;
+      pushTextDateRange(clauses, params, actExpr, dateFrom, dateTo);
+    } else {
+      pushRiyadhTimestamptzDateRange(clauses, params, 'r.created_at', dateFrom, dateTo);
+    }
   }
 
   if (payload.search) {

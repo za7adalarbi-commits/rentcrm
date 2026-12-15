@@ -430,6 +430,121 @@
     return new Date(ms + 3 * 3600000).toISOString().substring(0, 10);
   }
 
+  function toRiyadhDateStr(val) {
+    if (val === null || val === undefined || val === '') return '';
+    if (val instanceof Date) {
+      var dMs = val.getTime();
+      return isFinite(dMs) ? new Date(dMs + 3 * 3600000).toISOString().substring(0, 10) : '';
+    }
+    var s = String(val).trim();
+    if (!s) return '';
+    // Explicit UTC or timezone offset timestamp -> convert to Asia/Riyadh (+03:00)
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+      var parsedMs = Date.parse(s);
+      if (isFinite(parsedMs)) {
+        return new Date(parsedMs + 3 * 3600000).toISOString().substring(0, 10);
+      }
+    }
+    var mIso = s.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (mIso) return mIso[1];
+    var fallbackMs = Date.parse(s);
+    if (isFinite(fallbackMs)) {
+      return new Date(fallbackMs + 3 * 3600000).toISOString().substring(0, 10);
+    }
+    return '';
+  }
+
+  var RESERVATION_DATE_FIELDS = {
+    AUTO: 'auto',
+    START_DATE: 'start_date',
+    END_DATE: 'end_date',
+    SOURCE_CREATED_AT: 'source_created_at',
+    CREATED_AT: 'created_at',
+    UPDATED_AT: 'updated_at',
+    ACTION_AT: 'action_at'
+  };
+
+  function normalizeReservationDateField(rawField) {
+    var f = normalizeStr(rawField).toLowerCase();
+    if (
+      f === 'start_date' ||
+      f === 'end_date' ||
+      f === 'source_created_at' ||
+      f === 'created_at' ||
+      f === 'updated_at' ||
+      f === 'action_at'
+    ) {
+      return f;
+    }
+    return 'auto';
+  }
+
+  function resolveReservationDateFieldValue(r, dateField, lifecycle) {
+    if (!r || typeof r !== 'object') return '';
+    var df = normalizeReservationDateField(dateField);
+    if (df === 'start_date') return toRiyadhDateStr(r.startDate || r.start_date);
+    if (df === 'end_date') {
+      var effEnd = resolveReservationEffectiveEnd(r);
+      return (effEnd && effEnd.date) || toRiyadhDateStr(r.extendedUntilDate || r.endDate || r.originalEndDate);
+    }
+    if (df === 'source_created_at') return toRiyadhDateStr(r.sourceCreatedAt || r.source_created_at || r.createdAt || r.created_at);
+    if (df === 'created_at') return toRiyadhDateStr(r.createdAt || r.created_at);
+    if (df === 'updated_at') return toRiyadhDateStr(r.lastUpdatedAt || r.updatedAt || r.updated_at);
+    if (df === 'action_at') {
+      var lc = normalizeStr(lifecycle).toLowerCase();
+      var rawAct = (lc === 'rejected'
+        ? (r.rejectedAt || r.rejected_at)
+        : (lc === 'cancelled'
+          ? (r.cancelledAt || r.cancelled_at)
+          : (r.rejectedAt || r.rejected_at || r.cancelledAt || r.cancelled_at))) ||
+        r.lastUpdatedAt || r.updatedAt || r.startDate;
+      return toRiyadhDateStr(rawAct);
+    }
+    if (normalizeStr(lifecycle).toLowerCase() === 'created') {
+      return toRiyadhDateStr(r.createdAt || r.created_at || r.sourceCreatedAt || r.source_created_at || r.startDate);
+    }
+    return toRiyadhDateStr(r.startDate || r.start_date);
+  }
+
+  function matchReservationDateRange(r, dateFrom, dateTo, dateField, lifecycle) {
+    var fFrom = toRiyadhDateStr(dateFrom);
+    var fTo = toRiyadhDateStr(dateTo);
+    if (!fFrom && !fTo) return true;
+    var df = normalizeReservationDateField(dateField);
+    var lc = normalizeStr(lifecycle).toLowerCase();
+    if (df !== 'auto') {
+      var explicitDay = resolveReservationDateFieldValue(r, df, lc);
+      if (!explicitDay) return false;
+      if (fFrom && explicitDay < fFrom) return false;
+      if (fTo && explicitDay > fTo) return false;
+      return true;
+    }
+    if (lc === 'rejected' || lc === 'cancelled' || lc === 'inactive') {
+      var actionDateVal = resolveReservationDateFieldValue(r, 'action_at', lc);
+      if (fFrom && (!actionDateVal || actionDateVal < fFrom)) return false;
+      if (fTo && (!actionDateVal || actionDateVal > fTo)) return false;
+      return true;
+    }
+    if (lc === 'created') {
+      var createdDayVal = toRiyadhDateStr(r.createdAt || r.created_at || r.sourceCreatedAt || r.source_created_at || r.startDate);
+      if (fFrom && (!createdDayVal || createdDayVal < fFrom)) return false;
+      if (fTo && (!createdDayVal || createdDayVal > fTo)) return false;
+      return true;
+    }
+    if (fFrom && fTo) {
+      var rStartBoth = toRiyadhDateStr(r.startDate || r.start_date);
+      if (!rStartBoth || rStartBoth < fFrom || rStartBoth > fTo) return false;
+      return true;
+    }
+    if (fFrom) {
+      var rStartFrom = toRiyadhDateStr(r.startDate || r.start_date);
+      if (!rStartFrom || rStartFrom < fFrom) return false;
+      return true;
+    }
+    var effEndDay = resolveReservationEffectiveEnd(r).date;
+    return Boolean(effEndDay && effEndDay === fTo);
+  }
+
   function convertKsaDateTimeToEgypt(dateStr, timeStr, nowMs) {
     var dClean = formatDisplayDate(dateStr);
     var tClean = extractTimeOnly(timeStr);
@@ -3440,10 +3555,16 @@
     var myClaimedCount = 0;
     var teamClaimedCount = 0;
     var claimedCount = 0;
+    var drStart = ctx.dateRange && ctx.dateRange.start ? toRiyadhDateStr(ctx.dateRange.start) : '';
+    var drEnd = ctx.dateRange && ctx.dateRange.end ? toRiyadhDateStr(ctx.dateRange.end) : '';
+    var drField = normalizeReservationDateField((ctx.dateRange && ctx.dateRange.dateField) || 'created_at');
 
     for (var i = 0; i < list.length; i++) {
       var r = list[i];
       if (!r || r.deletedAt || r.deleted_at || !isCreatedWorkflowPending(r)) continue;
+      if (drStart || drEnd) {
+        if (!matchReservationDateRange(r, drStart, drEnd, drField, 'created')) continue;
+      }
       var claimerId = normalizeStr(r.createdClaimedById || r.created_claimed_by_id);
       if (!isPrivileged && currentUid && claimerId && claimerId !== currentUid) {
         continue;
@@ -3476,8 +3597,9 @@
     var company = normalizeStr(f.company);
     var branch = normalizeStr(f.branch);
     var empFilterId = normalizeStr(f.employeeId);
-    var dFrom = normalizeStr(f.dateFrom).substring(0, 10);
-    var dTo = normalizeStr(f.dateTo).substring(0, 10);
+    var dFrom = toRiyadhDateStr(f.dateFrom);
+    var dTo = toRiyadhDateStr(f.dateTo);
+    var dField = normalizeReservationDateField(f.dateField || 'created_at');
     var canViewCid = Boolean(userContext && userContext.user && canUserViewCustomerId(userContext.user));
     var currentUid = normalizeStr(userContext && (userContext.employeeId || (userContext.user && userContext.user.id)));
     var out = [];
@@ -3496,9 +3618,7 @@
       if (empFilterId && !f.restrictAgentPickup && claimerId !== empFilterId) continue;
       if (company && normalizeStr(r.companyName) !== company) continue;
       if (branch && normalizeStr(r.branchName) !== branch) continue;
-      var effDay = normalizeStr(r.startDate || r.sourceCreatedAt || r.createdAt).substring(0, 10);
-      if (dFrom && effDay && effDay < dFrom) continue;
-      if (dTo && effDay && effDay > dTo) continue;
+      if ((dFrom || dTo) && !matchReservationDateRange(r, dFrom, dTo, dField === 'auto' ? 'created_at' : dField, 'created')) continue;
       if (search) {
         var hay = [
           r.reservationNumber, r.sourceReservationId, r.referenceNumber,
@@ -3577,8 +3697,8 @@
         if (!isCancelledStatus(r)) continue;
       } else if (lifecycle === 'inactive') {
         if (!isInactiveReservation(r) && !isInRejectedTab(r)) continue;
-      } else if (lifecycle === 'all' && !f.includeCreatedPending) {
-        if (isCreatedWorkflowPending(r)) continue;
+      } else if (lifecycle === 'all') {
+        if (f.excludeCreatedPending && isCreatedWorkflowPending(r)) continue;
       }
 
       if (reservationNumberQuery && !matchesSearchFields([
@@ -3646,21 +3766,9 @@
       if (f.employeeId && assignedIds.indexOf(f.employeeId) === -1 && r.rejectedById !== f.employeeId && r.cancelledById !== f.employeeId) continue;
       var fDateFrom = normalizeStr(f.dateFrom).substring(0, 10);
       var fDateTo = normalizeStr(f.dateTo).substring(0, 10);
-      if (lifecycle === 'rejected' || lifecycle === 'cancelled' || lifecycle === 'inactive') {
-        var actionDateVal = normalizeStr(
-          (lifecycle === 'rejected' ? r.rejectedAt : (lifecycle === 'cancelled' ? r.cancelledAt : (r.rejectedAt || r.cancelledAt))) ||
-          r.lastUpdatedAt || r.startDate
-        ).substring(0, 10);
-        if (fDateFrom && actionDateVal < fDateFrom) continue;
-        if (fDateTo && actionDateVal > fDateTo) continue;
-      } else if (fDateFrom && fDateTo) {
-        var rStartBoth = normalizeStr(r.startDate).substring(0, 10);
-        if (rStartBoth < fDateFrom || rStartBoth > fDateTo) continue;
-      } else if (fDateFrom) {
-        if (normalizeStr(r.startDate).substring(0, 10) < fDateFrom) continue;
-      } else if (fDateTo) {
-        var effEndDay = resolveReservationEffectiveEnd(r).date;
-        if (!effEndDay || effEndDay !== fDateTo) continue;
+      var fDateField = normalizeReservationDateField(f.dateField);
+      if ((fDateFrom || fDateTo) && !matchReservationDateRange(r, fDateFrom, fDateTo, fDateField, lifecycle)) {
+        continue;
       }
       if (f.timeFrom || f.timeTo) {
         var tField = normalizeStr(f.timeField || 'both').toLowerCase();
@@ -3746,6 +3854,7 @@
       priority: normalizeStr(s.priority),
       dateFrom: normalizeStr(s.dateFrom),
       dateTo: normalizeStr(s.dateTo),
+      dateField: normalizeReservationDateField(s.dateField),
       timeField: normalizeStr(s.timeField || 'both') || 'both',
       timeFrom: normalizeStr(s.timeFrom),
       timeTo: normalizeStr(s.timeTo),
@@ -4165,7 +4274,8 @@
     var createdStats = computeCreatedQueueStats(reservations, {
       employeeId: opts.employeeId,
       role: opts.role,
-      user: opts.user
+      user: opts.user,
+      dateRange: dateRange
     });
 
     return {
@@ -5829,6 +5939,24 @@
       hours: Math.floor(legacyMin / 60),
       minutes: legacyMin % 60
     };
+  }
+
+  var AUTO_SYNC_MODES = {
+    UPDATE_EXISTING_ONLY: 'update_existing_only',
+    FETCH_NEW_AND_UPDATE_EXISTING: 'fetch_new_and_update_existing'
+  };
+
+  function normalizeAutoSyncMode(rawMode) {
+    var clean = normalizeStr(rawMode).toLowerCase();
+    if (
+      clean === 'update_existing_only' ||
+      clean === 'update_only' ||
+      clean === 'existing_only' ||
+      clean === 'mode1'
+    ) {
+      return AUTO_SYNC_MODES.UPDATE_EXISTING_ONLY;
+    }
+    return AUTO_SYNC_MODES.FETCH_NEW_AND_UPDATE_EXISTING;
   }
 
   function formatAutoSyncIntervalSecondsAr(secondsOrObj) {
@@ -8338,7 +8466,8 @@
   function isInRejectedTab(resOrStatus) {
     if (!resOrStatus || typeof resOrStatus === 'string') return isRejectedStatus(resOrStatus);
     if (isRejectedStatus(resOrStatus)) return true;
-    return Boolean(normalizeStr(resOrStatus.rccStatus || resOrStatus.rcc_status));
+    var rcc = normalizeStr(resOrStatus.rccStatus || resOrStatus.rcc_status).toLowerCase();
+    return Boolean(rcc && rcc !== 'null' && rcc !== 'undefined' && rcc !== 'none' && rcc !== '-');
   }
 
   function isCancelledStatus(resOrStatus) {
@@ -13598,6 +13727,13 @@
     buildConflictResolutionModel: buildConflictResolutionModel,
     isCreatedWorkflowPending: isCreatedWorkflowPending,
     computeCreatedQueueStats: computeCreatedQueueStats,
-    filterCreatedReservations: filterCreatedReservations
+    filterCreatedReservations: filterCreatedReservations,
+    toRiyadhDateStr: toRiyadhDateStr,
+    RESERVATION_DATE_FIELDS: RESERVATION_DATE_FIELDS,
+    normalizeReservationDateField: normalizeReservationDateField,
+    resolveReservationDateFieldValue: resolveReservationDateFieldValue,
+    matchReservationDateRange: matchReservationDateRange,
+    AUTO_SYNC_MODES: AUTO_SYNC_MODES,
+    normalizeAutoSyncMode: normalizeAutoSyncMode
   };
 }));
