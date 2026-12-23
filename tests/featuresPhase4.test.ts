@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -491,3 +493,124 @@ test('buildShiftHandoverPdfPayload respects pdfVisibility for KPIs, notes, phone
   assert.equal(noTablePayload.extraSections.length, 1);
 });
 
+test('Overdue Reservations filter is promoted inside primary reservations filter bar with consistent labels and persistence', () => {
+  assert.equal(core.hasActiveReservationFilters({ overdueUnpaidOnly: true }), true);
+  assert.equal(core.hasActiveReservationFilters({ overdueUnpaidOnly: false }), false);
+  assert.equal(core.buildReservationQueryPayload({ overdueUnpaidOnly: true }).overdueUnpaidOnly, true);
+
+  const resJs = fs.readFileSync(path.join(process.cwd(), 'assets/js/reservations.js'), 'utf8');
+  const styleCss = fs.readFileSync(path.join(process.cwd(), 'assets/css/style.css'), 'utf8');
+  const apiJs = fs.readFileSync(path.join(process.cwd(), 'assets/js/api.js'), 'utf8');
+
+  const primaryStart = resJs.indexOf('class="rg-filter-primary-row"');
+  const advStart = resJs.indexOf('id="res-adv-filters-panel"');
+  const colsStart = resJs.indexOf('id="res-cols-panel"');
+  assert.ok(primaryStart > 0 && advStart > primaryStart && colsStart > advStart);
+
+  const primaryBlock = resJs.slice(primaryStart, advStart);
+  const advBlock = resJs.slice(advStart, colsStart);
+
+  assert.ok(primaryBlock.includes('id="res-overdue-unpaid"'), 'overdue checkbox must be directly in primary filter row');
+  assert.ok(primaryBlock.includes('id="res-overdue-toggle-label"'), 'overdue toggle label must exist in primary filter row');
+  assert.ok(primaryBlock.includes('الحجوزات المتأخرة'), 'primary filter label must be الحجوزات المتأخرة');
+  assert.ok(!advBlock.includes('id="res-overdue-unpaid"'), 'overdue checkbox must not be duplicated inside collapsed advanced panel');
+  assert.equal((resJs.match(/id="res-overdue-unpaid"/g) || []).length, 1);
+  assert.ok(resJs.includes("label: isEn ? 'Overdue Reservations' : 'الحجوزات المتأخرة'"), 'active filter chip must use unified label');
+  assert.ok(resJs.includes("(isEn ? 'Overdue Reservations' : 'الحجوزات المتأخرة')"), 'export summary must use unified label');
+  assert.ok(styleCss.includes('.rg-overdue-filter-toggle.is-active'), 'active toggle style must be defined');
+  assert.ok(apiJs.includes('resFilters.extensionsByResId = extByResIdSb'), 'sandbox fallback must pass extensionsByResId for overdueUnpaidOnly');
+  assert.ok(apiJs.includes('overdueInfo: ovSb.isOverdueUnpaid ? ovSb : null'), 'sandbox fallback must attach overdueInfo');
+});
+
+test('getReservations backend filters overdueUnpaidOnly using extensions and attaches overdueInfo', async () => {
+  const { getReservations } = await import('../backend/queries');
+  const nowMs = Date.now();
+  const past = localDateTimeParts(nowMs, -4);
+  const future = localDateTimeParts(nowMs, 24);
+
+  const mockRows = [
+    {
+      id: 'RES_OV_1',
+      reservation_number: 'RG-OV-101',
+      customer_name: 'عميل متأخر',
+      start_date: past.date,
+      start_time: '09:00',
+      end_date: past.date,
+      end_time: past.time,
+      internal_status: 'نشط الآن',
+      original_status_ar: 'نشط',
+      assigned_employee_ids: [],
+      assigned_employee_names: []
+    },
+    {
+      id: 'RES_PAID_EXT_2',
+      reservation_number: 'RG-OV-102',
+      customer_name: 'عميل ممدد مدفوع',
+      start_date: past.date,
+      start_time: '09:00',
+      end_date: past.date,
+      end_time: past.time,
+      extended_until_date: future.date,
+      extended_until_time: future.time,
+      internal_status: 'تم التمديد',
+      original_status_ar: 'نشط',
+      assigned_employee_ids: [],
+      assigned_employee_names: []
+    }
+  ];
+
+  const mockExtRows = [
+    {
+      id: 'EXT_PAID_1',
+      reservation_id: 'RES_PAID_EXT_2',
+      reservation_number: 'RG-OV-102',
+      end_date: future.date,
+      end_time: future.time,
+      status_code: 'accepted',
+      payment_status: 'paid',
+      is_accepted_and_paid: true
+    }
+  ];
+
+  const mockExecutor = {
+    query: async (sql: string) => {
+      if (/FROM\s+settings/i.test(sql)) return { rows: [] };
+      if (/FROM\s+extensions/i.test(sql)) return { rows: mockExtRows };
+      if (/COUNT\(\*\).*total_cnt/i.test(sql)) {
+        return { rows: [{ total_cnt: '2', active_cnt: '2', cancelled_cnt: '0', rejected_cnt: '0' }] };
+      }
+      if (/created_cnt/i.test(sql)) return { rows: [{ created_cnt: '0' }] };
+      if (/DISTINCT\s+company_name/i.test(sql)) return { rows: [] };
+      if (/DISTINCT\s+branch_name/i.test(sql)) return { rows: [] };
+      if (/FROM\s+reservations/i.test(sql)) return { rows: mockRows };
+      return { rows: [] };
+    }
+  };
+
+  const session: any = {
+    token: 'tok',
+    employeeId: 'EMP_ADMIN',
+    role: 'general_manager',
+    expiresAt: '2099-01-01T00:00:00.000Z',
+    user: {
+      id: 'EMP_ADMIN',
+      name: 'Admin',
+      username: 'admin',
+      role: 'general_manager',
+      status: 'active',
+      permissions: []
+    }
+  };
+
+  const result = await getReservations(mockExecutor as any, session, {
+    lifecycle: 'active',
+    overdueUnpaidOnly: true,
+    page: 1,
+    pageSize: 20
+  });
+
+  assert.equal(result.total, 1);
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].id, 'RES_OV_1');
+  assert.equal(result.items[0].overdueInfo?.isOverdueUnpaid, true);
+});

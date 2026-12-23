@@ -820,7 +820,7 @@ test('5. Settings persist auto_sync_mode, getSyncStatus reports it, Dashboard Cr
       lastActivity: '',
       createdAt: '2026-01-01T00:00:00.000Z',
       updatedAt: '2026-01-01T00:00:00.000Z',
-      permissions: {}
+      permissions: [] as string[]
     }
   };
 

@@ -1429,9 +1429,13 @@
     if (!ext || typeof ext !== 'object') return false;
     if (ext.rejectedByUserId || normalizeStr(ext.rejectionReason)) return false;
 
-    var st = normalizeStr(ext.reservationStatus || ext.status || ext.status_code || ext.state).toLowerCase().replace(/\s+/g, '_');
+    var st = normalizeStr(ext.reservationStatus || ext.status || ext.status_code || ext.statusCode || ext.state).toLowerCase().replace(/\s+/g, '_');
     if (['cancelled', 'canceled', 'declined', 'rejected', 'hold', 'created', 'draft', 'unpaid', 'waiting_payment', 'awaiting_payment', 'expired', 'pending'].indexOf(st) !== -1) {
       return false;
+    }
+
+    if (ext.isAcceptedAndPaid === true) {
+      return true;
     }
 
     var acceptedStatuses = [

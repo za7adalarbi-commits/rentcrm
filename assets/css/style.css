@@ -10972,6 +10972,40 @@ html[data-theme="dark"] .rg-hc-banner {
   color: var(--brand-primary);
 }
 
+.rg-overdue-filter-toggle {
+  position: relative;
+  user-select: none;
+}
+
+.rg-overdue-filter-toggle.hidden {
+  display: none;
+}
+
+.rg-overdue-filter-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.rg-overdue-filter-toggle:has(.rg-overdue-filter-input:focus-visible) {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+
+.rg-overdue-filter-toggle.is-active,
+.rg-overdue-filter-toggle.is-active:hover {
+  border-color: var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger-text);
+}
+
 .rg-filter-count-dot {
   display: inline-flex;
   align-items: center;

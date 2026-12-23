@@ -531,6 +531,11 @@
               '<select class="select rg-filter-inline-select" id="res-emp" aria-label="' + t('employee') + '"><option value="">' + t('all_employees') + '</option>' +
                 employees.map(function (e) { return '<option value="' + esc(e.id) + '"' + (state.employeeId === e.id ? ' selected' : '') + '>' + esc(e.name) + '</option>'; }).join('') +
               '</select>' +
+              '<label class="rg-filter-toggle-btn rg-overdue-filter-toggle' + (state.overdueUnpaidOnly ? ' is-active' : '') + (isDedicatedLifecycleSchemaMode() ? ' hidden' : '') + '" id="res-overdue-toggle-label" title="' + esc(isEn ? 'Overdue return without paid extension' : 'الحجوزات المتأخرة عن الإرجاع بدون تمديد مدفوع') + '">' +
+                '<input type="checkbox" id="res-overdue-unpaid" class="rg-overdue-filter-input"' + (state.overdueUnpaidOnly ? ' checked' : '') + '>' +
+                '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>' +
+                '<span>' + (isEn ? 'Overdue Reservations' : 'الحجوزات المتأخرة') + '</span>' +
+              '</label>' +
               '<button type="button" class="rg-filter-toggle-btn rg-ui-res-extra-filter" id="res-adv-filter-toggle" aria-expanded="false" aria-controls="res-adv-filters-panel">' +
                 '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>' +
                 '<span>' + (isEn ? 'Advanced Filters' : 'فلاتر متقدمة') + '</span>' +
@@ -587,7 +592,6 @@
                 '</label>' +
                 '<label class="checkbox-item"><input type="checkbox" id="res-unfollowed"' + (state.unfollowedOnly ? ' checked' : '') + '> ' + t('unfollowed_only') + '</label>' +
                 '<label class="checkbox-item"><input type="checkbox" id="res-problems"' + (state.hasProblemsOnly ? ' checked' : '') + '> ' + t('has_problems_only') + '</label>' +
-                '<label class="checkbox-item"><input type="checkbox" id="res-overdue-unpaid"' + (state.overdueUnpaidOnly ? ' checked' : '') + '> ' + (isEn ? 'Overdue Return (No Paid Ext.)' : 'المتأخرة عن الإرجاع (بدون تمديد مدفوع)') + '</label>' +
               '</div>' +
             '</div>' +
             '<div id="res-active-chips-row" class="rg-active-chips-row hidden"></div>' +
@@ -623,8 +627,10 @@
       var dedicated = isDedicatedLifecycleSchemaMode();
       var colsBtn = document.getElementById('res-cols-btn');
       var colsPanel = document.getElementById('res-cols-panel');
+      var overdueToggleLabel = document.getElementById('res-overdue-toggle-label');
       if (colsBtn) colsBtn.classList.toggle('hidden', dedicated);
       if (colsPanel && dedicated) colsPanel.classList.add('hidden');
+      if (overdueToggleLabel) overdueToggleLabel.classList.toggle('hidden', dedicated);
     }
 
     function buildTableRegionHtml(data) {
@@ -1945,13 +1951,14 @@
 
     var advFiltersOpen = Boolean(
       state.branch || state.priority || (state.dateField && state.dateField !== 'auto') || state.dateFrom || state.dateTo ||
-      state.timeFrom || state.timeTo || state.unfollowedOnly || state.hasProblemsOnly || state.overdueUnpaidOnly
+      state.timeFrom || state.timeTo || state.unfollowedOnly || state.hasProblemsOnly
     );
 
     function syncAdvancedFilterUi() {
       var advPanel = container.querySelector('#res-adv-filters-panel');
       var advToggle = container.querySelector('#res-adv-filter-toggle');
       var advCountEl = container.querySelector('#res-adv-filter-count');
+      var overdueToggleLabel = container.querySelector('#res-overdue-toggle-label');
       var chipsRow = container.querySelector('#res-active-chips-row');
       var advActiveCount = 0;
       if (state.branch) advActiveCount += 1;
@@ -1962,7 +1969,9 @@
       if (state.timeFrom || state.timeTo) advActiveCount += 1;
       if (state.unfollowedOnly) advActiveCount += 1;
       if (state.hasProblemsOnly) advActiveCount += 1;
-      if (state.overdueUnpaidOnly) advActiveCount += 1;
+      if (overdueToggleLabel) {
+        overdueToggleLabel.classList.toggle('is-active', Boolean(state.overdueUnpaidOnly));
+      }
       if (advPanel) advPanel.classList.toggle('hidden', !advFiltersOpen);
       if (advToggle) {
         advToggle.classList.toggle('is-open', advFiltersOpen || advActiveCount > 0);
@@ -1990,7 +1999,7 @@
         if (state.timeFrom || state.timeTo) chips.push({ key: 'time', label: (state.timeFrom || '00:00') + ' - ' + (state.timeTo || '23:59') });
         if (state.unfollowedOnly) chips.push({ key: 'unfollowedOnly', label: t('unfollowed_only') });
         if (state.hasProblemsOnly) chips.push({ key: 'hasProblemsOnly', label: t('has_problems_only') });
-        if (state.overdueUnpaidOnly) chips.push({ key: 'overdueUnpaidOnly', label: isEn ? 'Overdue Return' : 'متأخرة بدون تمديد' });
+        if (state.overdueUnpaidOnly) chips.push({ key: 'overdueUnpaidOnly', label: isEn ? 'Overdue Reservations' : 'الحجوزات المتأخرة' });
         if (!chips.length) {
           chipsRow.classList.add('hidden');
           chipsRow.innerHTML = '';
@@ -2381,7 +2390,7 @@
         state.reservationNumber ? ((isEn ? 'Booking #: ' : 'رقم الحجز: ') + state.reservationNumber) : '',
         state.unfollowedOnly ? (isEn ? 'Unfollowed Only' : 'بانتظار المتابعة فقط') : '',
         state.hasProblemsOnly ? (isEn ? 'Has Problems' : 'تحتوي مشكلات') : '',
-        state.overdueUnpaidOnly ? (isEn ? 'Overdue Unpaid' : 'متأخرة الدفع') : ''
+        state.overdueUnpaidOnly ? (isEn ? 'Overdue Reservations' : 'الحجوزات المتأخرة') : ''
       ].filter(Boolean);
       return {
         selectedItems: selectedItems,

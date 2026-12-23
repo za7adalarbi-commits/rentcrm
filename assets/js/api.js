@@ -5227,6 +5227,24 @@
         var resFilters = Object.assign({}, payload || {}, {
           lifecycle: String(((payload || {}).lifecycle) || 'active')
         });
+        var extByResIdSb = {};
+        if (resFilters.overdueUnpaidOnly && Array.isArray(db.extensions) && db.extensions.length > 0) {
+          db.extensions.forEach(function (ex) {
+            if (!ex) return;
+            var resMatch = db.reservations.find(function (cand) {
+              return cand && (
+                cand.id === ex.reservationId ||
+                (ex.reservationNumber && cand.reservationNumber === ex.reservationNumber) ||
+                (cand.sourceReservationId && ex.sourceReservationId && String(cand.sourceReservationId) === String(ex.sourceReservationId))
+              );
+            });
+            var mapKey = (resMatch && resMatch.id) || ex.reservationId;
+            if (!mapKey) return;
+            if (!extByResIdSb[mapKey]) extByResIdSb[mapKey] = [];
+            extByResIdSb[mapKey].push(ex);
+          });
+          resFilters.extensionsByResId = extByResIdSb;
+        }
         var filtered = core.filterReservations(db.reservations, db.followUps, resFilters, resUserCtx);
         var isCalendarModeSb = Boolean(payload && payload.calendarMode);
         var isExportModeSb = Boolean(payload && payload.exportMode);
@@ -5248,12 +5266,16 @@
         var pageSize = Math.min(maxPgSz, Math.max(1, Number(resFilters.pageSize || defaultPgSz)));
         var startIdx = (page - 1) * pageSize;
         var pagedItems = filtered.slice(startIdx, startIdx + pageSize).map(function (r) {
-          if (!isCalendarModeSb) return r;
-          var extsForRow = (db.extensions || []).filter(function (e) {
+          var extsForRow = extByResIdSb[r.id] || (isCalendarModeSb ? (db.extensions || []).filter(function (e) {
             return e.reservationId === r.id || e.reservationNumber === r.reservationNumber ||
               (r.sourceReservationId && String(e.sourceReservationId) === String(r.sourceReservationId));
-          });
-          return extsForRow.length ? Object.assign({}, r, { extensions: extsForRow }) : r;
+          }) : null);
+          var outRow = (extsForRow && extsForRow.length) ? Object.assign({}, r, { extensions: extsForRow }) : r;
+          if (resFilters.overdueUnpaidOnly && core && typeof core.isReservationOverdueUnpaid === 'function') {
+            var ovSb = core.isReservationOverdueUnpaid(outRow, extsForRow || outRow.extensions, resFilters.nowMs);
+            outRow = Object.assign({}, outRow, { overdueInfo: ovSb.isOverdueUnpaid ? ovSb : null });
+          }
+          return outRow;
         });
         if (core && core.redactReservationSensitiveFields) {
           pagedItems = pagedItems.map(function (r) {

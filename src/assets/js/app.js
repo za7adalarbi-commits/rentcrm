@@ -35,6 +35,7 @@
               status: r.status || '',
               employeeId: r.employeeId || '',
               priority: r.priority || '',
+              dateField: r.dateField || 'auto',
               dateFrom: r.dateFrom || '',
               dateTo: r.dateTo || '',
               timeField: r.timeField || 'both',
@@ -81,10 +82,22 @@
         };
       }
       if (state.myFollowUps && typeof state.myFollowUps === 'object') {
+        var fuTabSave = state.myFollowUps.tab;
         payload.filters.myFollowUps = {
-          tab: state.myFollowUps.tab === 'mentions' ? 'mentions' : 'assigned',
+          tab: (fuTabSave === 'mentions' || fuTabSave === 'created') ? fuTabSave : 'assigned',
           displayMode: state.myFollowUps.displayMode === 'kanban' ? 'kanban' : 'table',
-          categoryFilter: state.myFollowUps.categoryFilter || 'all'
+          categoryFilter: state.myFollowUps.categoryFilter || 'all',
+          createdFilterMode: state.myFollowUps.createdFilterMode || 'all',
+          createdSearch: state.myFollowUps.createdSearch || '',
+          createdCompany: state.myFollowUps.createdCompany || '',
+          createdBranch: state.myFollowUps.createdBranch || '',
+          createdDateField: state.myFollowUps.createdDateField || 'created_at',
+          createdDateFrom: state.myFollowUps.createdDateFrom || '',
+          createdDateTo: state.myFollowUps.createdDateTo || '',
+          createdEmployeeId: state.myFollowUps.createdEmployeeId || '',
+          createdSortBy: state.myFollowUps.createdSortBy || '',
+          createdSortDir: state.myFollowUps.createdSortDir === 'asc' ? 'asc' : 'desc',
+          createdPage: Math.max(1, Number(state.myFollowUps.createdPage || 1))
         };
       }
       if (state.reports && typeof state.reports === 'object') {
@@ -137,6 +150,9 @@
         if (!restoredResFilters.viewMode || restoredResFilters.viewMode === 'active') {
           restoredResFilters.viewMode = 'all';
         }
+        if (!restoredResFilters.dateField) {
+          restoredResFilters.dateField = 'auto';
+        }
         state.reservations = restoredResFilters;
       }
       if (f.problems && typeof f.problems === 'object' && !state.problems) {
@@ -146,7 +162,22 @@
         state.teamFollowUps = Object.assign({ employeeId: '', status: '', date: '' }, f.teamFollowUps);
       }
       if (f.myFollowUps && typeof f.myFollowUps === 'object' && !state.myFollowUps) {
-        state.myFollowUps = Object.assign({ tab: 'assigned', displayMode: 'table', categoryFilter: 'all' }, f.myFollowUps);
+        state.myFollowUps = Object.assign({
+          tab: 'assigned',
+          displayMode: 'table',
+          categoryFilter: 'all',
+          createdFilterMode: 'all',
+          createdSearch: '',
+          createdCompany: '',
+          createdBranch: '',
+          createdDateField: 'created_at',
+          createdDateFrom: '',
+          createdDateTo: '',
+          createdEmployeeId: '',
+          createdSortBy: '',
+          createdSortDir: 'desc',
+          createdPage: 1
+        }, f.myFollowUps);
       }
       if (f.reports && typeof f.reports === 'object' && !state.reports) {
         state.reports = Object.assign({ reportType: 'all_reservations', rows: [] }, f.reports);
