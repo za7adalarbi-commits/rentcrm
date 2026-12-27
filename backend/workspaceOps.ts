@@ -12,21 +12,65 @@ function genId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
+function parseRiyadhDueMs(dateStr: string, timeStr: string): number | null {
+  const cleanDate = str(dateStr).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return null;
+  const cleanTime = str(timeStr);
+  const tmMatch = /^(\d{1,2}):(\d{2})/.exec(cleanTime);
+  const hh = tmMatch ? String(Math.min(23, Math.max(0, Number(tmMatch[1])))).padStart(2, '0') : '23';
+  const mm = tmMatch ? String(Math.min(59, Math.max(0, Number(tmMatch[2])))).padStart(2, '0') : '59';
+  const ms = Date.parse(`${cleanDate}T${hh}:${mm}:00+03:00`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isoVal(v: unknown): string {
+  if (!v) return '';
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? '' : v.toISOString();
+  return str(v);
+}
+
 export async function getLiveMonitoringData(executor: DbExecutor, session: AuthSession) {
   const nowMs = Date.now();
   const riyadhOffset = 3 * 3600000;
   const ymd = (offsetHours: number) => new Date(nowMs + riyadhOffset + offsetHours * 3600000).toISOString().slice(0, 10);
   const today = ymd(0);
-  const tomorrow = ymd(24);
-  const in48h = ymd(48);
-  const in7d = ymd(7 * 24);
+  const startOfTodayRiyadhMs = Date.parse(`${today}T00:00:00+03:00`);
+  const endOfTodayRiyadhMs = Date.parse(`${today}T23:59:59+03:00`);
+  const plus24hMs = nowMs + 24 * 3600000;
+  const plus48hMs = nowMs + 48 * 3600000;
+  const plus7dMs = nowMs + 7 * 24 * 3600000;
   const staleCutoffMs = nowMs - 48 * 3600000;
 
-  const canViewAll = ['developer', 'general_manager', 'manager', 'supervisor'].includes(session.user.role);
+  // Under Unified Permissions Policy, all standard active workspace accounts share view_all_reservations
+  const userRole = String(session.user?.role || '').trim().toLowerCase();
+  const userPerms = Array.isArray((session.user as any)?.permissions) ? (session.user as any).permissions : [];
+  const canViewAll =
+    ['developer', 'owner', 'general_manager', 'manager', 'supervisor', 'employee', 'staff'].includes(userRole) ||
+    userPerms.includes('all') ||
+    userPerms.includes('view_all_reservations');
   const scopeSql = canViewAll ? 'WHERE r.deleted_at IS NULL' : 'WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb';
   const scopeParams = canViewAll ? [] : [JSON.stringify([session.user.id])];
 
-  const [resRes, extRes, fuRes, prbRes, workerRes, syncLogRes, serverCfg] = await Promise.all([
+  const queryErrors: string[] = [];
+  const recordErr = (label: string, err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err || 'unknown');
+    if (msg) queryErrors.push(`${label}: ${msg.slice(0, 160)}`);
+  };
+
+  const pingStart = Date.now();
+  let dbHealthy = false;
+  let dbLatencyMs = 0;
+  try {
+    await executor.query('SELECT 1 AS ok');
+    dbHealthy = true;
+    dbLatencyMs = Math.max(1, Date.now() - pingStart);
+  } catch (err) {
+    dbHealthy = false;
+    dbLatencyMs = Math.max(1, Date.now() - pingStart);
+    recordErr('db_ping', err);
+  }
+
+  const [resRes, extRes, fuRes, prbRes, workerRes, syncLogRes, myDayRes, notifRes, serverCfg] = await Promise.all([
     executor.query<any>(
       `SELECT r.id, r.reservation_number, r.customer_name, r.customer_phone, r.company_name, r.branch_name,
               r.car_name, r.start_date, r.start_time, r.end_date, r.end_time, r.extended_until_date,
@@ -34,30 +78,47 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
               r.is_accepted_and_paid, r.updated_at, r.has_problem, r.created_workflow_state
        FROM reservations r
        ${scopeSql}
-       ORDER BY r.updated_at DESC
-       LIMIT 1500`,
+       ORDER BY COALESCE(NULLIF(r.extended_until_date, ''), r.end_date) ASC NULLS LAST, r.updated_at DESC
+       LIMIT 2500`,
       scopeParams
-    ).catch(() => ({ rows: [] })),
-    executor.query<any>(`SELECT * FROM extensions`).catch(() => ({ rows: [] })),
+    ).catch((err) => { recordErr('reservations', err); return { rows: [] }; }),
+    executor.query<any>(`SELECT * FROM extensions`).catch((err) => { recordErr('extensions', err); return { rows: [] }; }),
     executor.query<any>(
       `SELECT id, reservation_id, reservation_number, customer_name, status, follow_up_date, follow_up_time, notes, updated_at
        FROM follow_ups
        ORDER BY updated_at DESC
-       LIMIT 400`
-    ).catch(() => ({ rows: [] })),
+       LIMIT 500`
+    ).catch((err) => { recordErr('follow_ups', err); return { rows: [] }; }),
     executor.query<any>(
       `SELECT id, problem_number, reservation_id, reservation_number, customer_name, priority, status, description, created_at
        FROM problems
        WHERE deleted_at IS NULL AND COALESCE(status, '') NOT IN ('مغلقة', 'تم الحل', 'closed', 'resolved')
        ORDER BY created_at DESC
-       LIMIT 150`
-    ).catch(() => ({ rows: [] })),
-    executor.query<any>(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] })),
+       LIMIT 200`
+    ).catch((err) => { recordErr('problems', err); return { rows: [] }; }),
+    executor.query<any>(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch((err) => { recordErr('sync_worker_state', err); return { rows: [] }; }),
     executor.query<any>(
-      `SELECT id, status, imported_count, updated_count, failed_count, error_message, started_at, finished_at
+      `SELECT id, status, imported_count, updated_count, failed_count, pages_fetched, error_message, started_at, finished_at
        FROM sync_log
        ORDER BY started_at DESC
-       LIMIT 8`
+       LIMIT 10`
+    ).catch((err) => { recordErr('sync_log', err); return { rows: [] }; }),
+    executor.query<any>(
+      `SELECT id, title, priority, status, linked_reservation_number
+       FROM my_day_tasks
+       WHERE user_id = $1 AND status <> 'done'
+       ORDER BY sort_order ASC, created_at DESC
+       LIMIT 10`,
+      [session.user.id]
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT id, title, message, type, is_read, created_at
+       FROM notifications
+       WHERE deleted_at IS NULL AND is_read = FALSE
+         AND (recipient_employee_id = $1 OR recipient_employee_id = '' OR recipient_role = $2)
+       ORDER BY created_at DESC
+       LIMIT 8`,
+      [session.user.id, session.user.role]
     ).catch(() => ({ rows: [] })),
     resolveServerConfig(executor).catch(() => ({ rgToken: '' } as any))
   ]);
@@ -78,6 +139,7 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
     });
   }
 
+  let totalActive = 0;
   const expiringToday: any[] = [];
   const expiring24h: any[] = [];
   const expiring48h: any[] = [];
@@ -85,9 +147,11 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
   const overdueReturn: any[] = [];
   const overduePickup: any[] = [];
   const staleBookings: any[] = [];
+  const missingData: any[] = [];
+  const needsInterventionMap = new Map<string, any>();
 
   for (const row of resRes.rows || []) {
-    const item = {
+    const item: any = {
       id: str(row.id),
       reservationNumber: str(row.reservation_number),
       customerName: str(row.customer_name),
@@ -106,37 +170,64 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
       extendedUntilTime: str(row.extended_until_time),
       isAcceptedAndPaid: Boolean(row.is_accepted_and_paid),
       hasProblem: Boolean(row.has_problem),
-      updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : str(row.updated_at)
+      status: str(row.internal_status || row.original_status_ar || row.original_status_code),
+      updatedAt: isoVal(row.updated_at)
     };
     const isClosed = typeof crmCore.isReservationClosedStatus === 'function' && crmCore.isReservationClosedStatus(item);
     const isExcluded = typeof crmCore.isExcludedMovementStatus === 'function' && crmCore.isExcludedMovementStatus(item);
     if (isClosed || isExcluded) continue;
 
+    totalActive += 1;
+
+    const missingFields: string[] = [];
+    if (!item.customerName) missingFields.push('اسم العميل');
+    if (!item.customerPhone) missingFields.push('رقم الجوال');
+    if (!item.companyName) missingFields.push('الشركة');
+    if (!item.endDate) missingFields.push('تاريخ الانتهاء');
+    if (missingFields.length > 0) {
+      missingData.push({ ...item, missingFields, status: `ناقص: ${missingFields.join('، ')}` });
+      needsInterventionMap.set(item.id, { ...item, interventionReason: `بيانات ناقصة: ${missingFields.join('، ')}` });
+    }
+
+    let isOverdueRet = false;
     if (typeof crmCore.isReservationOverdueUnpaid === 'function') {
       const ov = crmCore.isReservationOverdueUnpaid(item, extByResId[item.id] || [], nowMs);
       if (ov && ov.isOverdueUnpaid) {
-        overdueReturn.push({ ...item, overdueLabel: ov.labelAr, overdueMinutes: ov.overdueMinutes });
+        isOverdueRet = true;
+        const enriched = { ...item, overdueLabel: ov.labelAr, overdueMinutes: ov.overdueMinutes };
+        overdueReturn.push(enriched);
+        needsInterventionMap.set(item.id, { ...enriched, interventionReason: ov.labelAr || 'متأخر عن الإرجاع' });
       }
     }
 
-    if (item.startDate && item.startDate < today && typeof crmCore.isPickupCompletedStatus === 'function' && !crmCore.isPickupCompletedStatus(item)) {
-      overduePickup.push(item);
+    const startDueMs = parseRiyadhDueMs(item.startDate, item.startTime || '23:59');
+    if (startDueMs !== null && startDueMs < nowMs && typeof crmCore.isPickupCompletedStatus === 'function' && !crmCore.isPickupCompletedStatus(item)) {
+      overduePickup.push({ ...item, overdueLabel: 'تجاوز موعد الاستلام' });
+      if (!needsInterventionMap.has(item.id)) {
+        needsInterventionMap.set(item.id, { ...item, interventionReason: 'تجاوز موعد الاستلام' });
+      }
     }
 
-    if (item.endDate === today) {
-      expiringToday.push(item);
-      expiring24h.push(item);
-      expiring48h.push(item);
-      expiring7d.push(item);
-    } else if (item.endDate === tomorrow) {
-      expiring24h.push(item);
-      expiring48h.push(item);
-      expiring7d.push(item);
-    } else if (item.endDate > tomorrow && item.endDate <= in48h) {
-      expiring48h.push(item);
-      expiring7d.push(item);
-    } else if (item.endDate > in48h && item.endDate <= in7d) {
-      expiring7d.push(item);
+    if (item.hasProblem && !needsInterventionMap.has(item.id)) {
+      needsInterventionMap.set(item.id, { ...item, interventionReason: 'مشكلة مفتوحة مرتبطة بالحجز' });
+    }
+
+    const endDueMs = parseRiyadhDueMs(item.endDate, item.endTime || '23:59');
+    if (endDueMs !== null) {
+      if (endDueMs >= startOfTodayRiyadhMs && endDueMs <= endOfTodayRiyadhMs) {
+        expiringToday.push(item);
+      }
+      if (endDueMs >= nowMs && endDueMs <= plus24hMs) {
+        expiring24h.push(item);
+      } else if (isOverdueRet && endDueMs >= startOfTodayRiyadhMs) {
+        expiring24h.push(item);
+      }
+      if (endDueMs >= nowMs && endDueMs <= plus48hMs) {
+        expiring48h.push(item);
+      }
+      if (endDueMs >= nowMs && endDueMs <= plus7dMs) {
+        expiring7d.push(item);
+      }
     }
 
     const updMs = Date.parse(item.updatedAt);
@@ -164,8 +255,12 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
       time: str(f.follow_up_time),
       notes: str(f.notes)
     };
-    if (fDate === today) dueFollowUps.push(fuObj);
-    else if (fDate && fDate < today) overdueFollowUps.push(fuObj);
+    const fDueMs = parseRiyadhDueMs(fDate, fuObj.time || '23:59');
+    if (fDueMs !== null && fDueMs >= startOfTodayRiyadhMs && fDueMs <= endOfTodayRiyadhMs) {
+      dueFollowUps.push(fuObj);
+    } else if (fDueMs !== null && fDueMs < startOfTodayRiyadhMs) {
+      overdueFollowUps.push(fuObj);
+    }
     if (/عاجل|urgent|مرتفع|high/i.test(st) || /عاجل|urgent/i.test(fuObj.notes)) urgentFollowUps.push(fuObj);
     if (/بانتظار|waiting|معلق/i.test(st)) waitingReplyFollowUps.push(fuObj);
   }
@@ -179,7 +274,7 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
     priority: str(p.priority),
     status: str(p.status),
     description: str(p.description),
-    createdAt: p.created_at instanceof Date ? p.created_at.toISOString() : str(p.created_at)
+    createdAt: isoVal(p.created_at)
   }));
 
   const worker = workerRes.rows?.[0] || {};
@@ -189,52 +284,96 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
     importedCount: Number(l.imported_count || 0),
     updatedCount: Number(l.updated_count || 0),
     failedCount: Number(l.failed_count || 0),
+    pagesFetched: Number(l.pages_fetched || 0),
     errorMessage: str(l.error_message),
-    startedAt: l.started_at instanceof Date ? l.started_at.toISOString() : str(l.started_at),
-    finishedAt: l.finished_at instanceof Date ? l.finished_at.toISOString() : str(l.finished_at)
+    startedAt: isoVal(l.started_at),
+    finishedAt: isoVal(l.finished_at)
   }));
 
+  const needsIntervention = Array.from(needsInterventionMap.values());
   overdueReturn.sort((a, b) => (b.overdueMinutes || 0) - (a.overdueMinutes || 0));
+
+  const rgTokenPresent = Boolean(str(serverCfg?.rgToken));
+  const lastSuccessAt = isoVal(worker.last_success_at || worker.last_sync_finished_at || worker.last_run_at);
+  const nextRunAt = isoVal(worker.next_run_at);
+  const workerErr = str(worker.last_error);
+  const apiStatus = !rgTokenPresent
+    ? 'missing_token'
+    : /401|unauth|expired/i.test(workerErr)
+      ? 'auth_error'
+      : Number(worker.consecutive_errors || 0) > 0
+        ? 'degraded'
+        : 'configured';
 
   return {
     serverTime: new Date(nowMs).toISOString(),
     todayDate: today,
+    dataSource: 'postgresql',
+    queryErrors,
     counts: {
+      totalActive,
       expiringToday: expiringToday.length,
       expiring24h: expiring24h.length,
       expiring48h: expiring48h.length,
       expiring7d: expiring7d.length,
       overdueReturn: overdueReturn.length,
       overduePickup: overduePickup.length,
+      needsIntervention: needsIntervention.length,
       staleBookings: staleBookings.length,
+      missingData: missingData.length,
       dueFollowUps: dueFollowUps.length,
       overdueFollowUps: overdueFollowUps.length,
       urgentFollowUps: urgentFollowUps.length,
       waitingReplyFollowUps: waitingReplyFollowUps.length,
-      openProblems: openProblems.length
+      openProblems: openProblems.length,
+      unreadNotifications: (notifRes.rows || []).length,
+      openTasks: (myDayRes.rows || []).length
     },
     lists: {
-      overdueReturn: overdueReturn.slice(0, 40),
-      expiringToday: expiringToday.slice(0, 40),
-      expiring24h: expiring24h.slice(0, 40),
-      expiring48h: expiring48h.slice(0, 40),
-      expiring7d: expiring7d.slice(0, 40),
-      overduePickup: overduePickup.slice(0, 40),
-      staleBookings: staleBookings.slice(0, 40),
-      dueFollowUps: dueFollowUps.slice(0, 30),
-      overdueFollowUps: overdueFollowUps.slice(0, 30),
-      urgentFollowUps: urgentFollowUps.slice(0, 30),
-      waitingReplyFollowUps: waitingReplyFollowUps.slice(0, 30),
-      openProblems: openProblems.slice(0, 30)
+      overdueReturn: overdueReturn.slice(0, 60),
+      expiringToday: expiringToday.slice(0, 60),
+      expiring24h: expiring24h.slice(0, 60),
+      expiring48h: expiring48h.slice(0, 60),
+      expiring7d: expiring7d.slice(0, 60),
+      overduePickup: overduePickup.slice(0, 60),
+      needsIntervention: needsIntervention.slice(0, 60),
+      staleBookings: staleBookings.slice(0, 60),
+      missingData: missingData.slice(0, 60),
+      dueFollowUps: dueFollowUps.slice(0, 40),
+      overdueFollowUps: overdueFollowUps.slice(0, 40),
+      urgentFollowUps: urgentFollowUps.slice(0, 40),
+      waitingReplyFollowUps: waitingReplyFollowUps.slice(0, 40),
+      openProblems: openProblems.slice(0, 40),
+      myDayTasks: (myDayRes.rows || []).map((t: any) => ({
+        id: str(t.id),
+        title: str(t.title),
+        priority: str(t.priority || 'normal'),
+        status: str(t.status || 'open'),
+        linkedReservationNumber: str(t.linked_reservation_number)
+      })),
+      notifications: (notifRes.rows || []).map((n: any) => ({
+        id: str(n.id),
+        title: str(n.title),
+        message: str(n.message),
+        type: str(n.type || 'info'),
+        createdAt: isoVal(n.created_at)
+      }))
     },
     sync: {
-      apiConfigured: Boolean(str(serverCfg?.rgToken)),
-      dbHealthy: true,
-      workerStatus: str(worker.canonical_status || worker.status || 'Idle'),
-      lastSyncAt: worker.last_sync_finished_at instanceof Date ? worker.last_sync_finished_at.toISOString() : str(worker.last_sync_finished_at),
-      lastError: str(worker.last_error),
-      lastImportedCount: Number(recentLogs[0]?.importedCount || 0),
-      lastUpdatedCount: Number(recentLogs[0]?.updatedCount || 0),
+      apiConfigured: rgTokenPresent,
+      apiStatus,
+      dbHealthy,
+      dbLatencyMs,
+      isSyncing: Boolean(worker.is_syncing),
+      workerStatus: str(worker.canonical_status || worker.status || 'stopped'),
+      lastSyncAt: lastSuccessAt,
+      nextRunAt,
+      lastError: workerErr,
+      consecutiveErrors: Number(worker.consecutive_errors || 0),
+      apiResponseMs: Number(worker.api_response_ms || 0),
+      dbProcessingMs: Number(worker.db_processing_ms || 0),
+      lastImportedCount: Number(worker.last_imported_count ?? recentLogs[0]?.importedCount ?? 0),
+      lastUpdatedCount: Number(worker.last_updated_count ?? recentLogs[0]?.updatedCount ?? 0),
       lastFailedCount: Number(recentLogs[0]?.failedCount || 0),
       recentLogs
     }
@@ -307,9 +446,21 @@ export async function getUserWorkspacePrefs(executor: DbExecutor, session: AuthS
 }
 
 export async function saveUserWorkspacePrefs(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
-  const dashboard = (payload.dashboard && typeof payload.dashboard === 'object') ? payload.dashboard : {};
-  const notifications = (payload.notifications && typeof payload.notifications === 'object') ? payload.notifications : {};
-  const monitoring = (payload.monitoring && typeof payload.monitoring === 'object') ? payload.monitoring : {};
+  const existingRes = await executor.query<any>(
+    `SELECT dashboard_json, notifications_json, monitoring_json
+     FROM user_workspace_prefs WHERE user_id = $1 LIMIT 1`,
+    [session.user.id]
+  ).catch(() => ({ rows: [] }));
+  const ex = existingRes.rows?.[0] || {};
+  const dashboard = (payload.dashboard && typeof payload.dashboard === 'object')
+    ? { ...(ex.dashboard_json || {}), ...payload.dashboard }
+    : (ex.dashboard_json || {});
+  const notifications = (payload.notifications && typeof payload.notifications === 'object')
+    ? { ...(ex.notifications_json || {}), ...payload.notifications }
+    : (ex.notifications_json || { soundEnabled: false, dnd: false, dedupMinutes: 60 });
+  const monitoring = (payload.monitoring && typeof payload.monitoring === 'object')
+    ? { ...(ex.monitoring_json || {}), ...payload.monitoring }
+    : (ex.monitoring_json || { refreshSeconds: 30 });
 
   await executor.query(
     `INSERT INTO user_workspace_prefs (user_id, dashboard_json, notifications_json, monitoring_json, updated_at)
@@ -718,10 +869,13 @@ export async function getSystemHealthSummary(executor: DbExecutor, _session: Aut
     database: { healthy: dbOk, latencyMs: dbLatencyMs },
     api: { configured: Boolean(str(serverCfg?.rgToken)), status: str(serverCfg?.rgToken) ? 'configured' : 'missing_token' },
     sync: {
-      workerStatus: str(w.canonical_status || w.status || 'Idle'),
-      lastSyncAt: w.last_sync_finished_at instanceof Date ? w.last_sync_finished_at.toISOString() : str(w.last_sync_finished_at),
+      workerStatus: str(w.canonical_status || w.status || 'stopped'),
+      lastSyncAt: isoVal(w.last_success_at || w.last_sync_finished_at || w.last_run_at),
+      nextRunAt: isoVal(w.next_run_at),
       lastError: str(w.last_error),
-      consecutiveErrors: Number(w.consecutive_errors || 0)
+      consecutiveErrors: Number(w.consecutive_errors || 0),
+      apiResponseMs: Number(w.api_response_ms || 0),
+      dbProcessingMs: Number(w.db_processing_ms || 0)
     },
     outbox: {
       pending: Number(ob.pending_cnt || 0),

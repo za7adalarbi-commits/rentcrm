@@ -15,6 +15,20 @@
       .replace(/'/g, '&#39;');
   }
 
+  function invokeApi(apiObj, action, payload) {
+    var target = apiObj || root.RGApi;
+    if (target && typeof target.call === 'function') {
+      return Promise.resolve().then(function () { return target.call(action, payload || {}); });
+    }
+    if (target && typeof target.callApi === 'function') {
+      return Promise.resolve().then(function () { return target.callApi(action, payload || {}); });
+    }
+    if (root.RGApi && typeof root.RGApi.callApi === 'function') {
+      return Promise.resolve().then(function () { return root.RGApi.callApi(action, payload || {}); });
+    }
+    return Promise.reject(new Error('API client unavailable'));
+  }
+
   function formatReplyHtml(text) {
     var safe = esc(text || '');
     return safe
@@ -171,8 +185,7 @@
     }
 
     function loadConversations() {
-      if (!api || typeof api.call !== 'function') return;
-      api.call('getAiConversations', { search: state.search }).then(function (resp) {
+      invokeApi(api, 'getAiConversations', { search: state.search }).then(function (resp) {
         var data = (resp && resp.data) ? resp.data : resp;
         state.conversations = (data && Array.isArray(data.items)) ? data.items : [];
         if (container.isConnected) rerender();
@@ -180,9 +193,9 @@
     }
 
     function loadMessages(convId) {
-      if (!api || typeof api.call !== 'function' || !convId) return;
+      if (!convId) return;
       activeConversationId = convId;
-      api.call('getAiConversationMessages', { conversationId: convId }).then(function (resp) {
+      invokeApi(api, 'getAiConversationMessages', { conversationId: convId }).then(function (resp) {
         var data = (resp && resp.data) ? resp.data : resp;
         state.messages = (data && Array.isArray(data.items)) ? data.items : [];
         if (container.isConnected) rerender();
@@ -192,13 +205,12 @@
     function sendPrompt(text) {
       var clean = String(text || '').trim();
       if (!clean || state.sending) return;
-      if (!api || typeof api.call !== 'function') return;
       state.error = '';
       state.sending = true;
       state.messages.push({ id: 'tmp_' + Date.now(), role: 'user', content: clean, meta: {} });
       rerender();
 
-      api.call('aiChat', {
+      invokeApi(api, 'aiChat', {
         message: clean,
         conversationId: activeConversationId,
         lang: lang
@@ -284,8 +296,8 @@
         btn.addEventListener('click', function (e) {
           e.stopPropagation();
           var id = btn.getAttribute('data-ai-del') || '';
-          if (!id || !api || typeof api.call !== 'function') return;
-          api.call('deleteAiConversation', { conversationId: id }).then(function () {
+          if (!id) return;
+          invokeApi(api, 'deleteAiConversation', { conversationId: id }).then(function () {
             if (activeConversationId === id) {
               activeConversationId = '';
               state.messages = [];
@@ -300,9 +312,9 @@
           var mid = btn.getAttribute('data-ai-confirm') || '';
           var msg = state.messages.find(function (x) { return x.id === mid; });
           var act = msg && msg.meta && msg.meta.pendingAction;
-          if (!act || !api || typeof api.call !== 'function') return;
+          if (!act) return;
           btn.disabled = true;
-          api.call('confirmAiAction', { type: act.type, payload: act.payload }).then(function (resp) {
+          invokeApi(api, 'confirmAiAction', { type: act.type, payload: act.payload }).then(function (resp) {
             if (resp && resp.success === false) {
               state.error = resp.error || resp.message || 'Action failed';
             } else {
@@ -347,14 +359,12 @@
 
     rerender();
 
-    if (api && typeof api.call === 'function') {
-      api.call('getAiStatus', {}).then(function (resp) {
-        aiStatusCache = (resp && resp.data) ? resp.data : resp;
-        state.configured = Boolean(aiStatusCache && aiStatusCache.configured);
-        if (container.isConnected) rerender();
-      }).catch(function () {});
-      if (!isCompact) loadConversations();
-    }
+    invokeApi(api, 'getAiStatus', {}).then(function (resp) {
+      aiStatusCache = (resp && resp.data) ? resp.data : resp;
+      state.configured = Boolean(aiStatusCache && aiStatusCache.configured);
+      if (container.isConnected) rerender();
+    }).catch(function () {});
+    if (!isCompact) loadConversations();
   }
 
   function toggleDrawer(forceOpen, ctx) {

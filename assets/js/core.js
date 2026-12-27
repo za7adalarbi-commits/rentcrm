@@ -4904,7 +4904,24 @@
     getKbQuickReplies: { cacheable: true, ttlMs: 30000, scope: 'knowledgeBase' },
     searchKnowledgeBase: { cacheable: false, ttlMs: 0, scope: 'knowledgeBase' },
     getKbAuditHistory: { cacheable: false, ttlMs: 0, scope: 'knowledgeBase' },
-    exportKbBackup: { cacheable: false, ttlMs: 0, scope: 'knowledgeBase' }
+    exportKbBackup: { cacheable: false, ttlMs: 0, scope: 'knowledgeBase' },
+    getLiveMonitoringData: { cacheable: true, ttlMs: 15000, scope: 'monitoring' },
+    getMyDayData: { cacheable: true, ttlMs: 25000, scope: 'workspaceHub' },
+    getActionCenterData: { cacheable: true, ttlMs: 20000, scope: 'monitoring' },
+    getPersonalAnalyticsData: { cacheable: true, ttlMs: 60000, scope: 'workspaceHub' },
+    getSystemHealthSummary: { cacheable: true, ttlMs: 20000, scope: 'sync' },
+    getUserWorkspacePrefs: { cacheable: true, ttlMs: 120000, scope: 'workspacePrefs' },
+    getPermissionsPolicy: { cacheable: true, ttlMs: 120000, scope: 'employees' },
+    getDrafts: { cacheable: true, ttlMs: 20000, scope: 'drafts' },
+    getDraftById: { cacheable: true, ttlMs: 15000, scope: 'drafts' },
+    getKbHubOverview: { cacheable: true, ttlMs: 30000, scope: 'knowledgeBase' },
+    getKbArticles: { cacheable: true, ttlMs: 30000, scope: 'knowledgeBase' },
+    getKbArticleDetails: { cacheable: true, ttlMs: 20000, scope: 'knowledgeBase' },
+    getKbDuplicates: { cacheable: false, ttlMs: 0, scope: 'knowledgeBase' },
+    unifiedKbSearch: { cacheable: false, ttlMs: 0, scope: 'knowledgeBase' },
+    getAiStatus: { cacheable: true, ttlMs: 60000, scope: 'ai' },
+    getAiConversations: { cacheable: true, ttlMs: 20000, scope: 'ai' },
+    getAiConversationMessages: { cacheable: false, ttlMs: 0, scope: 'ai' }
   };
 
   var MUTATION_INVALIDATIONS = {
@@ -5011,6 +5028,24 @@
     applyUnifiedConnectionSetup: ['*'],
     updateSettings: ['settings', 'sync', 'reservations', 'customers', 'todayRadar', 'dashboard', 'reports', 'activity'],
     saveUserLayoutPrefs: ['dashboard', 'employees'],
+    saveUserWorkspacePrefs: ['workspacePrefs', 'dashboard', 'monitoring'],
+    saveDraft: ['drafts', 'knowledgeBase'],
+    duplicateDraft: ['drafts'],
+    archiveDraft: ['drafts'],
+    restoreDraft: ['drafts'],
+    deleteDraft: ['drafts'],
+    convertDraft: ['drafts', 'knowledgeBase', 'followUps', 'problems', 'workspaceHub', 'monitoring'],
+    saveKbCategory: ['knowledgeBase'],
+    deleteKbCategory: ['knowledgeBase'],
+    saveKbArticle: ['knowledgeBase'],
+    toggleKbArticlePin: ['knowledgeBase'],
+    toggleKbArticleFavorite: ['knowledgeBase'],
+    archiveKbArticle: ['knowledgeBase'],
+    deleteKbArticle: ['knowledgeBase'],
+    saveMyDayTask: ['workspaceHub', 'monitoring'],
+    toggleMyDayTask: ['workspaceHub', 'monitoring'],
+    reorderMyDayTasks: ['workspaceHub'],
+    deleteMyDayTask: ['workspaceHub', 'monitoring'],
     deleteAllReservations: ['*']
   };
 
@@ -9998,7 +10033,26 @@
     exportKbBackup: true,
     recordKbPolicyView: true,
     recordKbFaqUsage: true,
-    recordKbQuickReplyUsage: true
+    recordKbQuickReplyUsage: true,
+    getLiveMonitoringData: true,
+    getMyDayData: true,
+    getActionCenterData: true,
+    getPersonalAnalyticsData: true,
+    getSystemHealthSummary: true,
+    getUserWorkspacePrefs: true,
+    saveUserWorkspacePrefs: true,
+    getPermissionsPolicy: true,
+    getDrafts: true,
+    getDraftById: true,
+    saveDraft: true,
+    getKbHubOverview: true,
+    getKbArticles: true,
+    getKbArticleDetails: true,
+    getKbDuplicates: true,
+    unifiedKbSearch: true,
+    getAiStatus: true,
+    getAiConversations: true,
+    getAiConversationMessages: true
   };
 
   function evaluateSpamGuard(stateObj, action, signature, opts) {

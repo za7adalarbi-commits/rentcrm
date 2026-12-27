@@ -10,6 +10,20 @@
       .replace(/'/g, '&#39;');
   }
 
+  function invokeApi(apiObj, action, payload) {
+    var target = apiObj || root.RGApi;
+    if (target && typeof target.call === 'function') {
+      return Promise.resolve().then(function () { return target.call(action, payload || {}); });
+    }
+    if (target && typeof target.callApi === 'function') {
+      return Promise.resolve().then(function () { return target.callApi(action, payload || {}); });
+    }
+    if (root.RGApi && typeof root.RGApi.callApi === 'function') {
+      return Promise.resolve().then(function () { return root.RGApi.callApi(action, payload || {}); });
+    }
+    return Promise.reject(new Error('API client unavailable'));
+  }
+
   function greetingText(isAr, userName) {
     var hr = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Riyadh', hour: '2-digit', hour12: false }).format(new Date()));
     var hi = isAr
@@ -42,11 +56,7 @@
 
   function loadDashPrefs(api, cb) {
     if (cachedPrefs) return cb(cachedPrefs);
-    if (!api || typeof api.call !== 'function') {
-      cachedPrefs = { hiddenCards: [] };
-      return cb(cachedPrefs);
-    }
-    api.call('getUserWorkspacePrefs', {}).then(function (r) {
+    invokeApi(api, 'getUserWorkspacePrefs', {}).then(function (r) {
       var d = (r && r.data && r.data.dashboard) || (r && r.dashboard) || {};
       cachedPrefs = { hiddenCards: Array.isArray(d.hiddenCards) ? d.hiddenCards : [] };
       cb(cachedPrefs);
@@ -62,7 +72,7 @@
 
   function renderMyDayView(panel, ctx, isAr) {
     panel.innerHTML = renderPanelLoading(isAr);
-    ctx.api.call('getMyDayData', {}).then(function (resp) {
+    invokeApi(ctx.api, 'getMyDayData', {}).then(function (resp) {
       var d = (resp && resp.data) || resp || {};
       var st = d.stats || {};
       var tasks = Array.isArray(d.tasks) ? d.tasks : [];
@@ -138,7 +148,7 @@
           var prioEl = panel.querySelector('#zeyad-myday-prio');
           var title = titleEl ? titleEl.value.trim() : '';
           if (!title) return;
-          ctx.api.call('saveMyDayTask', {
+          invokeApi(ctx.api, 'saveMyDayTask', {
             title: title,
             linkedReservationNumber: resEl ? resEl.value.trim() : '',
             priority: prioEl ? prioEl.value : 'normal'
@@ -149,14 +159,14 @@
       }
       panel.querySelectorAll('[data-toggle-task]').forEach(function (btn) {
         btn.addEventListener('click', function () {
-          ctx.api.call('toggleMyDayTask', { id: btn.getAttribute('data-toggle-task') }).then(function () {
+          invokeApi(ctx.api, 'toggleMyDayTask', { id: btn.getAttribute('data-toggle-task') }).then(function () {
             renderMyDayView(panel, ctx, isAr);
           });
         });
       });
       panel.querySelectorAll('[data-del-task]').forEach(function (btn) {
         btn.addEventListener('click', function () {
-          ctx.api.call('deleteMyDayTask', { id: btn.getAttribute('data-del-task') }).then(function () {
+          invokeApi(ctx.api, 'deleteMyDayTask', { id: btn.getAttribute('data-del-task') }).then(function () {
             renderMyDayView(panel, ctx, isAr);
           });
         });
@@ -169,7 +179,7 @@
           var tmp = ids[i - 1];
           ids[i - 1] = ids[i];
           ids[i] = tmp;
-          ctx.api.call('reorderMyDayTasks', { orderedIds: ids }).then(function () {
+          invokeApi(ctx.api, 'reorderMyDayTasks', { orderedIds: ids }).then(function () {
             renderMyDayView(panel, ctx, isAr);
           });
         });
@@ -182,7 +192,7 @@
 
   function renderActionCenterView(panel, ctx, isAr) {
     panel.innerHTML = renderPanelLoading(isAr);
-    ctx.api.call('getActionCenterData', {}).then(function (resp) {
+    invokeApi(ctx.api, 'getActionCenterData', {}).then(function (resp) {
       var d = (resp && resp.data) || resp || {};
       var sum = d.summary || {};
       var items = Array.isArray(d.items) ? d.items : [];
@@ -220,7 +230,7 @@
         btn.addEventListener('click', function () {
           var t = btn.getAttribute('data-draft-from') || '';
           var rn = btn.getAttribute('data-draft-res') || '';
-          ctx.api.call('saveDraft', { draftType: 'problem_doc', title: t, content: t, linkedReservationNumber: rn }).then(function () {
+          invokeApi(ctx.api, 'saveDraft', { draftType: 'problem_doc', title: t, content: t, linkedReservationNumber: rn }).then(function () {
             if (typeof ctx.navigate === 'function') ctx.navigate('drafts');
           });
         });
@@ -232,7 +242,7 @@
 
   function renderAnalyticsView(panel, ctx, isAr) {
     panel.innerHTML = renderPanelLoading(isAr);
-    ctx.api.call('getPersonalAnalyticsData', { range: analyticsRange }).then(function (resp) {
+    invokeApi(ctx.api, 'getPersonalAnalyticsData', { range: analyticsRange }).then(function (resp) {
       var d = (resp && resp.data) || resp || {};
       var k = d.kpis || {};
       var comps = Array.isArray(d.companies) ? d.companies : [];
@@ -292,7 +302,7 @@
 
   function renderSystemHealthView(panel, ctx, isAr) {
     panel.innerHTML = renderPanelLoading(isAr);
-    ctx.api.call('getSystemHealthSummary', {}).then(function (resp) {
+    invokeApi(ctx.api, 'getSystemHealthSummary', {}).then(function (resp) {
       var d = (resp && resp.data) || resp || {};
       var be = d.backend || {};
       var db = d.database || {};
@@ -499,7 +509,7 @@
               });
               cachedPrefs = { hiddenCards: nextHidden };
               applyHiddenCards(dashContainer, cachedPrefs);
-              ctx.api.call('saveUserWorkspacePrefs', { dashboard: cachedPrefs }).catch(function () {});
+              invokeApi(ctx.api, 'saveUserWorkspacePrefs', { dashboard: cachedPrefs }).catch(function () {});
               customizerOpen = false;
               customBox.hidden = true;
             });

@@ -14468,6 +14468,7 @@
       if (!lastMutationOutcome || (afterSeq !== undefined && lastMutationOutcome.seq <= afterSeq)) return null;
       return Object.assign({}, lastMutationOutcome);
     },
+    call: callApi,
     callApi: callApi,
     pingGasUrl: pingGasUrl
   };
