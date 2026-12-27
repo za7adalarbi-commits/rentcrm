@@ -7,7 +7,7 @@
   var PREFS_KEY = 'rg_crm_user_prefs';
   var UI_SIMP_STORAGE_KEY = 'rg_crm_ui_simplification_v1';
   var ROUTE_FILTERS_STORAGE_KEY = 'rg_crm_route_filters_v1';
-  var VALID_ROUTES = ['dashboard', 'reservations', 'customers', 'knowledge-base', 'my-followups', 'team-followups', 'problems', 'reports', 'employees', 'activity', 'settings'];
+  var VALID_ROUTES = ['dashboard', 'reservations', 'customers', 'knowledge-base', 'my-followups', 'team-followups', 'problems', 'monitoring', 'drafts', 'ai-assistant', 'reports', 'employees', 'activity', 'settings'];
 
   function saveRouteFilters(userOverride) {
     try {
@@ -2350,6 +2350,7 @@
       nav_team_followups: 'متابعات الفريق',
       nav_problems: 'المشكلات',
       nav_monitoring: 'شاشة المراقبة',
+      nav_drafts: 'مسوداتي',
       nav_ai_assistant: 'المساعد الذكي',
       nav_reports: 'التقارير والإحصائيات',
       nav_employees: 'المستخدمون',
@@ -2437,6 +2438,7 @@
       nav_team_followups: 'Team Follow-Ups',
       nav_problems: 'Problems',
       nav_monitoring: 'Live Monitoring',
+      nav_drafts: 'My Drafts',
       nav_ai_assistant: 'AI Assistant',
       nav_reports: 'Reports & Export',
       nav_employees: 'Users',
@@ -3682,6 +3684,7 @@
     { id: 'reservations', key: 'nav_reservations', group: 'ops', icon: 'M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 16H5V9h14v11z' },
     { id: 'my-followups', key: 'nav_my_followups', group: 'ops', icon: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11' },
     { id: 'monitoring', key: 'nav_monitoring', group: 'ops', icon: 'M3 12h4l3-8 4 16 3-8h4' },
+    { id: 'drafts', key: 'nav_drafts', group: 'ops', icon: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M9 15h6M9 11h3' },
     { id: 'knowledge-base', key: 'nav_knowledge_base', group: 'ops', icon: 'M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z' },
     { id: 'ai-assistant', key: 'nav_ai_assistant', group: 'ops', icon: 'M12 2l2.4 7.4H22l-6 4.4 2.3 7.2L12 16.6 5.7 21l2.3-7.2-6-4.4h7.6z' },
     { id: 'reports', key: 'nav_reports', group: 'admin', icon: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M16 13H8M16 17H8M10 9H8' },
@@ -3867,6 +3870,8 @@
         return { action: 'getMyFollowUps', payload: {} };
       case 'monitoring':
         return { action: 'getLiveMonitoringData', payload: {} };
+      case 'drafts':
+        return { action: 'getDrafts', payload: {} };
       case 'ai-assistant':
         return { action: 'getAiStatus', payload: {} };
       case 'team-followups':
@@ -3928,6 +3933,25 @@
     switch (state.route) {
       case 'dashboard':
         await root.RGDashboard.render(slot, ctx, { silent: Boolean(rOpts.silent) });
+        if (root.RGWorkspaceHub && typeof root.RGWorkspaceHub.mount === 'function') {
+          root.RGWorkspaceHub.mount(slot, {
+            state: state,
+            api: root.RGApi,
+            openReservationDetails: function (id) {
+              if (root.RGReservations && typeof root.RGReservations.openDetailsModal === 'function') {
+                root.RGReservations.openDetailsModal(id, ctx);
+              } else {
+                navigateToRoute('reservations');
+              }
+            },
+            navigate: function (routeId, opts) {
+              if (routeId === 'reservations' && opts && opts.search) {
+                state.reservations = Object.assign({}, state.reservations || {}, { search: opts.search, page: 1 });
+              }
+              navigateToRoute(routeId, opts);
+            }
+          });
+        }
         break;
       case 'reservations':
         await root.RGReservations.render(slot, ctx);
@@ -3940,6 +3964,13 @@
       case 'knowledge-base':
         if (root.RGKnowledgeBase && typeof root.RGKnowledgeBase.render === 'function') {
           await root.RGKnowledgeBase.render(slot, ctx);
+        }
+        if (root.RGKbHub && typeof root.RGKbHub.mountInto === 'function') {
+          root.RGKbHub.mountInto(slot, {
+            state: state,
+            api: root.RGApi,
+            navigate: function (routeId, opts) { navigateToRoute(routeId, opts); }
+          });
         }
         break;
       case 'my-followups':
@@ -3965,6 +3996,15 @@
               state.route = routeId;
               renderRoute();
             }
+          });
+        }
+        break;
+      case 'drafts':
+        if (root.RGDrafts && typeof root.RGDrafts.render === 'function') {
+          root.RGDrafts.render(slot, {
+            state: state,
+            api: root.RGApi,
+            navigate: function (routeId, opts) { navigateToRoute(routeId, opts); }
           });
         }
         break;
@@ -4138,7 +4178,7 @@
 
   function isNavRouteAllowedForUser(item, user) {
     if (!item || !user) return false;
-    if (item.id === 'monitoring' || item.id === 'ai-assistant') return true;
+    if (item.id === 'monitoring' || item.id === 'ai-assistant' || item.id === 'drafts') return true;
     if (root.RGCrmCore && root.RGCrmCore.canUserViewRoute) {
       return root.RGCrmCore.canUserViewRoute(user, item.id, getActiveUiContext());
     }
@@ -7461,6 +7501,27 @@
           if (root.RGAiAssistant && typeof root.RGAiAssistant.mountFloatingWidget === 'function') {
             root.RGAiAssistant.mountFloatingWidget({ state: state, api: root.RGApi });
           }
+          if (root.RGMonitoring && typeof root.RGMonitoring.mountMiniLauncher === 'function') {
+            root.RGMonitoring.mountMiniLauncher({
+              state: state,
+              api: root.RGApi,
+              openReservationDetails: function (id) {
+                if (root.RGReservations && typeof root.RGReservations.openDetailsModal === 'function') {
+                  root.RGReservations.openDetailsModal(id, {});
+                } else {
+                  state.route = 'reservations';
+                  renderRoute();
+                }
+              },
+              navigate: function (routeId, opts) {
+                if (routeId === 'reservations' && opts && opts.search) {
+                  state.reservations = Object.assign({}, state.reservations || {}, { search: opts.search, page: 1 });
+                }
+                state.route = routeId;
+                renderRoute();
+              }
+            });
+          }
           if (consumed.data.notifications) applyNotificationsState(consumed.data.notifications);
           await renderRoute();
           restoreZeroWorkLossRecovery(user);
@@ -7503,6 +7564,27 @@
             renderAppShell(user);
             if (root.RGAiAssistant && typeof root.RGAiAssistant.mountFloatingWidget === 'function') {
               root.RGAiAssistant.mountFloatingWidget({ state: state, api: root.RGApi });
+            }
+            if (root.RGMonitoring && typeof root.RGMonitoring.mountMiniLauncher === 'function') {
+              root.RGMonitoring.mountMiniLauncher({
+                state: state,
+                api: root.RGApi,
+                openReservationDetails: function (id) {
+                  if (root.RGReservations && typeof root.RGReservations.openDetailsModal === 'function') {
+                    root.RGReservations.openDetailsModal(id, {});
+                  } else {
+                    state.route = 'reservations';
+                    renderRoute();
+                  }
+                },
+                navigate: function (routeId, opts) {
+                  if (routeId === 'reservations' && opts && opts.search) {
+                    state.reservations = Object.assign({}, state.reservations || {}, { search: opts.search, page: 1 });
+                  }
+                  state.route = routeId;
+                  renderRoute();
+                }
+              });
             }
             if (bootRes.data.notifications) applyNotificationsState(bootRes.data.notifications);
             await renderRoute();
@@ -7560,6 +7642,27 @@
         renderAppShell(user);
         if (root.RGAiAssistant && typeof root.RGAiAssistant.mountFloatingWidget === 'function') {
           root.RGAiAssistant.mountFloatingWidget({ state: state, api: root.RGApi });
+        }
+        if (root.RGMonitoring && typeof root.RGMonitoring.mountMiniLauncher === 'function') {
+          root.RGMonitoring.mountMiniLauncher({
+            state: state,
+            api: root.RGApi,
+            openReservationDetails: function (id) {
+              if (root.RGReservations && typeof root.RGReservations.openDetailsModal === 'function') {
+                root.RGReservations.openDetailsModal(id, {});
+              } else {
+                state.route = 'reservations';
+                renderRoute();
+              }
+            },
+            navigate: function (routeId, opts) {
+              if (routeId === 'reservations' && opts && opts.search) {
+                state.reservations = Object.assign({}, state.reservations || {}, { search: opts.search, page: 1 });
+              }
+              state.route = routeId;
+              renderRoute();
+            }
+          });
         }
         await Promise.all([
           renderRoute(),
@@ -7779,6 +7882,77 @@
     });
 
     items.push({
+      id: 'act_hub_myday',
+      group: actionsGroup,
+      title: isEn ? 'My Day — Today Plan' : 'يومي — خطة عمل اليوم',
+      subtitle: isEn ? 'Open personal tasks, urgent bookings and follow-ups' : 'فتح مهام اليوم والحجوزات والمتابعات العاجلة',
+      keywords: 'my day today tasks يومي مهام اليوم خطة',
+      shortcut: 'Hub',
+      actionType: 'hub-tab',
+      payload: 'my-day',
+      iconPath: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11'
+    });
+
+    items.push({
+      id: 'act_hub_action_center',
+      group: actionsGroup,
+      title: isEn ? 'Action Center' : 'مركز الإجراءات العاجلة',
+      subtitle: isEn ? 'Overdue returns, open problems and due follow-ups' : 'المتأخرات والمشكلات المفتوحة والمتابعات المستحقة',
+      keywords: 'action center urgent overdue اجراءات عاجل متأخر',
+      shortcut: 'Urgent',
+      actionType: 'hub-tab',
+      payload: 'action-center',
+      iconPath: 'M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'
+    });
+
+    items.push({
+      id: 'act_hub_analytics',
+      group: actionsGroup,
+      title: isEn ? 'Personal Analytics' : 'التحليلات الشخصية',
+      subtitle: isEn ? 'Compare performance periods and completion rates' : 'مقارنة الفترات ونسب إنجاز المتابعات والمشكلات',
+      keywords: 'analytics stats تحليلات احصائيات اداء',
+      shortcut: 'Stats',
+      actionType: 'hub-tab',
+      payload: 'analytics',
+      iconPath: 'M18 20V10M12 20V4M6 20v-6'
+    });
+
+    items.push({
+      id: 'act_hub_health',
+      group: actionsGroup,
+      title: isEn ? 'System Health Summary' : 'صحة النظام والمزامنة',
+      subtitle: isEn ? 'Check database, sync lag, outbox and AI status' : 'فحص حالة القاعدة والمزامنة وصندوق الإرسال والذكاء',
+      keywords: 'health system sync صحة النظام مزامنة',
+      shortcut: 'Health',
+      actionType: 'hub-tab',
+      payload: 'health',
+      iconPath: 'M22 12h-4l-3 9L9 3l-3 9H2'
+    });
+
+    items.push({
+      id: 'act_new_draft',
+      group: actionsGroup,
+      title: isEn ? 'New Draft / Quick Note' : 'مسودة جديدة / ملاحظة سريعة',
+      subtitle: isEn ? 'Create a draft ready to convert into KB, follow-up or problem' : 'إنشاء مسودة قابلة للتحويل إلى معرفة أو متابعة أو مشكلة',
+      keywords: 'draft note مسودة ملاحظة جديدة',
+      shortcut: 'Draft',
+      actionType: 'route',
+      payload: 'drafts',
+      iconPath: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'
+    });
+
+    items.push({
+      id: 'act_mon_pip',
+      group: actionsGroup,
+      title: isEn ? 'Mini Monitoring Pop-out' : 'نافذة المراقبة المصغّرة',
+      subtitle: isEn ? 'Toggle compact floating monitoring window' : 'إظهار أو إخفاء نافذة المراقبة العائمة المصغّرة',
+      keywords: 'monitoring pip popout مراقبة مصغرة عائمة',
+      shortcut: 'PiP',
+      actionType: 'mon-pip',
+      iconPath: 'M3 12h4l3-8 4 16 3-8h4'
+    });
+
+    items.push({
       id: 'act_toggle_theme',
       group: actionsGroup,
       title: state.prefs.theme === 'dark' ? t('theme_light') : t('theme_dark'),
@@ -7902,6 +8076,26 @@
       }
     } else if (act === 'preview-role') {
       openPreviewRoleModal();
+    } else if (act === 'hub-tab' && item.payload) {
+      var targetTab = String(item.payload);
+      if (state.route !== 'dashboard') {
+        navigateToRoute('dashboard').then(function () {
+          setTimeout(function () {
+            if (root.RGWorkspaceHub && typeof root.RGWorkspaceHub.switchTab === 'function') {
+              root.RGWorkspaceHub.switchTab(targetTab);
+            }
+          }, 120);
+        });
+      } else if (root.RGWorkspaceHub && typeof root.RGWorkspaceHub.switchTab === 'function') {
+        root.RGWorkspaceHub.switchTab(targetTab);
+      }
+    } else if (act === 'mon-pip') {
+      if (root.RGMonitoring && typeof root.RGMonitoring.toggleMiniPip === 'function') {
+        root.RGMonitoring.toggleMiniPip();
+      } else {
+        var fab = document.getElementById('zeyad-mon-fab');
+        if (fab) fab.click();
+      }
     }
   }
 

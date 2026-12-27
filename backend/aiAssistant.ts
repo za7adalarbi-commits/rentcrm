@@ -17,7 +17,7 @@ function genId(prefix: string): string {
 
 export interface AiPendingAction {
   id: string;
-  type: 'create_follow_up' | 'create_kb_note';
+  type: 'create_follow_up' | 'create_kb_note' | 'create_draft';
   label: string;
   payload: Record<string, any>;
 }
@@ -134,6 +134,19 @@ export function detectPendingActionProposal(prompt: string): AiPendingAction | n
       };
     }
   }
+  const wantsDraft = /(مسودة|draft)/i.test(p) && /(أنشئ|انشئ|أضف|اضف|حول|حوّل|احفظ|اكتب|create|save)/i.test(p);
+  if (wantsDraft && p.length > 6) {
+    return {
+      id: genId('ACT'),
+      type: 'create_draft',
+      label: 'حفظ كمسودة جديدة في قسم مسوداتي',
+      payload: {
+        draftType: /(معرفة|توثيق|knowledge)/i.test(p) ? 'knowledge' : (/(مشكلة|problem)/i.test(p) ? 'problem_doc' : 'note'),
+        title: p.slice(0, 70),
+        content: p
+      }
+    };
+  }
   const wantsNote = /(أنشئ|انشئ|أضف|اضف|احفظ|سجل)\s+(?:لي\s+)?(?:ملاحظة|معلومة)/i.test(p);
   if (wantsNote && p.length > 10) {
     return {
@@ -192,7 +205,7 @@ export async function buildGroundedOperationalContext(
       `SELECT status, last_sync_finished_at, last_error, canonical_status FROM sync_worker_state WHERE id = 'primary' LIMIT 1`
     ).catch(() => ({ rows: [] })),
     executor.query<any>(
-      `SELECT action, entity_type, details, created_at FROM activity_log ORDER BY created_at DESC LIMIT 15`
+      `SELECT action_type, entity_type, details, created_at FROM activity_log ORDER BY created_at DESC LIMIT 15`
     ).catch(() => ({ rows: [] })),
     resolveServerConfig(executor).catch(() => ({ rgToken: '' } as any))
   ]);
@@ -294,7 +307,11 @@ export async function buildGroundedOperationalContext(
   const searchTerms = str(userPrompt).split(/\s+/).filter((w) => w.length >= 3).slice(0, 3);
   if (searchTerms.length > 0) {
     const qLike = `%${searchTerms[0]}%`;
-    const [faqRes, polRes] = await Promise.all([
+    const [artRes, faqRes, polRes] = await Promise.all([
+      executor.query<any>(
+        `SELECT title, content FROM kb_articles WHERE is_archived = FALSE AND (title ILIKE $1 OR content ILIKE $1) LIMIT 4`,
+        [qLike]
+      ).catch(() => ({ rows: [] })),
       executor.query<any>(
         `SELECT question, answer_text FROM kb_faqs WHERE deleted_at IS NULL AND (question ILIKE $1 OR answer_text ILIKE $1) LIMIT 4`,
         [qLike]
@@ -304,6 +321,9 @@ export async function buildGroundedOperationalContext(
         [qLike]
       ).catch(() => ({ rows: [] }))
     ]);
+    for (const a of artRes.rows || []) {
+      kbMatches.push({ source: 'Article', title: str(a.title), summary: str(a.content).slice(0, 220) });
+    }
     for (const f of faqRes.rows || []) {
       kbMatches.push({ source: 'FAQ', title: str(f.question), summary: str(f.answer_text).slice(0, 220) });
     }
@@ -354,7 +374,7 @@ export async function buildGroundedOperationalContext(
     })),
     kbMatches,
     recentActivity: (actRes.rows || []).slice(0, 8).map((a: any) => ({
-      action: str(a.action),
+      action: str(a.action_type),
       entity: str(a.entity_type),
       details: str(a.details).slice(0, 120),
       at: a.created_at instanceof Date ? a.created_at.toISOString() : str(a.created_at)
@@ -553,17 +573,30 @@ export async function confirmAiAction(executor: DbExecutor, session: AuthSession
     return { executed: true, type: actionType, followUpId: fuId, reservationNumber: resRow.reservation_number };
   }
 
+  if (actionType === 'create_draft') {
+    const draftId = genId('DRF');
+    const title = str(actionPayload.title || 'مسودة جديدة');
+    const content = String(actionPayload.content ?? '');
+    const draftType = str(actionPayload.draftType || 'note');
+    await executor.query(
+      `INSERT INTO workspace_drafts (id, user_id, draft_type, title, content, status, version, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,'draft',1,NOW(),NOW())`,
+      [draftId, session.user.id, draftType, title, content]
+    );
+    return { executed: true, type: actionType, draftId, title, draftType };
+  }
+
   if (actionType === 'create_kb_note') {
-    const noteId = genId('KB');
+    const noteId = genId('KBA');
     const title = str(actionPayload.title || 'ملاحظة جديدة');
     const content = str(actionPayload.content);
     await executor.query(
-      `INSERT INTO kb_faqs (id, question, answer_text, answer_html, category, created_by_id, created_by_name, created_at, updated_at)
-       VALUES ($1, $2, $3, $3, 'ملاحظات شخصية', $4, $5, NOW(), NOW())`,
+      `INSERT INTO kb_articles (id, title, content, content_format, category_id, info_type, version, created_by_id, created_by_name, updated_by_id, updated_by_name, created_at, updated_at)
+       VALUES ($1,$2,$3,'markdown','cat_personal','general',1,$4,$5,$4,$5,NOW(),NOW())`,
       [noteId, title, content, session.user.id, session.user.name]
     ).catch(async () => {
       await executor.query(
-        `INSERT INTO kb_policies (id, title, description_text, description_html, category, created_by_id, created_by_name, created_at, updated_at)
+        `INSERT INTO kb_faqs (id, question, answer_text, answer_html, category, created_by_id, created_by_name, created_at, updated_at)
          VALUES ($1, $2, $3, $3, 'ملاحظات شخصية', $4, $5, NOW(), NOW())`,
         [noteId, title, content, session.user.id, session.user.name]
       );

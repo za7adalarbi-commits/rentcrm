@@ -325,3 +325,51 @@ test('ZEYAD OPS: Branding, Dark Theme default, zero GAS preconnects, and mirror 
   const schemaTsMod = require('../backend/schemaSql.ts');
   assert.equal(schemaTsMod.SCHEMA_SQL || schemaTsMod.default, schemaSql, 'schemaSql.ts mirror mismatch');
 });
+
+test('ZEYAD OPS: Live Monitoring mini pop-out window API, clamping, and safe iframe behavior', () => {
+  const vm = require('node:vm');
+  const monSrc = fs.readFileSync(path.join(ROOT, 'assets/js/monitoring.js'), 'utf8');
+  assert.ok(monSrc.includes('zeyad-mon-popout-btn'), 'full screen header must have pop-out button');
+  assert.ok(monSrc.includes('zeyad-mon-pip-drag'), 'pop-out must support dragging');
+  assert.ok(monSrc.includes('zeyad-pip-minimize'), 'pop-out must support minimizing to bar');
+  assert.ok(monSrc.includes('zeyad-pip-ai'), 'pop-out must link to AI drawer');
+  assert.ok(!monSrc.includes('window.open('), 'pop-out must never call window.open inside iframe');
+
+  const sandbox: any = {
+    window: { innerWidth: 1000, innerHeight: 700 },
+    console,
+    setInterval,
+    clearInterval,
+    Intl,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Boolean,
+    JSON,
+    Promise
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(monSrc, sandbox);
+  const mon = sandbox.window.RGMonitoring;
+  assert.ok(mon);
+  assert.equal(typeof mon.openMiniPopout, 'function');
+  assert.equal(typeof mon.closeMiniPopout, 'function');
+  assert.equal(typeof mon.toggleMiniPopout, 'function');
+  assert.equal(typeof mon.mountMiniLauncher, 'function');
+
+  const fakeEl = { offsetWidth: 360, offsetHeight: 420 };
+  const clampedHigh = mon.clampPipPosition(2500, 1500, fakeEl);
+  assert.equal(clampedHigh.left, 1000 - 360 - 8);
+  assert.equal(clampedHigh.top, 700 - 64 - 8);
+
+  const clampedLow = mon.clampPipPosition(-120, -40, fakeEl);
+  assert.equal(clampedLow.left, 8);
+  assert.equal(clampedLow.top, 8);
+
+  const appJs = fs.readFileSync(path.join(ROOT, 'assets/js/app.js'), 'utf8');
+  assert.ok(appJs.includes('mountMiniLauncher'), 'app.js must mount monitoring mini launcher');
+});
+

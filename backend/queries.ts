@@ -14,6 +14,13 @@ import {
   type AuthSession
 } from './auth.js';
 import {
+  assertAccountLimitNotExceeded,
+  assertDelegationDisabled,
+  isDeveloperRole,
+  MAX_WORKSPACE_USERS as POLICY_MAX_USERS,
+  resolveUnifiedPolicyPermissions
+} from './permissionsPolicy.js';
+import {
   ensureCacheSyncFreshness,
   getCachedOrLoad,
   getLocalCacheVersion,
@@ -5335,17 +5342,18 @@ function normEmpPhone(raw: unknown): string {
   return digits;
 }
 
-export const MAX_WORKSPACE_USERS = 5;
+export const MAX_WORKSPACE_USERS = POLICY_MAX_USERS;
 
 export async function createEmployee(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
   requirePermission(session, 'manage_employees');
   const name = str(payload.name);
   const username = normalizeLoginUsername(payload.username);
   const password = String(payload.password || '');
-  const role = str(payload.role || 'agent');
-  if (role === 'developer' && session.user.role !== 'developer') {
+  const requestedRole = str(payload.role || 'agent');
+  if (requestedRole === 'developer' && !isDeveloperRole(session.user)) {
     throw new Error('FORBIDDEN: إنشاء حساب مبرمج متاح للمبرمج فقط.');
   }
+  const role = isDeveloperRole(requestedRole) ? 'developer' : 'agent';
   const email = str(payload.email);
   const phone = str(payload.phone);
   const normEmail = normEmpEmail(email);
@@ -5368,15 +5376,11 @@ export async function createEmployee(executor: DbExecutor, session: AuthSession,
           throw new Error('DUPLICATE_PHONE: رقم الجوال مسجل بالفعل لمستخدم آخر.');
         }
       }
-      const activeAccountRows = (existingAll.rows || []).filter((r: any) => !r.deleted_at);
-      if (activeAccountRows.length >= MAX_WORKSPACE_USERS) {
-        throw new Error(`USER_LIMIT_EXCEEDED: الحد الأقصى هو ${MAX_WORKSPACE_USERS} حسابات فقط في مساحة العمل الشخصية (مالك رئيسي + 4 حسابات إضافية).`);
-      }
+      assertAccountLimitNotExceeded(existingAll.rows || [], { maxAccounts: MAX_WORKSPACE_USERS });
 
       const salt = crypto.randomBytes(8).toString('hex').toUpperCase();
       const pHash = hashPassword(password, salt);
-      const rawPerms = Array.isArray(payload.permissions) ? payload.permissions : [role];
-      const effectivePerms = crmCore.resolveEffectivePermissions(role, rawPerms);
+      const effectivePerms = resolveUnifiedPolicyPermissions(role);
       const uiOverrides = typeof crmCore.normalizeUiOverrides === 'function'
         ? crmCore.normalizeUiOverrides(payload.uiOverrides)
         : {};
@@ -5459,19 +5463,14 @@ export async function updateEmployee(executor: DbExecutor, session: AuthSession,
       );
     }
 
-    const nextRole = payload.role !== undefined ? str(payload.role) : str(cur.role);
-    if (nextRole === 'developer' && session.user.role !== 'developer') {
+    const requestedNextRole = payload.role !== undefined ? str(payload.role) : str(cur.role);
+    if (requestedNextRole === 'developer' && !isDeveloperRole(session.user)) {
       throw new Error('FORBIDDEN: ترقية حساب إلى دور المبرمج متاحة للمبرمج فقط.');
     }
-    const rawPerms = Array.isArray(payload.permissions) ? payload.permissions : parseJsonArray(cur.permissions);
-    let nextPerms = crmCore.resolveEffectivePermissions(nextRole, rawPerms);
-    if (empId === session.employeeId && (cur.role === 'developer' || cur.role === 'general_manager')) {
-      for (const reqPerm of ['manage_employees', 'manage_settings', 'customize_ui']) {
-        if (nextPerms.indexOf('all') === -1 && nextPerms.indexOf(reqPerm) === -1) {
-          nextPerms = [...nextPerms, reqPerm];
-        }
-      }
-    }
+    const nextRole = isDeveloperRole(cur.role)
+      ? (isDeveloperRole(requestedNextRole) ? 'developer' : 'agent')
+      : (isDeveloperRole(requestedNextRole) && isDeveloperRole(session.user) ? 'developer' : 'agent');
+    const nextPerms = resolveUnifiedPolicyPermissions(nextRole);
     const nextUiOverrides = payload.uiOverrides !== undefined && typeof crmCore.normalizeUiOverrides === 'function'
       ? crmCore.normalizeUiOverrides(payload.uiOverrides)
       : (typeof crmCore.normalizeUiOverrides === 'function' ? crmCore.normalizeUiOverrides(parseJsonValue(cur.ui_overrides, {})) : {});
@@ -5505,6 +5504,14 @@ export async function updateEmployee(executor: DbExecutor, session: AuthSession,
       if (normPhone && normEmpPhone(other.phone) === normPhone) {
         throw new Error('CONFLICT: رقم الجوال مسجل بالفعل لموظف آخر.');
       }
+    }
+
+    if (str(cur.status || 'active') !== 'active' && nextStatus === 'active') {
+      assertAccountLimitNotExceeded(allEmpsRes.rows || [], {
+        maxAccounts: MAX_WORKSPACE_USERS,
+        excludeEmployeeId: empId,
+        isReactivation: true
+      });
     }
 
     if (str(cur.status) === 'active' && (nextRole !== str(cur.role) || nextStatus !== 'active')) {
@@ -5858,6 +5865,9 @@ export async function deleteEmployee(executor: DbExecutor, session: AuthSession,
 }
 
 export async function saveRolePreset(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  if (!isDeveloperRole(session.user)) {
+    throw new Error('FORBIDDEN: تم توحيد صلاحيات الحسابات العادية ولا يمكن تعديل قوالب الصلاحيات إلا من حساب المبرمج.');
+  }
   requirePermission(session, 'manage_employees');
   const current = await getRolePresetsFromDb(executor);
   const res = crmCore.upsertRolePreset(current, payload);
@@ -5876,6 +5886,9 @@ export async function saveRolePreset(executor: DbExecutor, session: AuthSession,
 }
 
 export async function deleteRolePreset(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  if (!isDeveloperRole(session.user)) {
+    throw new Error('FORBIDDEN: تم توحيد صلاحيات الحسابات العادية ولا يمكن حذف قوالب الصلاحيات.');
+  }
   requirePermission(session, 'manage_employees');
   const id = str(payload.id || payload.presetId);
   const current = await getRolePresetsFromDb(executor);
@@ -5886,6 +5899,9 @@ export async function deleteRolePreset(executor: DbExecutor, session: AuthSessio
 }
 
 export async function resetRolePresets(executor: DbExecutor, session: AuthSession) {
+  if (!isDeveloperRole(session.user)) {
+    throw new Error('FORBIDDEN: تم توحيد صلاحيات الحسابات العادية ولا يمكن إعادة ضبط القوالب.');
+  }
   requirePermission(session, 'manage_employees');
   await executor.withTransaction(async (tx) => {
     await tx.query(`DELETE FROM roles`);
@@ -5902,6 +5918,9 @@ export async function resetRolePresets(executor: DbExecutor, session: AuthSessio
 }
 
 export async function savePermissionDefinition(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  if (!isDeveloperRole(session.user)) {
+    throw new Error('FORBIDDEN: تم توحيد صلاحيات الحسابات العادية ولا يمكن تعديل تعريفات الصلاحيات.');
+  }
   requirePermission(session, 'manage_employees');
   const current = await getPermissionDefsFromDb(executor);
   const res = crmCore.upsertPermissionDefinition(current, payload);
@@ -5920,6 +5939,9 @@ export async function savePermissionDefinition(executor: DbExecutor, session: Au
 }
 
 export async function deletePermissionDefinition(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  if (!isDeveloperRole(session.user)) {
+    throw new Error('FORBIDDEN: تم توحيد صلاحيات الحسابات العادية ولا يمكن حذف تعريفات الصلاحيات.');
+  }
   requirePermission(session, 'manage_employees');
   const key = str(payload.key);
   const current = await getPermissionDefsFromDb(executor);
@@ -7714,7 +7736,11 @@ export async function getDelegations(executor: DbExecutor, session: AuthSession)
   };
 }
 
-export async function saveDelegation(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+export async function saveDelegation(_executor: DbExecutor, _session: AuthSession, _payload: Record<string, any> = {}) {
+  assertDelegationDisabled();
+}
+
+export async function _legacySaveDelegationDisabled(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
   if (!crmCore.isPrivilegedRole(session.user.role) && !crmCore.canUserPerform(session.user, 'manage_employees')) {
     throw new Error('FORBIDDEN: منح تفويض الصلاحيات المؤقت متاح للمدير العام أو مسؤول إدارة الموظفين فقط.');
   }

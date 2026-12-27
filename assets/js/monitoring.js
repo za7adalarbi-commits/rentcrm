@@ -4,8 +4,69 @@
 
   var activeTimer = null;
   var clockTimer = null;
+  var pipTimer = null;
+  var pipClockTimer = null;
+  var pipEl = null;
+  var pipCtx = {};
+  var pipData = null;
+  var pipLoading = false;
+  var pipStateKey = 'zeyad_mon_pip_state';
+  var pipState = {
+    open: false,
+    minimized: false,
+    tab: 'overdue',
+    refreshSec: 30,
+    left: null,
+    top: null
+  };
   var currentRefreshSec = 30;
   var currentTab = 'overdue';
+
+  function loadPipState() {
+    try {
+      var raw = localStorage.getItem(pipStateKey);
+      if (!raw) return;
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.open === 'boolean') pipState.open = parsed.open;
+        if (typeof parsed.minimized === 'boolean') pipState.minimized = parsed.minimized;
+        if (typeof parsed.tab === 'string' && parsed.tab) pipState.tab = parsed.tab;
+        if (typeof parsed.refreshSec === 'number' && parsed.refreshSec >= 0) pipState.refreshSec = parsed.refreshSec;
+        if (typeof parsed.left === 'number' && isFinite(parsed.left)) pipState.left = parsed.left;
+        if (typeof parsed.top === 'number' && isFinite(parsed.top)) pipState.top = parsed.top;
+      }
+    } catch (_e) {}
+  }
+
+  function savePipState() {
+    try {
+      localStorage.setItem(pipStateKey, JSON.stringify(pipState));
+    } catch (_e) {}
+  }
+
+  function clampPipPosition(left, top, el) {
+    var vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+    var vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+    var w = (el && el.offsetWidth) || 360;
+    var h = (el && el.offsetHeight) || 120;
+    var maxL = Math.max(8, vw - w - 8);
+    var maxT = Math.max(8, vh - Math.min(h, 64) - 8);
+    return {
+      left: Math.min(maxL, Math.max(8, Math.round(left))),
+      top: Math.min(maxT, Math.max(8, Math.round(top)))
+    };
+  }
+
+  function stopPipTimers() {
+    if (pipTimer) {
+      clearInterval(pipTimer);
+      pipTimer = null;
+    }
+    if (pipClockTimer) {
+      clearInterval(pipClockTimer);
+      pipClockTimer = null;
+    }
+  }
 
   function esc(val) {
     return String(val == null ? '' : val)
@@ -328,6 +389,7 @@
                 '<option value="0"' + (currentRefreshSec === 0 ? ' selected' : '') + '>' + (isAr ? 'إيقاف التحديث' : 'Paused') + '</option>' +
               '</select>' +
               '<button type="button" class="btn btn-sm" id="zeyad-mon-refresh-btn">' + (isAr ? 'تحديث الآن' : 'Refresh') + '</button>' +
+              '<button type="button" class="btn btn-sm" id="zeyad-mon-popout-btn" title="' + (isAr ? 'تحويل إلى نافذة مراقبة عائمة مصغّرة' : 'Pop out mini monitoring window') + '">' + (isAr ? 'نافذة مصغّرة' : 'Pop-out') + '</button>' +
               '<button type="button" class="btn btn-sm btn-primary" id="zeyad-mon-fs-btn">' + (isAr ? 'ملء الشاشة' : 'Full Screen') + '</button>' +
             '</div>' +
           '</header>' +
@@ -371,6 +433,14 @@
       if (refreshBtn) {
         refreshBtn.addEventListener('click', function () {
           loadSnapshot();
+        });
+      }
+
+      var popoutBtn = container.querySelector('#zeyad-mon-popout-btn');
+      if (popoutBtn) {
+        popoutBtn.addEventListener('click', function () {
+          if (latestData) pipData = latestData;
+          openMiniPopout(Object.assign({}, ctx, { data: latestData }));
         });
       }
 
@@ -452,8 +522,428 @@
     }
   }
 
+  function updateFabBadge(data) {
+    if (typeof document === 'undefined') return;
+    var badge = document.getElementById('zeyad-mon-fab-badge');
+    if (!badge) return;
+    var c = (data && data.counts) || {};
+    var urgentTotal = Number(c.overdueReturn || 0) + Number(c.openProblems || 0);
+    if (urgentTotal > 0) {
+      badge.textContent = urgentTotal > 99 ? '99+' : String(urgentTotal);
+      badge.hidden = false;
+    } else {
+      badge.textContent = '';
+      badge.hidden = true;
+    }
+  }
+
+  function getPipAlertCount(data) {
+    var c = (data && data.counts) || {};
+    return {
+      overdue: Number(c.overdueReturn || 0),
+      today: Number(c.expiringToday || 0),
+      followups: Number((c.dueFollowUps || 0) + (c.overdueFollowUps || 0) + (c.urgentFollowUps || 0)),
+      problems: Number(c.openProblems || 0)
+    };
+  }
+
+  function buildPipBodyHtml(data, tab, isAr) {
+    var d = data || {};
+    var lists = d.lists || {};
+    var sync = d.sync || {};
+    if (pipLoading && !data) {
+      return '<div class="zeyad-pip-empty">' + (isAr ? 'جاري تحميل البيانات...' : 'Loading live data...') + '</div>';
+    }
+    if (tab === 'sync') {
+      var st = String(sync.workerStatus || sync.status || 'Idle');
+      var apiOk = Boolean(sync.apiConfigured || sync.hasRgToken);
+      var logs = Array.isArray(sync.recentLogs) ? sync.recentLogs.slice(0, 4) : [];
+      return (
+        '<div class="zeyad-pip-sync-box">' +
+          '<div class="zeyad-pip-sync-row"><span>' + (isAr ? 'الحالة:' : 'Status:') + '</span><strong class="' + (apiOk ? 'is-ok' : 'is-warn') + '">' + esc(st) + '</strong></div>' +
+          '<div class="zeyad-pip-sync-row"><span>' + (isAr ? 'التوكن:' : 'Token:') + '</span><span>' + (apiOk ? (isAr ? 'مضبوط' : 'Configured') : (isAr ? 'مفقود' : 'Missing')) + '</span></div>' +
+          '<div class="zeyad-pip-sync-row"><span>' + (isAr ? 'آخر مزامنة:' : 'Last sync:') + '</span><span>' + esc(formatTs(sync.lastSyncAt)) + '</span></div>' +
+          '<div class="zeyad-pip-sync-row"><span>' + (isAr ? 'مستورد / محدث:' : 'Imported / Updated:') + '</span><span>+' + Number(sync.lastImportedCount || 0) + ' / ~' + Number(sync.lastUpdatedCount || 0) + '</span></div>' +
+          (sync.lastError ? '<div class="zeyad-pip-err">' + esc(sync.lastError) + '</div>' : '') +
+        '</div>' +
+        logs.map(function (lg) {
+          return '<div class="zeyad-pip-log">' +
+            '<span class="zeyad-mon-tag ' + (String(lg.status || '').toLowerCase().includes('err') ? 'is-danger' : 'is-success') + '">' + esc(lg.status || 'ok') + '</span>' +
+            '<span>+' + Number(lg.importedCount || 0) + ' / ~' + Number(lg.updatedCount || 0) + '</span>' +
+            '<span class="zeyad-muted">' + esc(formatTs(lg.startedAt)) + '</span>' +
+          '</div>';
+        }).join('')
+      );
+    }
+    if (tab === 'problems') {
+      var prbs = Array.isArray(lists.openProblems) ? lists.openProblems.slice(0, 12) : [];
+      if (!prbs.length) return '<div class="zeyad-pip-empty">' + (isAr ? 'لا توجد مشكلات مفتوحة.' : 'No open problems.') + '</div>';
+      return prbs.map(function (p) {
+        return '<div class="zeyad-pip-item" data-pip-res-num="' + esc(p.reservationNumber || '') + '" data-pip-res-id="' + esc(p.reservationId || '') + '">' +
+          '<div class="zeyad-pip-item-top">' +
+            '<strong class="zeyad-pip-num">' + esc(p.problemNumber || '—') + '</strong>' +
+            '<span class="zeyad-mon-tag is-danger">' + esc(p.priority || (isAr ? 'عاجل' : 'High')) + '</span>' +
+          '</div>' +
+          '<div class="zeyad-pip-item-main">' + esc(p.customerName || '—') + (p.reservationNumber ? ' · #' + esc(p.reservationNumber) : '') + '</div>' +
+          (p.description ? '<div class="zeyad-pip-item-sub">' + esc(p.description) + '</div>' : '') +
+        '</div>';
+      }).join('');
+    }
+    var arr = tab === 'today' ? lists.expiringToday : lists.overdueReturn;
+    arr = Array.isArray(arr) ? arr.slice(0, 15) : [];
+    if (!arr.length) {
+      return '<div class="zeyad-pip-empty">' + (tab === 'today'
+        ? (isAr ? 'لا توجد حجوزات تنتهي اليوم.' : 'No bookings expiring today.')
+        : (isAr ? 'لا توجد حجوزات متأخرة عن الإرجاع.' : 'No overdue returns.')) + '</div>';
+    }
+    return arr.map(function (it) {
+      var dueTxt = [it.endDate || it.startDate || '', it.endTime || ''].filter(Boolean).join(' ');
+      return '<button type="button" class="zeyad-pip-item" data-pip-res-id="' + esc(it.id || '') + '" data-pip-res-num="' + esc(it.reservationNumber || '') + '">' +
+        '<div class="zeyad-pip-item-top">' +
+          '<strong class="zeyad-pip-num">#' + esc(it.reservationNumber || it.id || '—') + '</strong>' +
+          '<span class="zeyad-mon-tag ' + (tab === 'today' ? 'is-warning' : 'is-danger') + '">' + esc(it.overdueLabel || it.status || (isAr ? 'اليوم' : 'Today')) + '</span>' +
+        '</div>' +
+        '<div class="zeyad-pip-item-main">' + esc(it.customerName || '—') + '</div>' +
+        '<div class="zeyad-pip-item-sub">' + esc(it.companyName || '—') + (dueTxt ? ' · ' + esc(dueTxt) : '') + '</div>' +
+      '</button>';
+    }).join('');
+  }
+
+  function renderMiniPopout() {
+    if (typeof document === 'undefined') return;
+    if (!pipEl) {
+      pipEl = document.createElement('aside');
+      pipEl.id = 'zeyad-mon-pip';
+      pipEl.className = 'zeyad-mon-pip';
+      pipEl.setAttribute('aria-label', 'Live Monitoring Pop-out');
+      document.body.appendChild(pipEl);
+    }
+    var isAr = !(pipCtx && pipCtx.state && pipCtx.state.lang === 'en');
+    var counts = getPipAlertCount(pipData);
+    var clk = formatRiyadhClock(new Date());
+    var hasDocPip = typeof window !== 'undefined' && Boolean(window.documentPictureInPicture && window.documentPictureInPicture.requestWindow);
+
+    pipEl.hidden = !pipState.open;
+    pipEl.classList.toggle('is-open', pipState.open);
+    pipEl.classList.toggle('is-minimized', pipState.minimized);
+    if (!pipState.open) {
+      stopPipTimers();
+      return;
+    }
+
+    if (pipState.minimized) {
+      pipEl.innerHTML =
+        '<div class="zeyad-pip-minibar" id="zeyad-mon-pip-drag">' +
+          '<span class="zeyad-pip-live-dot" aria-hidden="true"></span>' +
+          '<span class="zeyad-pip-min-title">' + (isAr ? 'المراقبة' : 'Monitor') + '</span>' +
+          '<span class="zeyad-pip-min-pill is-danger" title="' + (isAr ? 'متأخرة الإرجاع' : 'Overdue') + '">' + counts.overdue + '</span>' +
+          '<span class="zeyad-pip-min-pill is-warning" title="' + (isAr ? 'تنتهي اليوم' : 'Today') + '">' + counts.today + '</span>' +
+          '<span class="zeyad-pip-min-pill is-info" title="' + (isAr ? 'مشكلات مفتوحة' : 'Problems') + '">' + counts.problems + '</span>' +
+          '<span class="zeyad-pip-clock" id="zeyad-pip-clock">' + esc(clk.time) + '</span>' +
+          '<button type="button" class="zeyad-pip-icon-btn" id="zeyad-pip-restore" title="' + (isAr ? 'توسيع' : 'Restore') + '">□</button>' +
+          '<button type="button" class="zeyad-pip-icon-btn" id="zeyad-pip-close" title="' + (isAr ? 'إغلاق' : 'Close') + '">×</button>' +
+        '</div>';
+    } else {
+      pipEl.innerHTML =
+        '<header class="zeyad-pip-head" id="zeyad-mon-pip-drag">' +
+          '<div class="zeyad-pip-title-row">' +
+            '<span class="zeyad-pip-live-dot" aria-hidden="true"></span>' +
+            '<strong>' + (isAr ? 'المراقبة المباشرة' : 'Live Monitor') + '</strong>' +
+            '<span class="zeyad-pip-clock" id="zeyad-pip-clock">' + esc(clk.time) + '</span>' +
+          '</div>' +
+          '<div class="zeyad-pip-actions">' +
+            '<button type="button" class="zeyad-pip-icon-btn" id="zeyad-pip-refresh" title="' + (isAr ? 'تحديث الآن' : 'Refresh') + '">↻</button>' +
+            '<button type="button" class="zeyad-pip-icon-btn" id="zeyad-pip-ai" title="' + (isAr ? 'اسأل المساعد الذكي' : 'Ask AI') + '">✦</button>' +
+            (hasDocPip ? '<button type="button" class="zeyad-pip-icon-btn" id="zeyad-pip-docpip" title="' + (isAr ? 'نافذة عائمة خارج المتصفح' : 'External PiP window') + '">⧉</button>' : '') +
+            '<button type="button" class="zeyad-pip-icon-btn" id="zeyad-pip-expand" title="' + (isAr ? 'فتح الشاشة الكاملة' : 'Open full screen') + '">⤢</button>' +
+            '<button type="button" class="zeyad-pip-icon-btn" id="zeyad-pip-minimize" title="' + (isAr ? 'تصغير لشريط' : 'Minimize') + '">–</button>' +
+            '<button type="button" class="zeyad-pip-icon-btn" id="zeyad-pip-close" title="' + (isAr ? 'إغلاق' : 'Close') + '">×</button>' +
+          '</div>' +
+        '</header>' +
+        '<div class="zeyad-pip-kpis">' +
+          '<button type="button" class="zeyad-pip-kpi tone-danger' + (pipState.tab === 'overdue' ? ' is-active' : '') + '" data-pip-tab="overdue"><strong>' + counts.overdue + '</strong><span>' + (isAr ? 'متأخرة' : 'Overdue') + '</span></button>' +
+          '<button type="button" class="zeyad-pip-kpi tone-warning' + (pipState.tab === 'today' ? ' is-active' : '') + '" data-pip-tab="today"><strong>' + counts.today + '</strong><span>' + (isAr ? 'اليوم' : 'Today') + '</span></button>' +
+          '<button type="button" class="zeyad-pip-kpi tone-info" data-pip-tab="overdue"><strong>' + counts.followups + '</strong><span>' + (isAr ? 'متابعات' : 'Follow-ups') + '</span></button>' +
+          '<button type="button" class="zeyad-pip-kpi tone-danger' + (pipState.tab === 'problems' ? ' is-active' : '') + '" data-pip-tab="problems"><strong>' + counts.problems + '</strong><span>' + (isAr ? 'مشكلات' : 'Issues') + '</span></button>' +
+        '</div>' +
+        '<div class="zeyad-pip-tabs">' +
+          '<button type="button" class="zeyad-pip-tab' + (pipState.tab === 'overdue' ? ' is-active' : '') + '" data-pip-tab="overdue">' + (isAr ? 'متأخرة' : 'Overdue') + '</button>' +
+          '<button type="button" class="zeyad-pip-tab' + (pipState.tab === 'today' ? ' is-active' : '') + '" data-pip-tab="today">' + (isAr ? 'اليوم' : 'Today') + '</button>' +
+          '<button type="button" class="zeyad-pip-tab' + (pipState.tab === 'problems' ? ' is-active' : '') + '" data-pip-tab="problems">' + (isAr ? 'المشكلات' : 'Issues') + '</button>' +
+          '<button type="button" class="zeyad-pip-tab' + (pipState.tab === 'sync' ? ' is-active' : '') + '" data-pip-tab="sync">' + (isAr ? 'المزامنة' : 'Sync') + '</button>' +
+        '</div>' +
+        '<div class="zeyad-pip-body">' + buildPipBodyHtml(pipData, pipState.tab, isAr) + '</div>' +
+        '<footer class="zeyad-pip-footer">' +
+          '<span class="zeyad-pip-updated">' + (pipData && pipData.serverTime ? ((isAr ? 'تحديث: ' : 'Updated: ') + esc(formatTs(pipData.serverTime))) : (isAr ? 'مراقبة حية' : 'Live feed')) + '</span>' +
+          '<select id="zeyad-pip-refresh-sel" class="select zeyad-pip-select" aria-label="' + (isAr ? 'معدل تحديث النافذة المصغرة' : 'Pop-out refresh') + '">' +
+            '<option value="15"' + (pipState.refreshSec === 15 ? ' selected' : '') + '>15s</option>' +
+            '<option value="30"' + (pipState.refreshSec === 30 ? ' selected' : '') + '>30s</option>' +
+            '<option value="60"' + (pipState.refreshSec === 60 ? ' selected' : '') + '>1m</option>' +
+            '<option value="120"' + (pipState.refreshSec === 120 ? ' selected' : '') + '>2m</option>' +
+            '<option value="0"' + (pipState.refreshSec === 0 ? ' selected' : '') + '>' + (isAr ? 'إيقاف' : 'Off') + '</option>' +
+          '</select>' +
+        '</footer>';
+    }
+
+    if (pipState.left !== null && pipState.top !== null) {
+      var clamped = clampPipPosition(pipState.left, pipState.top, pipEl);
+      pipEl.style.left = clamped.left + 'px';
+      pipEl.style.top = clamped.top + 'px';
+      pipEl.style.right = 'auto';
+      pipEl.style.bottom = 'auto';
+      pipEl.style.insetInlineStart = 'auto';
+    } else {
+      pipEl.style.left = '';
+      pipEl.style.top = '';
+      pipEl.style.right = '';
+      pipEl.style.bottom = '';
+      pipEl.style.insetInlineStart = '';
+    }
+
+    bindPipEvents();
+    updateFabBadge(pipData);
+  }
+
+  function loadPipSnapshot() {
+    var api = pipCtx && (pipCtx.api || root.RGApi);
+    if (!api || typeof api.call !== 'function') {
+      pipLoading = false;
+      renderMiniPopout();
+      return;
+    }
+    pipLoading = !pipData;
+    api.call('getLiveMonitoringData', {}).then(function (resp) {
+      pipData = (resp && resp.data) ? resp.data : resp;
+      pipLoading = false;
+      if (pipState.open) renderMiniPopout();
+      else updateFabBadge(pipData);
+    }).catch(function () {
+      pipLoading = false;
+      if (pipState.open) renderMiniPopout();
+    });
+  }
+
+  function schedulePipTimers() {
+    stopPipTimers();
+    if (!pipState.open) return;
+    pipClockTimer = setInterval(function () {
+      if (!pipState.open || !pipEl) {
+        stopPipTimers();
+        return;
+      }
+      var cEl = pipEl.querySelector('#zeyad-pip-clock');
+      if (cEl) cEl.textContent = formatRiyadhClock(new Date()).time;
+    }, 1000);
+    if (pipState.refreshSec > 0) {
+      pipTimer = setInterval(function () {
+        if (!pipState.open) {
+          stopPipTimers();
+          return;
+        }
+        loadPipSnapshot();
+      }, pipState.refreshSec * 1000);
+    }
+  }
+
+  function openDocumentPipWindow() {
+    if (typeof window === 'undefined' || !window.documentPictureInPicture || !window.documentPictureInPicture.requestWindow) {
+      return;
+    }
+    var isAr = !(pipCtx && pipCtx.state && pipCtx.state.lang === 'en');
+    window.documentPictureInPicture.requestWindow({ width: 390, height: 480 }).then(function (win) {
+      var doc = win.document;
+      doc.documentElement.setAttribute('dir', isAr ? 'rtl' : 'ltr');
+      doc.documentElement.setAttribute('lang', isAr ? 'ar' : 'en');
+      doc.title = isAr ? 'المراقبة المباشرة — ZEYAD OPS' : 'Live Monitor — ZEYAD OPS';
+      doc.body.style.cssText = 'margin:0;padding:12px;background:#0e0b0d;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;';
+      var box = doc.createElement('div');
+      box.innerHTML =
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:8px;">' +
+          '<strong style="color:#fb7185;">' + (isAr ? 'المراقبة المباشرة' : 'Live Monitor') + '</strong>' +
+          '<span style="font-size:12px;color:#cbd5e1;">' + esc(formatRiyadhClock(new Date()).time) + '</span>' +
+        '</div>' +
+        '<div style="display:flex;flex-direction:column;gap:8px;font-size:13px;">' + buildPipBodyHtml(pipData, pipState.tab, isAr) + '</div>';
+      doc.body.appendChild(box);
+      closeMiniPopout();
+    }).catch(function () {});
+  }
+
+  function bindPipEvents() {
+    if (!pipEl) return;
+    var dragHandle = pipEl.querySelector('#zeyad-mon-pip-drag');
+    if (dragHandle) {
+      dragHandle.addEventListener('pointerdown', function (ev) {
+        if (ev.target && ev.target.closest('button, select, option')) return;
+        var rect = pipEl.getBoundingClientRect();
+        var startX = ev.clientX;
+        var startY = ev.clientY;
+        var origL = rect.left;
+        var origT = rect.top;
+        dragHandle.setPointerCapture && dragHandle.setPointerCapture(ev.pointerId);
+        function onMove(mv) {
+          var pos = clampPipPosition(origL + (mv.clientX - startX), origT + (mv.clientY - startY), pipEl);
+          pipState.left = pos.left;
+          pipState.top = pos.top;
+          pipEl.style.left = pos.left + 'px';
+          pipEl.style.top = pos.top + 'px';
+          pipEl.style.right = 'auto';
+          pipEl.style.bottom = 'auto';
+          pipEl.style.insetInlineStart = 'auto';
+        }
+        function onUp() {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          savePipState();
+        }
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+      });
+    }
+
+    var closeBtn = pipEl.querySelector('#zeyad-pip-close');
+    if (closeBtn) closeBtn.addEventListener('click', closeMiniPopout);
+
+    var minBtn = pipEl.querySelector('#zeyad-pip-minimize');
+    if (minBtn) {
+      minBtn.addEventListener('click', function () {
+        pipState.minimized = true;
+        savePipState();
+        renderMiniPopout();
+      });
+    }
+
+    var restoreBtn = pipEl.querySelector('#zeyad-pip-restore');
+    if (restoreBtn) {
+      restoreBtn.addEventListener('click', function () {
+        pipState.minimized = false;
+        savePipState();
+        renderMiniPopout();
+      });
+    }
+
+    var refreshBtn = pipEl.querySelector('#zeyad-pip-refresh');
+    if (refreshBtn) refreshBtn.addEventListener('click', loadPipSnapshot);
+
+    var aiBtn = pipEl.querySelector('#zeyad-pip-ai');
+    if (aiBtn) {
+      aiBtn.addEventListener('click', function () {
+        if (root.RGAiAssistant && typeof root.RGAiAssistant.toggleDrawer === 'function') {
+          root.RGAiAssistant.toggleDrawer(true, { state: pipCtx.state, api: pipCtx.api || root.RGApi });
+        }
+      });
+    }
+
+    var docPipBtn = pipEl.querySelector('#zeyad-pip-docpip');
+    if (docPipBtn) docPipBtn.addEventListener('click', openDocumentPipWindow);
+
+    var expandBtn = pipEl.querySelector('#zeyad-pip-expand');
+    if (expandBtn) {
+      expandBtn.addEventListener('click', function () {
+        if (pipCtx && typeof pipCtx.navigate === 'function') {
+          pipCtx.navigate('monitoring');
+        } else if (typeof window !== 'undefined') {
+          window.location.hash = 'monitoring';
+        }
+      });
+    }
+
+    pipEl.querySelectorAll('[data-pip-tab]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        pipState.tab = btn.getAttribute('data-pip-tab') || 'overdue';
+        savePipState();
+        renderMiniPopout();
+      });
+    });
+
+    pipEl.querySelectorAll('[data-pip-res-id], [data-pip-res-num]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.getAttribute('data-pip-res-id') || '';
+        var num = btn.getAttribute('data-pip-res-num') || '';
+        if (pipCtx && typeof pipCtx.openReservationDetails === 'function' && id) {
+          pipCtx.openReservationDetails(id);
+        } else if (pipCtx && typeof pipCtx.navigate === 'function') {
+          pipCtx.navigate('reservations', { search: num });
+        }
+      });
+    });
+
+    var sel = pipEl.querySelector('#zeyad-pip-refresh-sel');
+    if (sel) {
+      sel.addEventListener('change', function () {
+        pipState.refreshSec = Number(sel.value) || 0;
+        savePipState();
+        schedulePipTimers();
+      });
+    }
+  }
+
+  function openMiniPopout(ctx) {
+    if (ctx && typeof ctx === 'object') {
+      pipCtx = Object.assign({}, pipCtx, ctx);
+      if (ctx.data) pipData = ctx.data;
+    }
+    pipState.open = true;
+    pipState.minimized = false;
+    savePipState();
+    renderMiniPopout();
+    schedulePipTimers();
+    if (!pipData) loadPipSnapshot();
+  }
+
+  function closeMiniPopout() {
+    pipState.open = false;
+    savePipState();
+    stopPipTimers();
+    if (pipEl) {
+      pipEl.hidden = true;
+      pipEl.classList.remove('is-open');
+    }
+  }
+
+  function toggleMiniPopout(ctx) {
+    if (pipState.open) closeMiniPopout();
+    else openMiniPopout(ctx);
+  }
+
+  function mountMiniLauncher(ctx) {
+    if (typeof document === 'undefined') return;
+    loadPipState();
+    pipCtx = Object.assign({}, pipCtx, ctx || {});
+    if (ctx && ctx.data) pipData = ctx.data;
+    if (!document.getElementById('zeyad-mon-fab')) {
+      var fab = document.createElement('button');
+      fab.type = 'button';
+      fab.id = 'zeyad-mon-fab';
+      fab.className = 'zeyad-mon-fab';
+      fab.setAttribute('aria-label', 'Live Monitoring Pop-out');
+      fab.title = 'شاشة المراقبة المصغّرة — ZEYAD';
+      fab.innerHTML =
+        '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<path d="M3 12h4l3-8 4 16 3-8h4"/>' +
+        '</svg>' +
+        '<span class="zeyad-mon-fab-badge" id="zeyad-mon-fab-badge" hidden></span>';
+      fab.addEventListener('click', function () {
+        toggleMiniPopout(pipCtx);
+      });
+      document.body.appendChild(fab);
+    }
+    if (pipState.open) {
+      renderMiniPopout();
+      schedulePipTimers();
+      if (!pipData) loadPipSnapshot();
+    } else if (pipData) {
+      updateFabBadge(pipData);
+    }
+  }
+
   root.RGMonitoring = {
     render: render,
-    stop: stopTimers
+    stop: stopTimers,
+    openMiniPopout: openMiniPopout,
+    closeMiniPopout: closeMiniPopout,
+    toggleMiniPopout: toggleMiniPopout,
+    mountMiniLauncher: mountMiniLauncher,
+    clampPipPosition: clampPipPosition,
+    getPipState: function () { return Object.assign({}, pipState); }
   };
 })(typeof window !== 'undefined' ? window : globalThis);

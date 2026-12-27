@@ -1296,3 +1296,102 @@ CREATE INDEX IF NOT EXISTS idx_reservations_end_date_active ON reservations (LEF
 CREATE INDEX IF NOT EXISTS idx_follow_ups_res_status_date ON follow_ups (reservation_id, status, follow_up_date);
 CREATE INDEX IF NOT EXISTS idx_problems_status_priority_created ON problems (status, priority, created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_notifications_event_key_recip ON notifications (event_key, recipient_employee_id) WHERE event_key <> '' AND deleted_at IS NULL;
+
+-- 44. ZEYAD V2: My Day Tasks, My Drafts, and Redesigned Knowledge Center Tables (Non-Destructive)
+CREATE TABLE IF NOT EXISTS my_day_tasks (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  priority TEXT NOT NULL DEFAULT 'normal',
+  status TEXT NOT NULL DEFAULT 'open',
+  due_date TEXT NOT NULL DEFAULT '',
+  due_time TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  linked_reservation_id TEXT NOT NULL DEFAULT '',
+  linked_reservation_number TEXT NOT NULL DEFAULT '',
+  completed_at TIMESTAMPTZ DEFAULT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_my_day_tasks_user_due ON my_day_tasks (user_id, status, due_date, sort_order ASC);
+
+CREATE TABLE IF NOT EXISTS workspace_drafts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  draft_type TEXT NOT NULL DEFAULT 'note',
+  title TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '',
+  tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  links_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  linked_entity_type TEXT NOT NULL DEFAULT '',
+  linked_entity_id TEXT NOT NULL DEFAULT '',
+  linked_reservation_number TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'draft',
+  converted_entity_type TEXT NOT NULL DEFAULT '',
+  converted_entity_id TEXT NOT NULL DEFAULT '',
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_drafts_user_status ON workspace_drafts (user_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_workspace_drafts_type ON workspace_drafts (user_id, draft_type, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS kb_categories (
+  id TEXT PRIMARY KEY,
+  name_ar TEXT NOT NULL,
+  name_en TEXT NOT NULL DEFAULT '',
+  icon TEXT NOT NULL DEFAULT 'file',
+  color TEXT NOT NULL DEFAULT '#9e2a47',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  is_system BOOLEAN NOT NULL DEFAULT FALSE,
+  is_archived BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS kb_articles (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  content_format TEXT NOT NULL DEFAULT 'markdown',
+  category_id TEXT NOT NULL DEFAULT '',
+  info_type TEXT NOT NULL DEFAULT 'general',
+  tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  attachments_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  links_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  linked_entity_type TEXT NOT NULL DEFAULT '',
+  linked_entity_id TEXT NOT NULL DEFAULT '',
+  linked_reservation_number TEXT NOT NULL DEFAULT '',
+  is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+  is_favorite BOOLEAN NOT NULL DEFAULT FALSE,
+  is_archived BOOLEAN NOT NULL DEFAULT FALSE,
+  view_count INTEGER NOT NULL DEFAULT 0,
+  last_viewed_at TIMESTAMPTZ DEFAULT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_by_id TEXT NOT NULL DEFAULT '',
+  created_by_name TEXT NOT NULL DEFAULT '',
+  updated_by_id TEXT NOT NULL DEFAULT '',
+  updated_by_name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_kb_articles_active_updated ON kb_articles (is_archived, is_pinned DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kb_articles_category ON kb_articles (category_id, is_archived, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kb_articles_res_link ON kb_articles (linked_reservation_number) WHERE linked_reservation_number <> '';
+
+CREATE TABLE IF NOT EXISTS kb_article_revisions (
+  id TEXT PRIMARY KEY,
+  article_id TEXT NOT NULL REFERENCES kb_articles(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL DEFAULT 1,
+  title TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  edited_by_id TEXT NOT NULL DEFAULT '',
+  edited_by_name TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_kb_article_revisions_art ON kb_article_revisions (article_id, version DESC);
+

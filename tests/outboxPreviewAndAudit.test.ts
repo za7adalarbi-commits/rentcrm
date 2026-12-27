@@ -414,3 +414,38 @@ test('static schema timestamp audit verifies customer_notes.closed_at uses TIMES
   const schemaSql = fs.readFileSync(path.join(process.cwd(), 'database', 'schema.sql'), 'utf8');
   assert.match(schemaSql, /closed_at\s+TIMESTAMPTZ\s+DEFAULT\s+NULL/i);
 });
+
+test('getOutboxCleanupPreview never passes unused PostgreSQL bind parameters (prevents 42P18)', async () => {
+  const devSession = createDevSession();
+  for (const classification of ['all', 'safe_to_archive', 'keep_active', 'manual_review', 'uncertain_result']) {
+    const calls: Array<{ sql: string; params: any[] }> = [];
+    const exec = createMockExecutor(async (sql, params = []) => {
+      calls.push({ sql, params });
+      if (/COUNT\(\*\)::int AS cnt FROM sheets_mirror_outbox/i.test(sql)) {
+        return { rows: [{ cnt: 0 }], rowCount: 1 };
+      }
+      if (/FROM sheets_mirror_outbox/i.test(sql) && /COUNT\(\*\)::int AS total_cnt/i.test(sql)) {
+        return { rows: [{ total_cnt: 0 }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    await getOutboxCleanupPreview(exec, devSession, {
+      classification,
+      olderThanDays: 14,
+      page: 1,
+      pageSize: 25
+    });
+
+    for (const { sql, params } of calls) {
+      for (let i = 1; i <= params.length; i += 1) {
+        const placeholderRe = new RegExp(`\\$${i}(?!\\d)`);
+        assert.ok(
+          placeholderRe.test(sql),
+          `classification=${classification}: parameter $${i} (of ${params.length}) is unused in SQL:\n${sql}`
+        );
+      }
+    }
+  }
+});
+

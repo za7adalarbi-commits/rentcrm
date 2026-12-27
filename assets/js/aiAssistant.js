@@ -26,18 +26,18 @@
   function getPrompts(isAr) {
     if (isAr) {
       return [
-        'ما الحجوزات التي تنتهي اليوم؟',
-        'اعرض الحجوزات المتأخرة عن الإرجاع',
-        'ما أهم 5 أمور أحتاج التركيز عليها اليوم؟',
+        'ما الحجوزات المتأخرة أو التي تنتهي غداً بدون متابعة؟',
+        'ما أهم 5 أولويات أحتاج التركيز عليها اليوم؟',
         'لخص المشكلات المفتوحة حالياً',
+        'أنشئ مسودة ملاحظة في مركز المعرفة حول سياسة التأخير',
         'ما حالة آخر مزامنة للبيانات؟'
       ];
     }
     return [
-      'Which bookings expire today?',
-      'List overdue return bookings',
+      'Which overdue or tomorrow bookings lack follow-up?',
       'What are my top 5 priorities today?',
-      'Summarize open problems',
+      'Summarize open problems right now',
+      'Create a draft note for Knowledge Center about late return policy',
       'What is the latest sync status?'
     ];
   }
@@ -307,10 +307,16 @@
               state.error = resp.error || resp.message || 'Action failed';
             } else {
               msg.meta.pendingAction = null;
+              var doneMsg = isAr ? 'تم تنفيذ الإجراء بنجاح وحفظه في قاعدة البيانات.' : 'Action executed and saved successfully.';
+              if (act.type === 'create_draft') {
+                doneMsg = isAr ? 'تم حفظ المسودة في قسم «مسوداتي» بنجاح ويمكنك تحريرها أو تحويلها الآن.' : 'Draft saved to My Drafts successfully.';
+              } else if (act.type === 'create_kb_note') {
+                doneMsg = isAr ? 'تمت إضافة الملاحظة إلى مركز المعرفة الذكي بنجاح.' : 'Note added to the Smart Knowledge Center.';
+              }
               state.messages.push({
                 id: 'ok_' + Date.now(),
                 role: 'assistant',
-                content: isAr ? 'تم تنفيذ الإجراء بنجاح وحفظه في قاعدة البيانات.' : 'Action executed and saved successfully.',
+                content: doneMsg,
                 meta: {}
               });
             }

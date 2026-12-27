@@ -375,3 +375,374 @@ export async function createDedupedNotification(
   );
   return { created: true, id };
 }
+
+export async function getMyDayData(executor: DbExecutor, session: AuthSession) {
+  const nowMs = Date.now();
+  const today = new Date(nowMs + 3 * 3600000).toISOString().slice(0, 10);
+  const [tasksRes, monData] = await Promise.all([
+    executor.query<any>(
+      `SELECT id, title, notes, priority, status, due_date, due_time, sort_order,
+              linked_reservation_id, linked_reservation_number, completed_at, created_at, updated_at
+       FROM my_day_tasks
+       WHERE user_id = $1 AND (status = 'open' OR due_date = $2 OR completed_at >= NOW() - INTERVAL '1 day')
+       ORDER BY (status = 'done') ASC, sort_order ASC, created_at DESC
+       LIMIT 100`,
+      [session.user.id, today]
+    ).catch(() => ({ rows: [] })),
+    getLiveMonitoringData(executor, session)
+  ]);
+
+  const tasks = (tasksRes.rows || []).map((r: any) => ({
+    id: str(r.id),
+    title: str(r.title),
+    notes: str(r.notes),
+    priority: str(r.priority || 'normal'),
+    status: str(r.status || 'open'),
+    dueDate: str(r.due_date || today),
+    dueTime: str(r.due_time),
+    sortOrder: Number(r.sort_order || 0),
+    linkedReservationId: str(r.linked_reservation_id),
+    linkedReservationNumber: str(r.linked_reservation_number),
+    completedAt: r.completed_at instanceof Date ? r.completed_at.toISOString() : str(r.completed_at)
+  }));
+
+  const doneCount = tasks.filter((t) => t.status === 'done').length;
+  const openCount = tasks.length - doneCount;
+  const completionPct = tasks.length > 0 ? Math.round((doneCount / tasks.length) * 100) : 0;
+
+  return {
+    todayDate: today,
+    serverTime: new Date(nowMs).toISOString(),
+    tasks,
+    stats: {
+      totalTasks: tasks.length,
+      completedTasks: doneCount,
+      openTasks: openCount,
+      completionPct,
+      dueFollowUps: monData.counts.dueFollowUps,
+      overdueFollowUps: monData.counts.overdueFollowUps,
+      expiringToday: monData.counts.expiringToday,
+      overdueBookings: monData.counts.overdueReturn
+    },
+    dueFollowUps: (monData.lists.dueFollowUps || []).slice(0, 12),
+    overdueFollowUps: (monData.lists.overdueFollowUps || []).slice(0, 12),
+    bookingsNeedingAction: [
+      ...(monData.lists.overdueReturn || []).slice(0, 8),
+      ...(monData.lists.expiringToday || []).slice(0, 8)
+    ].slice(0, 12)
+  };
+}
+
+export async function saveMyDayTask(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  const title = str(payload.title);
+  if (!title) throw new Error('VALIDATION_ERROR: عنوان المهمة مطلوب.');
+  const id = str(payload.id) || genId('MDT');
+  const today = new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
+  const priority = ['high', 'normal', 'low'].includes(str(payload.priority).toLowerCase()) ? str(payload.priority).toLowerCase() : 'normal';
+  const notes = str(payload.notes);
+  const dueDate = str(payload.dueDate) || today;
+  const dueTime = str(payload.dueTime);
+  const linkedResNum = str(payload.linkedReservationNumber);
+  const linkedResId = str(payload.linkedReservationId);
+  const sortOrder = Number.isFinite(Number(payload.sortOrder)) ? Math.floor(Number(payload.sortOrder)) : 0;
+
+  await executor.query(
+    `INSERT INTO my_day_tasks (id, user_id, title, notes, priority, status, due_date, due_time, sort_order, linked_reservation_id, linked_reservation_number, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,'open',$6,$7,$8,$9,$10,NOW(),NOW())
+     ON CONFLICT (id) DO UPDATE SET
+       title = EXCLUDED.title,
+       notes = EXCLUDED.notes,
+       priority = EXCLUDED.priority,
+       due_date = EXCLUDED.due_date,
+       due_time = EXCLUDED.due_time,
+       linked_reservation_id = EXCLUDED.linked_reservation_id,
+       linked_reservation_number = EXCLUDED.linked_reservation_number,
+       updated_at = NOW()
+     WHERE my_day_tasks.user_id = $2`,
+    [id, session.user.id, title, notes, priority, dueDate, dueTime, sortOrder, linkedResId, linkedResNum]
+  );
+  return { id, title, notes, priority, dueDate, dueTime, linkedReservationNumber: linkedResNum, status: 'open' };
+}
+
+export async function toggleMyDayTask(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  const id = str(payload.id);
+  if (!id) throw new Error('VALIDATION_ERROR: معرف المهمة مطلوب.');
+  const res = await executor.query<any>(
+    `UPDATE my_day_tasks
+     SET status = CASE WHEN status = 'done' THEN 'open' ELSE 'done' END,
+         completed_at = CASE WHEN status = 'done' THEN NULL ELSE NOW() END,
+         updated_at = NOW()
+     WHERE id = $1 AND user_id = $2
+     RETURNING id, status, completed_at`,
+    [id, session.user.id]
+  );
+  if (!res.rows?.[0]) throw new Error('NOT_FOUND: المهمة غير موجودة.');
+  return { id: str(res.rows[0].id), status: str(res.rows[0].status), completedAt: res.rows[0].completed_at || null };
+}
+
+export async function reorderMyDayTasks(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  const ids = Array.isArray(payload.orderedIds) ? payload.orderedIds.map((x: unknown) => str(x)).filter(Boolean) : [];
+  for (let i = 0; i < ids.length; i += 1) {
+    await executor.query(
+      `UPDATE my_day_tasks SET sort_order = $3, updated_at = NOW() WHERE id = $1 AND user_id = $2`,
+      [ids[i], session.user.id, i]
+    );
+  }
+  return { reordered: ids.length };
+}
+
+export async function deleteMyDayTask(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
+  const id = str(payload.id);
+  if (!id) throw new Error('VALIDATION_ERROR: معرف المهمة مطلوب.');
+  await executor.query(`DELETE FROM my_day_tasks WHERE id = $1 AND user_id = $2`, [id, session.user.id]);
+  return { deleted: true, id };
+}
+
+export async function getActionCenterData(executor: DbExecutor, session: AuthSession) {
+  const mon = await getLiveMonitoringData(executor, session);
+  const items: Array<{
+    id: string;
+    category: 'overdue_booking' | 'expiring_booking' | 'overdue_followup' | 'open_problem' | 'sync_error';
+    severity: 'critical' | 'high' | 'medium';
+    priorityScore: number;
+    title: string;
+    subtitle: string;
+    dueAt: string;
+    reservationId: string;
+    reservationNumber: string;
+    route: string;
+  }> = [];
+
+  for (const r of mon.lists.overdueReturn || []) {
+    items.push({
+      id: `ovb_${r.id}`,
+      category: 'overdue_booking',
+      severity: 'critical',
+      priorityScore: 100 + Math.min(50, Math.round((r.overdueMinutes || 0) / 60)),
+      title: `حجز متأخر عن الإرجاع #${r.reservationNumber || r.id}`,
+      subtitle: `${r.customerName || '—'} · ${r.companyName || '—'} · ${r.overdueLabel || 'متأخر'}`,
+      dueAt: [r.endDate, r.endTime].filter(Boolean).join(' '),
+      reservationId: str(r.id),
+      reservationNumber: str(r.reservationNumber),
+      route: 'reservations'
+    });
+  }
+  for (const f of mon.lists.overdueFollowUps || []) {
+    items.push({
+      id: `ovf_${f.id}`,
+      category: 'overdue_followup',
+      severity: 'high',
+      priorityScore: 85,
+      title: `متابعة متأخرة ${f.reservationNumber ? '#' + f.reservationNumber : ''}`,
+      subtitle: `${f.customerName || '—'} · ${f.notes || f.status || ''}`.slice(0, 120),
+      dueAt: [f.date, f.time].filter(Boolean).join(' '),
+      reservationId: str(f.reservationId),
+      reservationNumber: str(f.reservationNumber),
+      route: 'my-followups'
+    });
+  }
+  for (const p of mon.lists.openProblems || []) {
+    const isUrgent = /عاجل|high|critical|مرتفع/i.test(str(p.priority));
+    items.push({
+      id: `prb_${p.id}`,
+      category: 'open_problem',
+      severity: isUrgent ? 'critical' : 'high',
+      priorityScore: isUrgent ? 95 : 75,
+      title: `مشكلة مفتوحة ${p.problemNumber || ''}${p.reservationNumber ? ' (#' + p.reservationNumber + ')' : ''}`,
+      subtitle: `${p.customerName || '—'} · ${p.description || p.status || ''}`.slice(0, 120),
+      dueAt: str(p.createdAt).slice(0, 10),
+      reservationId: str(p.reservationId),
+      reservationNumber: str(p.reservationNumber),
+      route: 'problems'
+    });
+  }
+  for (const r of mon.lists.expiringToday || []) {
+    items.push({
+      id: `exp_${r.id}`,
+      category: 'expiring_booking',
+      severity: 'medium',
+      priorityScore: 60,
+      title: `حجز ينتهي اليوم #${r.reservationNumber || r.id}`,
+      subtitle: `${r.customerName || '—'} · ${r.companyName || '—'}`,
+      dueAt: [r.endDate, r.endTime].filter(Boolean).join(' '),
+      reservationId: str(r.id),
+      reservationNumber: str(r.reservationNumber),
+      route: 'reservations'
+    });
+  }
+  if (mon.sync.lastError) {
+    items.push({
+      id: 'sync_last_error',
+      category: 'sync_error',
+      severity: 'critical',
+      priorityScore: 98,
+      title: 'خطأ في المزامنة المباشرة',
+      subtitle: mon.sync.lastError.slice(0, 160),
+      dueAt: str(mon.sync.lastSyncAt).slice(0, 10),
+      reservationId: '',
+      reservationNumber: '',
+      route: 'monitoring'
+    });
+  }
+
+  items.sort((a, b) => b.priorityScore - a.priorityScore);
+  return {
+    serverTime: mon.serverTime,
+    summary: {
+      total: items.length,
+      critical: items.filter((i) => i.severity === 'critical').length,
+      high: items.filter((i) => i.severity === 'high').length,
+      medium: items.filter((i) => i.severity === 'medium').length
+    },
+    items: items.slice(0, 80)
+  };
+}
+
+export async function getPersonalAnalyticsData(executor: DbExecutor, _session: AuthSession, payload: Record<string, any> = {}) {
+  const range = str(payload.range || '30d');
+  const days = range === '7d' ? 7 : (range === '90d' ? 90 : (range === 'all' ? 3650 : 30));
+  const [resTrend, compBreakdown, fuStats, probStats, actStats] = await Promise.all([
+    executor.query<any>(
+      `SELECT (created_at AT TIME ZONE 'Asia/Riyadh')::date::text AS day, COUNT(*)::int AS cnt
+       FROM reservations
+       WHERE deleted_at IS NULL AND created_at >= NOW() - ($1::int * INTERVAL '1 day')
+       GROUP BY 1 ORDER BY 1 ASC`,
+      [days]
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT COALESCE(NULLIF(company_name, ''), 'غير محدد') AS company, COUNT(*)::int AS cnt
+       FROM reservations
+       WHERE deleted_at IS NULL AND created_at >= NOW() - ($1::int * INTERVAL '1 day')
+       GROUP BY 1 ORDER BY cnt DESC LIMIT 10`,
+      [days]
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT
+         COUNT(*)::int AS total_cnt,
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('مكتملة', 'مغلقة', 'completed', 'closed'))::int AS completed_cnt
+       FROM follow_ups
+       WHERE created_at >= NOW() - ($1::int * INTERVAL '1 day')`,
+      [days]
+    ).catch(() => ({ rows: [{ total_cnt: 0, completed_cnt: 0 }] })),
+    executor.query<any>(
+      `SELECT
+         COUNT(*)::int AS total_cnt,
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('مغلقة', 'تم الحل', 'closed', 'resolved'))::int AS resolved_cnt
+       FROM problems
+       WHERE deleted_at IS NULL AND created_at >= NOW() - ($1::int * INTERVAL '1 day')`,
+      [days]
+    ).catch(() => ({ rows: [{ total_cnt: 0, resolved_cnt: 0 }] })),
+    executor.query<any>(
+      `SELECT COUNT(*)::int AS cur_cnt,
+              (SELECT COUNT(*)::int FROM reservations WHERE deleted_at IS NULL
+                 AND created_at >= NOW() - ($1::int * 2 * INTERVAL '1 day')
+                 AND created_at < NOW() - ($1::int * INTERVAL '1 day')) AS prev_cnt
+       FROM reservations
+       WHERE deleted_at IS NULL AND created_at >= NOW() - ($1::int * INTERVAL '1 day')`,
+      [days]
+    ).catch(() => ({ rows: [{ cur_cnt: 0, prev_cnt: 0 }] }))
+  ]);
+
+  const curRes = Number(actStats.rows?.[0]?.cur_cnt || 0);
+  const prevRes = Number(actStats.rows?.[0]?.prev_cnt || 0);
+  const deltaPct = prevRes > 0 ? Math.round(((curRes - prevRes) / prevRes) * 100) : (curRes > 0 ? 100 : 0);
+  const fuTotal = Number(fuStats.rows?.[0]?.total_cnt || 0);
+  const fuDone = Number(fuStats.rows?.[0]?.completed_cnt || 0);
+  const prTotal = Number(probStats.rows?.[0]?.total_cnt || 0);
+  const prDone = Number(probStats.rows?.[0]?.resolved_cnt || 0);
+
+  return {
+    range,
+    generatedAt: new Date().toISOString(),
+    kpis: {
+      bookingsCurrent: curRes,
+      bookingsPrevious: prevRes,
+      bookingsDeltaPct: deltaPct,
+      followUpsTotal: fuTotal,
+      followUpsCompleted: fuDone,
+      followUpCompletionPct: fuTotal > 0 ? Math.round((fuDone / fuTotal) * 100) : 0,
+      problemsTotal: prTotal,
+      problemsResolved: prDone,
+      problemResolutionPct: prTotal > 0 ? Math.round((prDone / prTotal) * 100) : 0
+    },
+    dailyTrend: (resTrend.rows || []).map((r: any) => ({ day: str(r.day), count: Number(r.cnt || 0) })),
+    companies: (compBreakdown.rows || []).map((r: any) => ({ company: str(r.company), count: Number(r.cnt || 0) }))
+  };
+}
+
+export async function getSystemHealthSummary(executor: DbExecutor, _session: AuthSession) {
+  const t0 = Date.now();
+  let dbOk = false;
+  let dbLatencyMs = 0;
+  try {
+    await executor.query('SELECT 1 AS ok');
+    dbOk = true;
+    dbLatencyMs = Math.max(1, Date.now() - t0);
+  } catch {
+    dbOk = false;
+    dbLatencyMs = Math.max(1, Date.now() - t0);
+  }
+
+  const [workerRes, outboxRes, countsRes, errLogsRes, serverCfg] = await Promise.all([
+    executor.query<any>(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'pending')::int AS pending_cnt,
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'processing')::int AS processing_cnt,
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) = 'retry')::int AS retry_cnt,
+         COUNT(*) FILTER (WHERE LOWER(COALESCE(status, '')) IN ('dead_letter', 'failed'))::int AS failed_cnt
+       FROM sheets_mirror_outbox`
+    ).catch(() => ({ rows: [{}] })),
+    executor.query<any>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM reservations WHERE deleted_at IS NULL) AS reservations_cnt,
+         (SELECT COUNT(*)::int FROM follow_ups) AS follow_ups_cnt,
+         (SELECT COUNT(*)::int FROM problems WHERE deleted_at IS NULL) AS problems_cnt,
+         (SELECT COUNT(*)::int FROM workspace_drafts) AS drafts_cnt,
+         (SELECT COUNT(*)::int FROM kb_articles WHERE is_archived = FALSE) AS kb_articles_cnt,
+         (SELECT COUNT(*)::int FROM employees WHERE deleted_at IS NULL AND COALESCE(status, 'active') = 'active') AS active_users_cnt`
+    ).catch(() => ({ rows: [{}] })),
+    executor.query<any>(
+      `SELECT id, status, error_message, started_at FROM sync_log WHERE COALESCE(error_message, '') <> '' ORDER BY started_at DESC LIMIT 6`
+    ).catch(() => ({ rows: [] })),
+    resolveServerConfig(executor).catch(() => ({ rgToken: '' } as any))
+  ]);
+
+  const w = workerRes.rows?.[0] || {};
+  const ob = outboxRes.rows?.[0] || {};
+  const c = countsRes.rows?.[0] || {};
+
+  return {
+    checkedAt: new Date().toISOString(),
+    backend: { healthy: true, uptimeSec: Math.round(process.uptime()) },
+    database: { healthy: dbOk, latencyMs: dbLatencyMs },
+    api: { configured: Boolean(str(serverCfg?.rgToken)), status: str(serverCfg?.rgToken) ? 'configured' : 'missing_token' },
+    sync: {
+      workerStatus: str(w.canonical_status || w.status || 'Idle'),
+      lastSyncAt: w.last_sync_finished_at instanceof Date ? w.last_sync_finished_at.toISOString() : str(w.last_sync_finished_at),
+      lastError: str(w.last_error),
+      consecutiveErrors: Number(w.consecutive_errors || 0)
+    },
+    outbox: {
+      pending: Number(ob.pending_cnt || 0),
+      processing: Number(ob.processing_cnt || 0),
+      retry: Number(ob.retry_cnt || 0),
+      failed: Number(ob.failed_cnt || 0)
+    },
+    integrity: {
+      reservations: Number(c.reservations_cnt || 0),
+      followUps: Number(c.follow_ups_cnt || 0),
+      problems: Number(c.problems_cnt || 0),
+      drafts: Number(c.drafts_cnt || 0),
+      kbArticles: Number(c.kb_articles_cnt || 0),
+      activeUsers: Number(c.active_users_cnt || 0)
+    },
+    recentErrors: (errLogsRes.rows || []).map((e: any) => ({
+      id: str(e.id),
+      status: str(e.status),
+      message: str(e.error_message),
+      at: e.started_at instanceof Date ? e.started_at.toISOString() : str(e.started_at)
+    }))
+  };
+}
+

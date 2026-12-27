@@ -419,7 +419,7 @@ export async function getOutboxCleanupPreview(
     runState.remainingCount = 1;
 
     // 2. Build parameterized WHERE clause for paginated filtered preview rows
-    const params: any[] = [olderThanDays];
+    const params: any[] = [];
     const whereClauses: string[] = [];
 
     if (statusFilter && statusFilter !== 'all') {
@@ -435,13 +435,17 @@ export async function getOutboxCleanupPreview(
 
     if (classFilter && classFilter !== 'all') {
       if (classFilter === 'safe_to_archive') {
+        params.push(olderThanDays);
+        const daysParam = `$${params.length}::int`;
         whereClauses.push(
           `LOWER(COALESCE(status, '')) IN ('completed', 'sent')
            AND COALESCE(action, '') <> 'deleteAllReservations'
            AND (last_success_at IS NOT NULL OR synced_at IS NOT NULL OR processed_at IS NOT NULL OR finished_at IS NOT NULL)
-           AND ($1::int = 0 OR COALESCE(last_success_at, synced_at, processed_at, finished_at, updated_at, created_at) <= NOW() - ($1::int * INTERVAL '1 day'))`
+           AND (${daysParam} = 0 OR COALESCE(last_success_at, synced_at, processed_at, finished_at, updated_at, created_at) <= NOW() - (${daysParam} * INTERVAL '1 day'))`
         );
       } else if (classFilter === 'keep_active') {
+        params.push(olderThanDays);
+        const daysParam = `$${params.length}::int`;
         whereClauses.push(
           `COALESCE(action, '') <> 'deleteAllReservations'
            AND (
@@ -449,8 +453,8 @@ export async function getOutboxCleanupPreview(
              OR (
                LOWER(COALESCE(status, '')) IN ('completed', 'sent')
                AND (last_success_at IS NOT NULL OR synced_at IS NOT NULL OR processed_at IS NOT NULL OR finished_at IS NOT NULL)
-               AND $1::int > 0
-               AND COALESCE(last_success_at, synced_at, processed_at, finished_at, updated_at, created_at) > NOW() - ($1::int * INTERVAL '1 day')
+               AND ${daysParam} > 0
+               AND COALESCE(last_success_at, synced_at, processed_at, finished_at, updated_at, created_at) > NOW() - (${daysParam} * INTERVAL '1 day')
              )
            )`
         );

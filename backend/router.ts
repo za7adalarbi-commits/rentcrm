@@ -11,6 +11,9 @@ import * as outboxPreview from './outboxPreviewService.js';
 import * as devControlCenter from './devControlCenter.js';
 import * as aiAssistant from './aiAssistant.js';
 import * as workspaceOps from './workspaceOps.js';
+import * as draftsService from './draftsService.js';
+import * as kbV2Service from './kbV2Service.js';
+import { getPermissionsPolicySummary } from './permissionsPolicy.js';
 import * as queries from './queries.js';
 
 export interface CrmApiResponse<T = any> {
@@ -96,11 +99,15 @@ export async function dispatchCrmRequest(
         const meUiSimp = typeof crmCore.normalizeUiSimplificationSettings === 'function'
           ? crmCore.normalizeUiSimplificationSettings(meSettings.ui_simplification)
           : {};
+        const activeEmpCountRes = await executor.query<any>(
+          `SELECT COUNT(*)::int AS cnt FROM employees WHERE deleted_at IS NULL AND COALESCE(status, 'active') = 'active'`
+        ).catch(() => ({ rows: [{ cnt: 1 }] }));
         result = {
           user: session.user,
           layoutPrefs: await queries.getUserLayoutPrefs(executor, session),
           roleUiDefaults: meRoleDefaults,
-          uiSimplification: meUiSimp
+          uiSimplification: meUiSimp,
+          permissionsPolicy: getPermissionsPolicySummary(Number(activeEmpCountRes.rows?.[0]?.cnt || 1))
         };
         break;
       }
@@ -651,6 +658,97 @@ export async function dispatchCrmRequest(
         break;
       case 'markAllNotificationsRead':
         result = await workspaceOps.markAllNotificationsRead(executor, session);
+        break;
+      case 'getMyDayData':
+        result = await workspaceOps.getMyDayData(executor, session);
+        break;
+      case 'saveMyDayTask':
+        result = await workspaceOps.saveMyDayTask(executor, session, payload);
+        break;
+      case 'toggleMyDayTask':
+        result = await workspaceOps.toggleMyDayTask(executor, session, payload);
+        break;
+      case 'reorderMyDayTasks':
+        result = await workspaceOps.reorderMyDayTasks(executor, session, payload);
+        break;
+      case 'deleteMyDayTask':
+        result = await workspaceOps.deleteMyDayTask(executor, session, payload);
+        break;
+      case 'getActionCenterData':
+        result = await workspaceOps.getActionCenterData(executor, session);
+        break;
+      case 'getPersonalAnalyticsData':
+        result = await workspaceOps.getPersonalAnalyticsData(executor, session, payload);
+        break;
+      case 'getSystemHealthSummary':
+        result = await workspaceOps.getSystemHealthSummary(executor, session);
+        break;
+      case 'getPermissionsPolicy': {
+        const cntRes = await executor.query<any>(
+          `SELECT COUNT(*)::int AS cnt FROM employees WHERE deleted_at IS NULL AND COALESCE(status, 'active') = 'active'`
+        ).catch(() => ({ rows: [{ cnt: 1 }] }));
+        result = getPermissionsPolicySummary(Number(cntRes.rows?.[0]?.cnt || 1));
+        break;
+      }
+      case 'getDrafts':
+        result = await draftsService.getDrafts(executor, session, payload);
+        break;
+      case 'getDraftById':
+        result = await draftsService.getDraftById(executor, session, payload);
+        break;
+      case 'saveDraft':
+        result = await draftsService.saveDraft(executor, session, payload);
+        break;
+      case 'duplicateDraft':
+        result = await draftsService.duplicateDraft(executor, session, payload);
+        break;
+      case 'archiveDraft':
+        result = await draftsService.setDraftStatus(executor, session, payload, 'archived');
+        break;
+      case 'restoreDraft':
+        result = await draftsService.setDraftStatus(executor, session, payload, 'draft');
+        break;
+      case 'deleteDraft':
+        result = await draftsService.deleteDraft(executor, session, payload);
+        break;
+      case 'convertDraft':
+        result = await draftsService.convertDraft(executor, session, payload);
+        break;
+      case 'getKbHubOverview':
+        result = await kbV2Service.getKbHubOverview(executor, session);
+        break;
+      case 'saveKbCategory':
+        result = await kbV2Service.saveKbCategory(executor, session, payload);
+        break;
+      case 'deleteKbCategory':
+        result = await kbV2Service.deleteKbCategory(executor, session, payload);
+        break;
+      case 'getKbArticles':
+        result = await kbV2Service.getKbArticles(executor, session, payload);
+        break;
+      case 'getKbArticleDetails':
+        result = await kbV2Service.getKbArticleDetails(executor, session, payload);
+        break;
+      case 'saveKbArticle':
+        result = await kbV2Service.saveKbArticle(executor, session, payload);
+        break;
+      case 'toggleKbArticlePin':
+        result = await kbV2Service.toggleKbArticleFlag(executor, session, payload, 'is_pinned');
+        break;
+      case 'toggleKbArticleFavorite':
+        result = await kbV2Service.toggleKbArticleFlag(executor, session, payload, 'is_favorite');
+        break;
+      case 'archiveKbArticle':
+        result = await kbV2Service.toggleKbArticleFlag(executor, session, payload, 'is_archived');
+        break;
+      case 'deleteKbArticle':
+        result = await kbV2Service.deleteKbArticle(executor, session, payload);
+        break;
+      case 'getKbDuplicates':
+        result = await kbV2Service.getKbDuplicates(executor, session);
+        break;
+      case 'unifiedKbSearch':
+        result = await kbV2Service.unifiedKbSearch(executor, session, payload);
         break;
       default:
         throw new Error(`UNKNOWN_ACTION: الإجراء المطلوب غير معروف (${action}).`);

@@ -377,6 +377,15 @@
               '</div>'
             ) : '') +
           '</div>' +
+          '<div class="zeyad-policy-banner" role="note">' +
+            '<div class="zeyad-policy-banner-head">' +
+              '<strong>' + (isEn ? 'Unified Permissions Policy' : 'سياسة الصلاحيات الموحّدة') + '</strong>' +
+              '<span class="zeyad-quota-badge' + (userLimitReached ? ' is-full' : '') + '">' + activeAccountsCnt + ' / ' + maxUsersLimit + '</span>' +
+            '</div>' +
+            '<p>' + (isEn
+              ? 'All standard accounts share identical operational access (max 5 active accounts). Permission delegation and transfers are permanently disabled. Developer-only technical controls remain isolated.'
+              : 'جميع الحسابات التشغيلية تمتلك نفس الصلاحيات تماماً بحد أقصى 5 حسابات نشطة. تم تعطيل التفويض ونقل الصلاحيات نهائياً، وتبقى الأدوات التقنية معزولة لحساب المبرمج فقط.') + '</p>' +
+          '</div>' +
           '<div class="rg-emp-summary-strip" style="margin-bottom:14px;">' +
             '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--text-muted);">' + (isEn ? 'Accounts Quota' : 'حصة الحسابات') + '</span><strong class="text-lg font-extrabold tabular-nums">' + activeAccountsCnt + ' / ' + maxUsersLimit + '</strong></div>' +
             '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-success-text);">' + (isEn ? 'Active' : 'النشطون حالياً') + '</span><strong class="text-lg font-extrabold tabular-nums" style="color:var(--status-success-text);">' + empActiveCnt + '</strong></div>' +
