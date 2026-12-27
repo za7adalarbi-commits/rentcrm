@@ -3,23 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>RENTAL GATE CRM</title>
-    <meta name="description" content="نظام متقدم لإدارة الحجوزات ومتابعات العملاء والمشكلات وأداء الموظفين لشركة Rental Gate عبر GitHub Pages وGoogle Sheets وGoogle Apps Script." />
-    <meta property="og:title" content="RENTAL GATE CRM" />
-    <meta property="og:description" content="نظام متقدم لإدارة الحجوزات ومتابعات العملاء والمشكلات وأداء الموظفين لشركة Rental Gate عبر GitHub Pages وGoogle Sheets وGoogle Apps Script." />
+    <title>ZEYAD Personal Operations Center</title>
+    <meta name="description" content="مركز زياد الشخصي لإدارة حجوزات Rental Gate والمتابعات والمراقبة الحية ومركز المعرفة والمساعد الذكي." />
+    <meta property="og:title" content="ZEYAD Personal Operations Center" />
+    <meta property="og:description" content="مركز زياد الشخصي لإدارة حجوزات Rental Gate والمتابعات والمراقبة الحية ومركز المعرفة والمساعد الذكي." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#D91F2B" />
+    <meta name="theme-color" content="#8E1736" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="RG CRM" />
+    <meta name="apple-mobile-web-app-title" content="ZEYAD OPS" />
     <link rel="icon" type="image/png" href="./assets/images/logo.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
-    <link rel="preconnect" href="https://script.google.com" crossorigin />
-    <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin />
-    <link rel="dns-prefetch" href="https://script.google.com" />
-    <link rel="dns-prefetch" href="https://script.googleusercontent.com" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Tajawal:wght@400;500;700&display=swap" rel="stylesheet" />
@@ -50,11 +46,8 @@
           }
           var raw = localStorage.getItem('rg_crm_user_prefs');
           var prefs = raw ? JSON.parse(raw) : null;
-          var theme = prefs && (prefs.theme === 'dark' || prefs.theme === 'light') ? prefs.theme : '';
-          if (!theme && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-            theme = 'dark';
-          }
-          theme = theme === 'dark' ? 'dark' : 'light';
+          var theme = prefs && (prefs.theme === 'dark' || prefs.theme === 'light') ? prefs.theme : 'dark';
+          theme = theme === 'light' ? 'light' : 'dark';
           var lang = prefs && prefs.lang === 'en' ? 'en' : 'ar';
           var navPos = prefs && (prefs.sidebarPosition === 'top' || prefs.sidebarPosition === 'bottom') ? prefs.sidebarPosition : 'side';
           var timeFmt = prefs && prefs.timeFormat === '12h' ? '12h' : '24h';
@@ -81,12 +74,12 @@
   </head>
   <body>
     <div id="app-root">
-      <div class="rg-boot-splash" role="status" aria-live="polite" aria-label="Loading Rental Gate CRM">
+      <div class="rg-boot-splash" role="status" aria-live="polite" aria-label="Loading ZEYAD Personal Operations Center">
         <div class="rg-boot-logo-stage">
           <div class="rg-boot-orb" aria-hidden="true"></div>
-          <img src="./assets/images/logo.png" alt="Rental Gate" class="rg-boot-logo" />
+          <img src="./assets/images/logo.png" alt="ZEYAD Personal Operations Center" class="rg-boot-logo" />
         </div>
-        <div class="rg-powered-by rg-powered-by-splash" dir="ltr">powerd by zeyad</div>
+        <div class="rg-powered-by rg-powered-by-splash" dir="ltr">ZEYAD Personal Operations Center</div>
       </div>
     </div>
     <div id="modal-root"></div>
@@ -119,9 +112,11 @@
     <script defer src="./assets/js/inactive.js?v=20261125b"></script>
     <script defer src="./assets/js/customers.js?v=20261128b"></script>
     <script defer src="./assets/js/knowledgeBase.js?v=20261128c"></script>
+    <script defer src="./assets/js/monitoring.js?v=20261227a"></script>
+    <script defer src="./assets/js/aiAssistant.js?v=20261227a"></script>
     <script defer src="./assets/js/uiverseComponents.js?v=20261209a"></script>
     <script defer src="./assets/js/syncStateManager.js?v=20261209a"></script>
-    <script defer src="./assets/js/app.js?v=20261209a"></script>
+    <script defer src="./assets/js/app.js?v=20261227a"></script>
     <script type="module" src="./src/main.tsx"></script>
   </body>
 </html>

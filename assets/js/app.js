@@ -290,11 +290,7 @@
   }
 
   function getDefaultSystemTheme() {
-    try {
-      return (root.matchMedia && root.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
-    } catch (_e2) {
-      return 'light';
-    }
+    return 'dark';
   }
 
   function getUserPrefsStorageKey(user) {
@@ -2344,7 +2340,7 @@
 
   var I18N = {
     ar: {
-      brand: 'RENTAL GATE CRM',
+      brand: 'ZEYAD OPS',
       nav_dashboard: 'لوحة التحكم',
       nav_reservations: 'الحجوزات',
       nav_customers: 'العملاء',
@@ -2353,9 +2349,11 @@
       nav_my_followups: 'متابعاتي',
       nav_team_followups: 'متابعات الفريق',
       nav_problems: 'المشكلات',
+      nav_monitoring: 'شاشة المراقبة',
+      nav_ai_assistant: 'المساعد الذكي',
       nav_reports: 'التقارير والإحصائيات',
-      nav_employees: 'الموظفون',
-      nav_activity: 'سجل النشاطات',
+      nav_employees: 'المستخدمون',
+      nav_activity: 'سجل الأنشطة',
       nav_settings: 'الإعدادات',
       nav_group_ops: 'العمليات الرئيسية',
       nav_group_admin: 'التحليلات والإدارة',
@@ -2429,7 +2427,7 @@
       refresh_done: 'تم تحديث البيانات'
     },
     en: {
-      brand: 'RENTAL GATE CRM',
+      brand: 'ZEYAD OPS',
       nav_dashboard: 'Dashboard',
       nav_reservations: 'Reservations',
       nav_customers: 'Customers',
@@ -2438,8 +2436,10 @@
       nav_my_followups: 'My Follow-Ups',
       nav_team_followups: 'Team Follow-Ups',
       nav_problems: 'Problems',
+      nav_monitoring: 'Live Monitoring',
+      nav_ai_assistant: 'AI Assistant',
       nav_reports: 'Reports & Export',
-      nav_employees: 'Employees',
+      nav_employees: 'Users',
       nav_activity: 'Activity Log',
       nav_settings: 'Settings & Sync',
       nav_group_ops: 'Core Operations',
@@ -2984,6 +2984,9 @@
             '<span class="status-tag status-danger tabular-nums" id="notif-popover-unread-tag">' + (state.notifications.unreadCount || 0) + '</span>' +
           '</div>' +
           '<div class="notif-head-actions">' +
+            '<button type="button" class="btn btn-sm" id="notif-dnd-toggle" title="' + (isEnNotif ? 'Do Not Disturb' : 'عدم الإزعاج') + '">' +
+              ((typeof localStorage !== 'undefined' && localStorage.getItem('zeyad_notif_dnd') === '1') ? (isEnNotif ? 'DND On' : 'صامت') : (isEnNotif ? 'Alert On' : 'مفعل')) +
+            '</button>' +
             '<button type="button" class="btn btn-sm" id="notif-mark-all">' + (isEnNotif ? 'Mark all read' : 'تحديد الكل كمقروء') + '</button>' +
             (curItems.length > 0
               ? '<button type="button" class="btn btn-sm btn-danger" id="notif-delete-all" data-confirm="0">' + (isEnNotif ? 'Delete all' : 'حذف الكل') + '</button>'
@@ -3042,6 +3045,17 @@
 
     function bindNotifPopoverEvents() {
       var isEnNotif = state.prefs.lang === 'en';
+      var dndBtn = pop.querySelector('#notif-dnd-toggle');
+      if (dndBtn) {
+        dndBtn.addEventListener('click', function () {
+          var isDnd = false;
+          try {
+            isDnd = localStorage.getItem('zeyad_notif_dnd') === '1';
+            localStorage.setItem('zeyad_notif_dnd', isDnd ? '0' : '1');
+          } catch (_e) {}
+          dndBtn.textContent = !isDnd ? (isEnNotif ? 'DND On' : 'صامت') : (isEnNotif ? 'Alert On' : 'مفعل');
+        });
+      }
       var markAllBtn = pop.querySelector('#notif-mark-all');
       if (markAllBtn) {
         markAllBtn.addEventListener('click', function () {
@@ -3054,7 +3068,9 @@
               root.RGApi.applyOptimisticMutation('markNotificationRead', { markAll: true });
             }
             closeNotificationsPopover();
-            return root.RGApi.callApi('markNotificationRead', { markAll: true, _keepOptimisticCache: true });
+            return root.RGApi.callApi('markAllNotificationsRead', {}).catch(function () {
+              return root.RGApi.callApi('markNotificationRead', { markAll: true, _keepOptimisticCache: true });
+            });
           });
         });
       }
@@ -3465,8 +3481,8 @@
               '<header class="auth-panel-topbar">' +
                 '<div class="auth-panel-brand">' +
                   '<div class="auth-panel-brand-copy">' +
-                    '<span class="auth-panel-brand-name" dir="ltr">RENTAL GATE</span>' +
-                    '<span class="auth-panel-brand-sub" dir="ltr">Rental Gate CRM</span>' +
+                    '<span class="auth-panel-brand-name" dir="ltr">ZEYAD OPS</span>' +
+                    '<span class="auth-panel-brand-sub" dir="ltr">Personal Operations Center</span>' +
                   '</div>' +
                 '</div>' +
                 '<div class="auth-toolbar-mini">' +
@@ -3506,7 +3522,7 @@
                 ) : '') +
               '</div>' +
               '<footer class="auth-panel-footer">' +
-                '<div class="rg-powered-by rg-powered-by-auth" dir="ltr">powerd by zeyad</div>' +
+                '<div class="rg-powered-by rg-powered-by-auth" dir="ltr">Powered by ZEYAD</div>' +
               '</footer>' +
             '</div>' +
           '</div>' +
@@ -3514,17 +3530,17 @@
             '<img src="' + assetUrl('assets/images/login-bg.png') + '" alt="" class="auth-brand-bg-img" aria-hidden="true">' +
             '<div class="auth-visual-stage">' +
               '<div class="auth-visual-wordmark">' +
-                '<div class="auth-visual-brand-title" dir="ltr">RENTAL GATE</div>' +
+                '<div class="auth-visual-brand-title" dir="ltr">ZEYAD OPS</div>' +
                 '<div class="auth-visual-brand-rule" aria-hidden="true"></div>' +
-                '<p class="auth-visual-brand-sub">' + (isEn ? 'Reservations & Customer Operations CRM' : 'من أول حجز لآخر مشوار.. بوابة التأجير معك في كل دار.') + '</p>' +
+                '<p class="auth-visual-brand-sub">' + (isEn ? 'ZEYAD Personal Operations Center' : 'مركز العمليات الشخصي الذكي لإدارة الحجوزات والمتابعات والأنشطة') + '</p>' +
               '</div>' +
             '</div>' +
             '<div class="auth-visual-pillars" aria-label="System Capabilities">' +
-              '<span>' + (isEn ? 'Live Reservations' : 'حجوزات فورية') + '</span>' +
+              '<span>' + (isEn ? 'Live Monitoring' : 'مراقبة مباشرة') + '</span>' +
               '<span class="auth-pillar-sep" aria-hidden="true"></span>' +
-              '<span>' + (isEn ? 'Team Follow-Ups' : 'متابعات الفريق') + '</span>' +
+              '<span>' + (isEn ? 'Smart Follow-Ups' : 'متابعات ذكية') + '</span>' +
               '<span class="auth-pillar-sep" aria-hidden="true"></span>' +
-              '<span>' + (isEn ? 'Executive Reports' : 'تقارير تنفيذية') + '</span>' +
+              '<span>' + (isEn ? 'AI Assistant' : 'مساعد ذكي') + '</span>' +
             '</div>' +
           '</div>' +
         '</section>' +
@@ -3664,11 +3680,10 @@
   var NAV_ITEMS = [
     { id: 'dashboard', key: 'nav_dashboard', group: 'ops', icon: 'M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z' },
     { id: 'reservations', key: 'nav_reservations', group: 'ops', icon: 'M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 16H5V9h14v11z' },
-    { id: 'customers', key: 'nav_customers', group: 'ops', icon: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm13 14v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75' },
-    { id: 'knowledge-base', key: 'nav_knowledge_base', group: 'ops', icon: 'M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z' },
     { id: 'my-followups', key: 'nav_my_followups', group: 'ops', icon: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11' },
-    { id: 'team-followups', key: 'nav_team_followups', group: 'ops', icon: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm14 14v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75' },
-    { id: 'problems', key: 'nav_problems', group: 'ops', icon: 'M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01' },
+    { id: 'monitoring', key: 'nav_monitoring', group: 'ops', icon: 'M3 12h4l3-8 4 16 3-8h4' },
+    { id: 'knowledge-base', key: 'nav_knowledge_base', group: 'ops', icon: 'M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z' },
+    { id: 'ai-assistant', key: 'nav_ai_assistant', group: 'ops', icon: 'M12 2l2.4 7.4H22l-6 4.4 2.3 7.2L12 16.6 5.7 21l2.3-7.2-6-4.4h7.6z' },
     { id: 'reports', key: 'nav_reports', group: 'admin', icon: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M16 13H8M16 17H8M10 9H8' },
     { id: 'employees', key: 'nav_employees', group: 'admin', icon: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z' },
     { id: 'activity', key: 'nav_activity', group: 'admin', icon: 'M12 8v4l3 3m6-3a9 9 0 1 1-18 0 9 9 0 0 1 18 0z' },
@@ -3850,6 +3865,10 @@
         return { action: 'getKnowledgeBaseDashboard', payload: {} };
       case 'my-followups':
         return { action: 'getMyFollowUps', payload: {} };
+      case 'monitoring':
+        return { action: 'getLiveMonitoringData', payload: {} };
+      case 'ai-assistant':
+        return { action: 'getAiStatus', payload: {} };
       case 'team-followups':
         return {
           action: 'getTeamFollowUps',
@@ -3926,6 +3945,34 @@
       case 'my-followups':
         await root.RGFollowUps.renderMyFollowUps(slot, ctx);
         break;
+      case 'monitoring':
+        if (root.RGMonitoring && typeof root.RGMonitoring.render === 'function') {
+          root.RGMonitoring.render(slot, {
+            state: state,
+            api: root.RGApi,
+            openReservationDetails: function (id) {
+              if (root.RGReservations && typeof root.RGReservations.openDetailsModal === 'function') {
+                root.RGReservations.openDetailsModal(id, ctx);
+              } else {
+                state.route = 'reservations';
+                renderRoute();
+              }
+            },
+            navigate: function (routeId, opts) {
+              if (routeId === 'reservations' && opts && opts.search) {
+                state.reservations = Object.assign({}, state.reservations || {}, { search: opts.search, page: 1 });
+              }
+              state.route = routeId;
+              renderRoute();
+            }
+          });
+        }
+        break;
+      case 'ai-assistant':
+        if (root.RGAiAssistant && typeof root.RGAiAssistant.render === 'function') {
+          root.RGAiAssistant.render(slot, { state: state, api: root.RGApi });
+        }
+        break;
       case 'team-followups':
         await root.RGFollowUps.renderTeamFollowUps(slot, ctx);
         break;
@@ -3962,7 +4009,16 @@
   }
 
   function resolveSafeRouteForUser(routeId, user, lp) {
-    if (String(routeId || '') === 'inactive-reservations') routeId = 'reservations';
+    var rid = String(routeId || '');
+    if (rid === 'inactive-reservations') routeId = 'reservations';
+    if (rid === 'problems') {
+      state.myFollowUps = Object.assign({}, state.myFollowUps || {}, { tab: 'problems' });
+      routeId = 'my-followups';
+    }
+    if (rid === 'team-followups') {
+      state.myFollowUps = Object.assign({}, state.myFollowUps || {}, { tab: 'open' });
+      routeId = 'my-followups';
+    }
     if (!user) return routeId || 'dashboard';
     var navItem = NAV_ITEMS.find(function (n) { return n.id === routeId; });
     var hiddenRoutes = (lp && Array.isArray(lp.hiddenRoutes)) ? lp.hiddenRoutes : [];
@@ -4082,6 +4138,7 @@
 
   function isNavRouteAllowedForUser(item, user) {
     if (!item || !user) return false;
+    if (item.id === 'monitoring' || item.id === 'ai-assistant') return true;
     if (root.RGCrmCore && root.RGCrmCore.canUserViewRoute) {
       return root.RGCrmCore.canUserViewRoute(user, item.id, getActiveUiContext());
     }
@@ -4184,11 +4241,14 @@
     function renderNavBtn(item) {
       var lbl = t(item.key);
       var isAct = item.id === state.route;
-      if (item.id === 'reservations' && hasSubItems) {
-        var subTitle = isEn ? 'Reservations views' : 'طرق عرض الحجوزات';
-        var allLbl = isEn ? 'All Reservations' : 'كل الحجوزات';
-        var todayLbl = isEn ? 'Today Pickups & Returns' : 'تسليمات واسترجاعات اليوم';
-        var radarLbl = isEn ? '24h Expiry Radar' : 'رادار انتهاء 24 ساعة';
+      if (item.id === 'reservations') {
+        var subTitle = isEn ? 'Reservations views' : 'أقسام الحجوزات';
+        var allLbl = isEn ? 'All Reservations' : 'جميع الحجوزات';
+        var activeLbl = isEn ? 'Active Reservations' : 'الحجوزات النشطة';
+        var radarLbl = isEn ? 'Expiring Soon' : 'الحجوزات قريبة الانتهاء';
+        var overdueLbl = isEn ? 'Overdue' : 'الحجوزات المتأخرة';
+        var inactiveLbl = isEn ? 'Cancelled & Rejected' : 'الحجوزات الملغاة والمرفوضة';
+        var createdLbl = isEn ? 'Created' : 'الحجوزات المنشأة';
         return '<div class="rg-nav-item-group">' +
           '<div class="rg-nav-item-row">' +
             '<button type="button" class="nav-item' + (isAct ? ' active' : '') + '" data-route="' + item.id + '" title="' + lbl + '" aria-label="' + lbl + '" data-tooltip="' + lbl + '"' + (isAct ? ' aria-current="page"' : '') + '>' +
@@ -4203,8 +4263,11 @@
           '<div class="rg-nav-submenu' + (subOpen ? ' is-open' : '') + '" id="rg-res-submenu">' +
             '<div class="rg-nav-submenu-inner">' +
               '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'all' ? ' is-active' : '') + '" data-res-submode="all"><span>' + allLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' +
-              (canToday ? '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'today' ? ' is-active' : '') + '" data-res-submode="today"><span>' + todayLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' : '') +
-              (canRadar ? '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'radar' ? ' is-active' : '') + '" data-res-submode="radar"><span>' + radarLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' : '') +
+              '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'active' ? ' is-active' : '') + '" data-res-submode="active"><span>' + activeLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' +
+              '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'radar' ? ' is-active' : '') + '" data-res-submode="radar"><span>' + radarLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' +
+              '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'overdue' ? ' is-active' : '') + '" data-res-submode="overdue"><span>' + overdueLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' +
+              '<button type="button" class="rg-nav-subitem' + (isAct && (curResMode === 'cancelled' || curResMode === 'rejected') ? ' is-active' : '') + '" data-res-submode="cancelled"><span>' + inactiveLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' +
+              '<button type="button" class="rg-nav-subitem' + (isAct && curResMode === 'created' ? ' is-active' : '') + '" data-res-submode="created"><span>' + createdLbl + '</span><span class="rg-nav-subdot" aria-hidden="true"></span></button>' +
             '</div>' +
           '</div>' +
         '</div>';
@@ -4319,7 +4382,15 @@
         if (sidebar) sidebar.classList.remove('mobile-open');
         if (overlay) overlay.classList.remove('active');
         requestCloseWithGuard(function () {
-          state.reservations = Object.assign({}, state.reservations || {}, { viewMode: mode, page: 1 });
+          var nextPatch = { viewMode: mode, page: 1 };
+          if (mode === 'overdue') {
+            nextPatch = { viewMode: 'all', overdueUnpaidOnly: true, lifecycle: 'active', page: 1 };
+          } else if (mode === 'active') {
+            nextPatch = { viewMode: 'all', overdueUnpaidOnly: false, lifecycle: 'active', page: 1 };
+          } else if (mode === 'all') {
+            nextPatch = { viewMode: 'all', overdueUnpaidOnly: false, lifecycle: 'all', page: 1 };
+          }
+          state.reservations = Object.assign({}, state.reservations || {}, nextPatch);
           saveRouteFilters();
           state.route = 'reservations';
           renderRoute();
@@ -7387,6 +7458,9 @@
           restoreRouteFilters(user);
           hydrateLayoutPrefsFromServer(consumed.data.layoutPrefs, user);
           renderAppShell(user);
+          if (root.RGAiAssistant && typeof root.RGAiAssistant.mountFloatingWidget === 'function') {
+            root.RGAiAssistant.mountFloatingWidget({ state: state, api: root.RGApi });
+          }
           if (consumed.data.notifications) applyNotificationsState(consumed.data.notifications);
           await renderRoute();
           restoreZeroWorkLossRecovery(user);
@@ -7427,6 +7501,9 @@
             restoreRouteFilters(user);
             hydrateLayoutPrefsFromServer(bootRes.data.layoutPrefs, user);
             renderAppShell(user);
+            if (root.RGAiAssistant && typeof root.RGAiAssistant.mountFloatingWidget === 'function') {
+              root.RGAiAssistant.mountFloatingWidget({ state: state, api: root.RGApi });
+            }
             if (bootRes.data.notifications) applyNotificationsState(bootRes.data.notifications);
             await renderRoute();
             restoreZeroWorkLossRecovery(user);
@@ -7481,6 +7558,9 @@
           user
         );
         renderAppShell(user);
+        if (root.RGAiAssistant && typeof root.RGAiAssistant.mountFloatingWidget === 'function') {
+          root.RGAiAssistant.mountFloatingWidget({ state: state, api: root.RGApi });
+        }
         await Promise.all([
           renderRoute(),
           refreshNotifications(),
@@ -7855,7 +7935,7 @@
         '<div class="rg-cmd-results" id="rg-cmd-results" role="listbox"></div>' +
         '<div class="rg-cmd-footer">' +
           '<span>' + (isEn ? 'Navigate with ↑ ↓ · Run with Enter · Close with Esc' : 'تنقل بـ ↑ ↓ · تنفيذ بـ Enter · إغلاق بـ Esc') + '</span>' +
-          '<span class="mono" dir="ltr">RENTAL GATE CRM</span>' +
+          '<span class="mono" dir="ltr">ZEYAD OPS</span>' +
         '</div>' +
       '</div>';
 

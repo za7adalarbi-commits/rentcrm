@@ -1,0 +1,398 @@
+/* ZEYAD Personal Operations Center — AI Personal Assistant Module & Floating Widget */
+(function (root) {
+  'use strict';
+
+  var activeConversationId = '';
+  var drawerOpen = false;
+  var aiStatusCache = null;
+
+  function esc(val) {
+    return String(val == null ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatReplyHtml(text) {
+    var safe = esc(text || '');
+    return safe
+      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/#([A-Za-z0-9-]{4,20})/g, '<span class="zeyad-ai-res-ref">#$1</span>')
+      .replace(/\n/g, '<br>');
+  }
+
+  function getPrompts(isAr) {
+    if (isAr) {
+      return [
+        'ما الحجوزات التي تنتهي اليوم؟',
+        'اعرض الحجوزات المتأخرة عن الإرجاع',
+        'ما أهم 5 أمور أحتاج التركيز عليها اليوم؟',
+        'لخص المشكلات المفتوحة حالياً',
+        'ما حالة آخر مزامنة للبيانات؟'
+      ];
+    }
+    return [
+      'Which bookings expire today?',
+      'List overdue return bookings',
+      'What are my top 5 priorities today?',
+      'Summarize open problems',
+      'What is the latest sync status?'
+    ];
+  }
+
+  function renderWorkspace(container, ctx, opts) {
+    if (!container) return;
+    opts = opts || {};
+    ctx = ctx || {};
+    var isCompact = Boolean(opts.compact);
+    var lang = (ctx.state && ctx.state.lang === 'en') ? 'en' : 'ar';
+    var isAr = lang === 'ar';
+    var api = ctx.api || root.RGApi;
+
+    var state = {
+      conversations: [],
+      messages: [],
+      search: '',
+      sending: false,
+      error: '',
+      configured: aiStatusCache ? Boolean(aiStatusCache.configured) : true,
+      lastSyncAt: ''
+    };
+
+    function buildShell() {
+      var promptsHtml = getPrompts(isAr).map(function (p) {
+        return '<button type="button" class="zeyad-ai-chip" data-ai-prompt="' + esc(p) + '">' + esc(p) + '</button>';
+      }).join('');
+
+      var convListHtml = state.conversations.length
+        ? state.conversations.map(function (c) {
+            return (
+              '<div class="zeyad-ai-conv-item' + (c.id === activeConversationId ? ' is-active' : '') + '" data-ai-conv="' + esc(c.id) + '">' +
+                '<span class="zeyad-ai-conv-title">' + esc(c.title || (isAr ? 'محادثة جديدة' : 'New chat')) + '</span>' +
+                '<button type="button" class="zeyad-ai-conv-del" data-ai-del="' + esc(c.id) + '" title="' + (isAr ? 'حذف' : 'Delete') + '">×</button>' +
+              '</div>'
+            );
+          }).join('')
+        : '<div class="zeyad-ai-empty-list">' + (isAr ? 'لا توجد محادثات محفوظة بعد.' : 'No saved conversations yet.') + '</div>';
+
+      var msgsHtml = '';
+      if (!state.messages.length) {
+        msgsHtml = (
+          '<div class="zeyad-ai-welcome">' +
+            '<div class="zeyad-ai-orb">✦</div>' +
+            '<h3>' + (isAr ? 'المساعد الشخصي الذكي — ZEYAD' : 'ZEYAD Personal AI Assistant') + '</h3>' +
+            '<p>' + (isAr
+              ? 'اسأل عن الحجوزات اليومية، المتأخرات، المشكلات، المتابعات، أو اطلب تلخيصاً للأنشطة بناءً على البيانات الحية.'
+              : 'Ask about daily bookings, overdue returns, open problems, follow-ups, or live operational summaries.') + '</p>' +
+            '<div class="zeyad-ai-chips">' + promptsHtml + '</div>' +
+          '</div>'
+        );
+      } else {
+        msgsHtml = state.messages.map(function (m) {
+          var isUser = m.role === 'user';
+          var pending = m.meta && m.meta.pendingAction;
+          var actionCard = '';
+          if (pending && pending.type) {
+            actionCard = (
+              '<div class="zeyad-ai-action-card">' +
+                '<div class="zeyad-ai-action-label">' + esc(pending.label || (isAr ? 'إجراء مقترح يحتاج تأكيدك' : 'Proposed action')) + '</div>' +
+                '<div class="zeyad-ai-action-btns">' +
+                  '<button type="button" class="btn btn-sm btn-primary" data-ai-confirm="' + esc(m.id) + '">' + (isAr ? 'تأكيد التنفيذ' : 'Confirm Action') + '</button>' +
+                  '<button type="button" class="btn btn-sm" data-ai-dismiss="' + esc(m.id) + '">' + (isAr ? 'إلغاء' : 'Dismiss') + '</button>' +
+                '</div>' +
+              '</div>'
+            );
+          }
+          var metaLine = (!isUser && m.meta && m.meta.lastSyncAt)
+            ? '<div class="zeyad-ai-msg-meta">' + (isAr ? 'آخر مزامنة للبيانات: ' : 'Data synced: ') + esc(m.meta.lastSyncAt) + '</div>'
+            : '';
+          return (
+            '<div class="zeyad-ai-msg ' + (isUser ? 'is-user' : 'is-assistant') + '">' +
+              '<div class="zeyad-ai-bubble">' + formatReplyHtml(m.content) + actionCard + metaLine + '</div>' +
+            '</div>'
+          );
+        }).join('');
+      }
+
+      if (state.sending) {
+        msgsHtml += '<div class="zeyad-ai-msg is-assistant"><div class="zeyad-ai-bubble is-thinking">' + (isAr ? 'جاري تحليل البيانات الفعلية...' : 'Analyzing live records...') + '</div></div>';
+      }
+
+      var statusBanner = !state.configured
+        ? '<div class="zeyad-ai-notice-warn">' + (isAr
+            ? 'المساعد الذكي غير مفعّل بعد على الخادم. يرجى إضافة مفتاح الخدمة في إعدادات الخادم لتفعيل الردود المباشرة.'
+            : 'AI Assistant is not active yet. Please configure the service key in server settings to enable live responses.') + '</div>'
+        : '';
+
+      var errorBanner = state.error
+        ? '<div class="zeyad-ai-notice-err">' + esc(state.error) + '</div>'
+        : '';
+
+      return (
+        '<div class="zeyad-ai-layout' + (isCompact ? ' is-compact' : '') + '">' +
+          (!isCompact ? (
+            '<aside class="zeyad-ai-sidebar">' +
+              '<button type="button" class="btn btn-primary zeyad-ai-new-btn" id="zeyad-ai-new-btn">+ ' + (isAr ? 'محادثة جديدة' : 'New Chat') + '</button>' +
+              '<input type="search" id="zeyad-ai-search" class="input zeyad-ai-search" placeholder="' + (isAr ? 'ابحث في المحادثات...' : 'Search history...') + '" value="' + esc(state.search) + '">' +
+              '<div class="zeyad-ai-conv-list">' + convListHtml + '</div>' +
+            '</aside>'
+          ) : '') +
+          '<section class="zeyad-ai-main">' +
+            '<header class="zeyad-ai-header">' +
+              '<div>' +
+                '<h2>' + (isAr ? 'المساعد الشخصي الذكي' : 'AI Personal Assistant') + '</h2>' +
+                '<span class="zeyad-ai-sub">' + (isAr ? 'تحليل حي مرتبط ببيانات العمليات الفعلية' : 'Grounded on live operational data') + '</span>' +
+              '</div>' +
+              (isCompact ? '<button type="button" class="btn btn-sm zeyad-ai-close-drawer" id="zeyad-ai-close-drawer">×</button>' : '') +
+            '</header>' +
+            statusBanner +
+            errorBanner +
+            '<div class="zeyad-ai-messages" id="zeyad-ai-messages">' + msgsHtml + '</div>' +
+            '<form class="zeyad-ai-composer" id="zeyad-ai-form">' +
+              '<textarea id="zeyad-ai-input" class="input zeyad-ai-input" rows="2" placeholder="' + (isAr ? 'اكتب سؤالك أو طلبك هنا... (Shift+Enter لسطر جديد)' : 'Ask a question or request an action...') + '"></textarea>' +
+              '<button type="submit" class="btn btn-primary zeyad-ai-send-btn"' + (state.sending ? ' disabled' : '') + '>' + (isAr ? 'إرسال' : 'Send') + '</button>' +
+            '</form>' +
+          '</section>' +
+        '</div>'
+      );
+    }
+
+    function scrollBottom() {
+      var box = container.querySelector('#zeyad-ai-messages');
+      if (box) box.scrollTop = box.scrollHeight;
+    }
+
+    function rerender() {
+      container.innerHTML = buildShell();
+      bindEvents();
+      scrollBottom();
+    }
+
+    function loadConversations() {
+      if (!api || typeof api.call !== 'function') return;
+      api.call('getAiConversations', { search: state.search }).then(function (resp) {
+        var data = (resp && resp.data) ? resp.data : resp;
+        state.conversations = (data && Array.isArray(data.items)) ? data.items : [];
+        if (container.isConnected) rerender();
+      }).catch(function () {});
+    }
+
+    function loadMessages(convId) {
+      if (!api || typeof api.call !== 'function' || !convId) return;
+      activeConversationId = convId;
+      api.call('getAiConversationMessages', { conversationId: convId }).then(function (resp) {
+        var data = (resp && resp.data) ? resp.data : resp;
+        state.messages = (data && Array.isArray(data.items)) ? data.items : [];
+        if (container.isConnected) rerender();
+      }).catch(function () {});
+    }
+
+    function sendPrompt(text) {
+      var clean = String(text || '').trim();
+      if (!clean || state.sending) return;
+      if (!api || typeof api.call !== 'function') return;
+      state.error = '';
+      state.sending = true;
+      state.messages.push({ id: 'tmp_' + Date.now(), role: 'user', content: clean, meta: {} });
+      rerender();
+
+      api.call('aiChat', {
+        message: clean,
+        conversationId: activeConversationId,
+        lang: lang
+      }).then(function (resp) {
+        state.sending = false;
+        var data = (resp && resp.data) ? resp.data : resp;
+        if (resp && resp.success === false) {
+          state.error = resp.error || resp.message || (isAr ? 'تعذر الحصول على رد المساعد الذكي.' : 'Failed to get AI response.');
+          rerender();
+          return;
+        }
+        if (data && data.conversationId) activeConversationId = data.conversationId;
+        state.messages.push({
+          id: (data && data.messageId) || ('ast_' + Date.now()),
+          role: 'assistant',
+          content: (data && data.reply) || '',
+          meta: {
+            lastSyncAt: data && data.contextSummary ? data.contextSummary.lastSyncAt : '',
+            pendingAction: (data && data.pendingAction) || null
+          }
+        });
+        loadConversations();
+        if (container.isConnected) rerender();
+      }).catch(function (err) {
+        state.sending = false;
+        state.error = String((err && err.message) || (isAr ? 'حدث خطأ أثناء الاتصال بالمساعد الذكي.' : 'AI request failed.'));
+        if (container.isConnected) rerender();
+      });
+    }
+
+    function bindEvents() {
+      var form = container.querySelector('#zeyad-ai-form');
+      var input = container.querySelector('#zeyad-ai-input');
+      if (form && input) {
+        form.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var val = input.value;
+          input.value = '';
+          sendPrompt(val);
+        });
+        input.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            var val = input.value;
+            input.value = '';
+            sendPrompt(val);
+          }
+        });
+      }
+
+      container.querySelectorAll('[data-ai-prompt]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          sendPrompt(btn.getAttribute('data-ai-prompt') || '');
+        });
+      });
+
+      var newBtn = container.querySelector('#zeyad-ai-new-btn');
+      if (newBtn) {
+        newBtn.addEventListener('click', function () {
+          activeConversationId = '';
+          state.messages = [];
+          state.error = '';
+          rerender();
+        });
+      }
+
+      var searchEl = container.querySelector('#zeyad-ai-search');
+      if (searchEl) {
+        searchEl.addEventListener('input', function () {
+          state.search = searchEl.value || '';
+          loadConversations();
+        });
+      }
+
+      container.querySelectorAll('[data-ai-conv]').forEach(function (row) {
+        row.addEventListener('click', function (e) {
+          if (e.target && e.target.getAttribute('data-ai-del')) return;
+          loadMessages(row.getAttribute('data-ai-conv') || '');
+        });
+      });
+
+      container.querySelectorAll('[data-ai-del]').forEach(function (btn) {
+        btn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          var id = btn.getAttribute('data-ai-del') || '';
+          if (!id || !api || typeof api.call !== 'function') return;
+          api.call('deleteAiConversation', { conversationId: id }).then(function () {
+            if (activeConversationId === id) {
+              activeConversationId = '';
+              state.messages = [];
+            }
+            loadConversations();
+          }).catch(function () {});
+        });
+      });
+
+      container.querySelectorAll('[data-ai-confirm]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var mid = btn.getAttribute('data-ai-confirm') || '';
+          var msg = state.messages.find(function (x) { return x.id === mid; });
+          var act = msg && msg.meta && msg.meta.pendingAction;
+          if (!act || !api || typeof api.call !== 'function') return;
+          btn.disabled = true;
+          api.call('confirmAiAction', { type: act.type, payload: act.payload }).then(function (resp) {
+            if (resp && resp.success === false) {
+              state.error = resp.error || resp.message || 'Action failed';
+            } else {
+              msg.meta.pendingAction = null;
+              state.messages.push({
+                id: 'ok_' + Date.now(),
+                role: 'assistant',
+                content: isAr ? 'تم تنفيذ الإجراء بنجاح وحفظه في قاعدة البيانات.' : 'Action executed and saved successfully.',
+                meta: {}
+              });
+            }
+            if (container.isConnected) rerender();
+          }).catch(function (err) {
+            state.error = String((err && err.message) || 'Action failed');
+            if (container.isConnected) rerender();
+          });
+        });
+      });
+
+      container.querySelectorAll('[data-ai-dismiss]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var mid = btn.getAttribute('data-ai-dismiss') || '';
+          var msg = state.messages.find(function (x) { return x.id === mid; });
+          if (msg && msg.meta) msg.meta.pendingAction = null;
+          rerender();
+        });
+      });
+
+      var closeDrawer = container.querySelector('#zeyad-ai-close-drawer');
+      if (closeDrawer) {
+        closeDrawer.addEventListener('click', function () {
+          toggleDrawer(false, ctx);
+        });
+      }
+    }
+
+    rerender();
+
+    if (api && typeof api.call === 'function') {
+      api.call('getAiStatus', {}).then(function (resp) {
+        aiStatusCache = (resp && resp.data) ? resp.data : resp;
+        state.configured = Boolean(aiStatusCache && aiStatusCache.configured);
+        if (container.isConnected) rerender();
+      }).catch(function () {});
+      if (!isCompact) loadConversations();
+    }
+  }
+
+  function toggleDrawer(forceOpen, ctx) {
+    drawerOpen = (typeof forceOpen === 'boolean') ? forceOpen : !drawerOpen;
+    var drawer = document.getElementById('zeyad-ai-drawer');
+    if (!drawer) return;
+    drawer.hidden = !drawerOpen;
+    drawer.classList.toggle('is-open', drawerOpen);
+    if (drawerOpen) {
+      var body = drawer.querySelector('#zeyad-ai-drawer-body');
+      if (body) renderWorkspace(body, ctx || {}, { compact: true });
+    }
+  }
+
+  function mountFloatingWidget(ctx) {
+    if (typeof document === 'undefined') return;
+    if (document.getElementById('zeyad-ai-fab')) return;
+    var fab = document.createElement('button');
+    fab.type = 'button';
+    fab.id = 'zeyad-ai-fab';
+    fab.className = 'zeyad-ai-fab';
+    fab.setAttribute('aria-label', 'ZEYAD AI Assistant');
+    fab.title = 'المساعد الذكي — ZEYAD';
+    fab.innerHTML = '<span class="zeyad-ai-fab-icon">✦</span>';
+
+    var drawer = document.createElement('div');
+    drawer.id = 'zeyad-ai-drawer';
+    drawer.className = 'zeyad-ai-drawer';
+    drawer.hidden = true;
+    drawer.innerHTML = '<div id="zeyad-ai-drawer-body"></div>';
+
+    fab.addEventListener('click', function () {
+      toggleDrawer(!drawerOpen, ctx);
+    });
+
+    document.body.appendChild(drawer);
+    document.body.appendChild(fab);
+  }
+
+  root.RGAiAssistant = {
+    render: function (container, ctx) {
+      return renderWorkspace(container, ctx, { compact: false });
+    },
+    mountFloatingWidget: mountFloatingWidget,
+    toggleDrawer: toggleDrawer
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

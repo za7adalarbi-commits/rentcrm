@@ -5335,6 +5335,8 @@ function normEmpPhone(raw: unknown): string {
   return digits;
 }
 
+export const MAX_WORKSPACE_USERS = 5;
+
 export async function createEmployee(executor: DbExecutor, session: AuthSession, payload: Record<string, any> = {}) {
   requirePermission(session, 'manage_employees');
   const name = str(payload.name);
@@ -5360,11 +5362,15 @@ export async function createEmployee(executor: DbExecutor, session: AuthSession,
           throw new Error('DUPLICATE_USERNAME: اسم المستخدم مسجل بالفعل.');
         }
         if (normEmail && normEmpEmail(row.email) === normEmail) {
-          throw new Error('DUPLICATE_EMAIL: البريد الإلكتروني مسجل بالفعل لموظف آخر.');
+          throw new Error('DUPLICATE_EMAIL: البريد الإلكتروني مسجل بالفعل لمستخدم آخر.');
         }
         if (normPhone && normEmpPhone(row.phone) === normPhone) {
-          throw new Error('DUPLICATE_PHONE: رقم الجوال مسجل بالفعل لموظف آخر.');
+          throw new Error('DUPLICATE_PHONE: رقم الجوال مسجل بالفعل لمستخدم آخر.');
         }
+      }
+      const activeAccountRows = (existingAll.rows || []).filter((r: any) => !r.deleted_at);
+      if (activeAccountRows.length >= MAX_WORKSPACE_USERS) {
+        throw new Error(`USER_LIMIT_EXCEEDED: الحد الأقصى هو ${MAX_WORKSPACE_USERS} حسابات فقط في مساحة العمل الشخصية (مالك رئيسي + 4 حسابات إضافية).`);
       }
 
       const salt = crypto.randomBytes(8).toString('hex').toUpperCase();

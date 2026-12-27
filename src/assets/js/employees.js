@@ -339,6 +339,9 @@
           '</tr>';
         }).join(''));
 
+    var maxUsersLimit = 5;
+    var activeAccountsCnt = items.filter(function (it) { return it && it.status === 'active' && !it.deletedAt; }).length;
+    var userLimitReached = activeAccountsCnt >= maxUsersLimit;
     var empActiveCnt = items.filter(function (it) { return it && it.status === 'active'; }).length;
     var empAssignedSum = items.reduce(function (acc, it) { return acc + Number(it && (it.reservationsCount !== undefined ? it.reservationsCount : (it.stats && it.stats.assignedCount)) || 0); }, 0);
     var empPrbSum = items.reduce(function (acc, it) { return acc + Number(it && (it.problemsCount !== undefined ? it.problemsCount : (it.stats && it.stats.openProblemsCount)) || 0); }, 0);
@@ -348,8 +351,10 @@
         '<section class="surface-card" id="employee-manager-card">' +
           '<div class="section-header">' +
             '<div>' +
-              '<h2 class="section-title">' + t('nav_employees') + '</h2>' +
-              '<p class="section-subtitle">إجمالي الموظفين الحاليين: <strong class="tabular-nums" style="color:var(--text-primary);" id="emp-total-count">' + items.length + '</strong> · تحديث لحظي مباشر مع نظام الحالة</p>' +
+              '<h2 class="section-title">' + (isEn ? 'Users' : 'المستخدمون') + ' <span class="zeyad-quota-badge' + (userLimitReached ? ' is-full' : '') + '">' + activeAccountsCnt + ' / ' + maxUsersLimit + '</span></h2>' +
+              '<p class="section-subtitle">' + (isEn
+                ? ('Workspace accounts: ' + activeAccountsCnt + ' of ' + maxUsersLimit + ' max active accounts.')
+                : ('الحسابات النشطة: <strong class="tabular-nums" style="color:var(--text-primary);" id="emp-total-count">' + activeAccountsCnt + '</strong> من حد أقصى <strong>' + maxUsersLimit + '</strong> حسابات (المالك + 4 مستخدمين).')) + '</p>' +
             '</div>' +
             ((canManage || canReassign || canCustomizeUi || canExportPdf || canExportExcel) ? (
               '<div class="toolbar-actions">' +
@@ -362,18 +367,18 @@
                       lang: ctx.lang
                     })
                   : (canExportPdf ? '<button type="button" class="btn btn-charcoal" id="emp-export-pdf">' + (isEn ? 'Export PDF' : 'تصدير PDF') + '</button>' : '')) +
-                ((canReassign && (!root.RGCrmCore || !root.RGCrmCore.canUserUseActionButton || root.RGCrmCore.canUserUseActionButton(user, 'act_bulk_reassign'))) ? '<button type="button" class="btn rg-ui-emp-transfer" id="emp-bulk-reassign-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg> تحويل حجوزات نهاية الوردية</button>' : '') +
+                ((canReassign && (!root.RGCrmCore || !root.RGCrmCore.canUserUseActionButton || root.RGCrmCore.canUserUseActionButton(user, 'act_bulk_reassign'))) ? '<button type="button" class="btn rg-ui-emp-transfer" id="emp-bulk-reassign-btn"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg> تحويل الحجوزات</button>' : '') +
                 ((canManage && canViewPresetsSub) ? '<button type="button" class="btn rg-ui-role-presets" id="emp-scroll-presets-btn">الصلاحيات الجاهزة (' + rolePresets.length + ')</button>' : '') +
-                (canCustomizeUi ? '<button type="button" class="btn" id="emp-dev-sections-btn">' + (isActorDeveloper ? 'إظهار / إخفاء الأقسام لكل موظف' : 'إظهار / إخفاء الأقسام والواجهة للموظفين') + '</button>' : '') +
+                (canCustomizeUi ? '<button type="button" class="btn" id="emp-dev-sections-btn">' + (isActorDeveloper ? 'إظهار / إخفاء الأقسام لكل مستخدم' : 'إظهار / إخفاء الأقسام للمستخدمين') + '</button>' : '') +
                 (canCustomizeUi ? '<button type="button" class="btn" id="emp-dev-actions-btn">أزرار وإجراءات الجداول</button>' : '') +
                 ((isActorDeveloper && canManage) ? '<button type="button" class="btn" id="emp-dev-stats-btn">تحكم المبرمج في الإحصائيات</button>' : '') +
-                ((isActorDeveloper && canManage) ? '<button type="button" class="btn btn-charcoal rg-ui-edit-dev-btn" id="emp-edit-dev-btn">تعديل بيانات المبرمج</button>' : '') +
-                (canManage ? '<button type="button" class="btn btn-primary rg-ui-emp-add" id="emp-add-btn">إضافة موظف جديد</button>' : '') +
+                ((isActorDeveloper && canManage) ? '<button type="button" class="btn btn-charcoal rg-ui-edit-dev-btn" id="emp-edit-dev-btn">تعديل بيانات المالك</button>' : '') +
+                (canManage ? '<button type="button" class="btn btn-primary rg-ui-emp-add" id="emp-add-btn"' + (userLimitReached ? ' disabled title="تم الوصول إلى الحد الأقصى (5 حسابات)"' : '') + '>' + (userLimitReached ? (isEn ? 'Limit Reached (5/5)' : 'تم بلوغ الحد الأقصى (5/5)') : (isEn ? 'Add New User' : 'إضافة مستخدم جديد')) + '</button>' : '') +
               '</div>'
             ) : '') +
           '</div>' +
           '<div class="rg-emp-summary-strip" style="margin-bottom:14px;">' +
-            '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--text-muted);">' + (isEn ? 'Total Staff' : 'إجمالي الفريق') + '</span><strong class="text-lg font-extrabold tabular-nums">' + items.length + '</strong></div>' +
+            '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--text-muted);">' + (isEn ? 'Accounts Quota' : 'حصة الحسابات') + '</span><strong class="text-lg font-extrabold tabular-nums">' + activeAccountsCnt + ' / ' + maxUsersLimit + '</strong></div>' +
             '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-success-text);">' + (isEn ? 'Active' : 'النشطون حالياً') + '</span><strong class="text-lg font-extrabold tabular-nums" style="color:var(--status-success-text);">' + empActiveCnt + '</strong></div>' +
             '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-info-text);">' + (isEn ? 'Assigned Bookings' : 'الحجوزات المسندة') + '</span><strong class="text-lg font-extrabold tabular-nums" style="color:var(--status-info-text);">' + empAssignedSum + '</strong></div>' +
             '<div class="rg-emp-summary-card"><span class="text-xs font-semibold" style="color:var(--status-danger-text);">' + (isEn ? 'Open Problems' : 'المشكلات المرتبطة') + '</span><strong class="text-lg font-extrabold tabular-nums" style="color:var(--status-danger-text);">' + empPrbSum + '</strong></div>' +
@@ -383,9 +388,9 @@
             '<table class="data-table" id="employee-manager-table">' +
               '<thead>' +
                 '<tr>' +
-                  '<th>الموظف والنشاط</th>' +
-                  '<th>المستخدم</th>' +
-                  '<th>الوظيفة</th>' +
+                  '<th>المستخدم والنشاط</th>' +
+                  '<th>اسم الدخول</th>' +
+                  '<th>الصفة</th>' +
                   '<th>الدور والصلاحيات</th>' +
                   '<th>الحالة</th>' +
                   '<th>حجوزات</th>' +
@@ -408,8 +413,8 @@
                 displayedCount: items.length,
                 isFiltered: false,
                 lang: ctx && ctx.lang,
-                entityLabelAr: 'موظف',
-                entityLabelEn: 'employees'
+                entityLabelAr: 'مستخدم',
+                entityLabelEn: 'users'
               })
             : '') +
         '</section>' +

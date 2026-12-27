@@ -12,13 +12,10 @@ import {
   computeRgTokenHash,
   emitSyncWorkerStatusRealtime,
   ensureWorkerStateRow,
-  flushSheetsMirrorOutbox,
   isRgAuthFailure,
   pullFromRentalGateDirect,
   readWorkerStateRow,
-  reconcileSyncWithSource,
-  recordWorkerSyncOutcome,
-  triggerGasIncrementalSyncAction
+  reconcileSyncWithSource
 } from './syncService.js';
 
 export interface AutoSyncCycleOptions {
@@ -209,8 +206,8 @@ export async function runAutoSyncCycle(
     return { executed: false, reason: 'already_in_progress', nextRunAt };
   }
 
-  if (!serverCfg.rgToken && !serverCfg.gasWebAppUrl) {
-    const tokenErr = 'NO_RG_TOKEN: يرجى ضبط توكن Rental Gate لتشغيل المزامنة التلقائية.';
+  if (!serverCfg.rgToken) {
+    const tokenErr = 'NO_RG_TOKEN: يرجى ضبط توكن Rental Gate لتشغيل المزامنة التلقائية المباشرة.';
     const retryIso = new Date(nowMs + Math.max(cfg.intervalSeconds, 60) * 1000).toISOString();
     const prevErr = String(prevRow?.last_error || '');
     if (prevRow?.status !== 'error' || prevErr !== tokenErr) {
@@ -230,82 +227,47 @@ export async function runAutoSyncCycle(
   }
 
   try {
-    if (serverCfg.rgToken) {
-      const syncResult = await pullFromRentalGateDirect(
-        executor,
-        SYSTEM_SYNC_ACTOR,
-        { triggerType: 'auto', syncMode: 'hybrid', autoSyncMode: cfg.autoSyncMode },
-        fetchFn
-      );
-      const reconcileIntervalMin = Math.max(
-        0,
-        Number(settingsMap.sync_reconcile_interval_minutes ?? DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES) || DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES
-      );
-      if (reconcileIntervalMin > 0) {
-        try {
-          const ckRes = await executor.query<any>(
-            `SELECT meta FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
-          );
-          const rawMeta = ckRes.rows?.[0]?.meta;
-          const ckMeta = rawMeta ? (typeof rawMeta === 'string' ? JSON.parse(rawMeta) : rawMeta) : {};
-          const lastRecAtMs = ckMeta?.lastReconciliationAt ? Date.parse(String(ckMeta.lastReconciliationAt)) : NaN;
-          if (Number.isFinite(lastRecAtMs) && nowMs - lastRecAtMs >= reconcileIntervalMin * 60 * 1000) {
-            await reconcileSyncWithSource(executor, SYSTEM_SYNC_ACTOR, { triggerType: 'auto' }, fetchFn).catch(() => undefined);
-          }
-        } catch {
-          // Non-fatal periodic reconciliation check
-        }
-      }
-      const updatedState = await readWorkerStateRow(executor);
-      const outNext = updatedState?.next_run_at
-        ? (updatedState.next_run_at instanceof Date ? updatedState.next_run_at.toISOString() : String(updatedState.next_run_at))
-        : computeNextScheduledRunAt({
-            enabled: true,
-            intervalSeconds: cfg.intervalSeconds,
-            nowMs: Date.now(),
-            reason: 'auto_completed'
-          });
-      return {
-        executed: true,
-        reason: 'completed',
-        nextRunAt: outNext,
-        importedCount: syncResult.importedCount,
-        updatedCount: syncResult.updatedCount,
-        extensionsCount: syncResult.extensionsCount
-      };
-    }
-
-    // Legacy GAS Web App fallback when rgToken is empty but gasWebAppUrl is configured
-    const startedIso = new Date(nowMs).toISOString();
-    const gasData = await triggerGasIncrementalSyncAction(
+    const syncResult = await pullFromRentalGateDirect(
       executor,
       SYSTEM_SYNC_ACTOR,
-      {},
-      fetchFn,
-      50000
+      { triggerType: 'auto', syncMode: 'hybrid', autoSyncMode: cfg.autoSyncMode },
+      fetchFn
     );
-    await recordWorkerSyncOutcome(executor, {
-      triggerType: 'auto',
-      startedAt: startedIso,
-      finishedAt: new Date().toISOString(),
-      durationMs: Date.now() - nowMs,
-      ok: true,
-      importedCount: Number(gasData?.importedCount || 0),
-      updatedCount: Number(gasData?.updatedCount || 0),
-      extensionsCount: Number(gasData?.extensionsCount || 0)
-    });
-    await flushSheetsMirrorOutbox(executor, fetchFn).catch(() => undefined);
-    await emitSyncWorkerStatusRealtime(executor, 'syncWorkerCompleted').catch(() => undefined);
+    const reconcileIntervalMin = Math.max(
+      0,
+      Number(settingsMap.sync_reconcile_interval_minutes ?? DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES) || DEFAULT_SYNC_RECONCILE_INTERVAL_MINUTES
+    );
+    if (reconcileIntervalMin > 0) {
+      try {
+        const ckRes = await executor.query<any>(
+          `SELECT meta FROM sync_checkpoints WHERE source = 'rental_gate_direct' LIMIT 1`
+        );
+        const rawMeta = ckRes.rows?.[0]?.meta;
+        const ckMeta = rawMeta ? (typeof rawMeta === 'string' ? JSON.parse(rawMeta) : rawMeta) : {};
+        const lastRecAtMs = ckMeta?.lastReconciliationAt ? Date.parse(String(ckMeta.lastReconciliationAt)) : NaN;
+        if (Number.isFinite(lastRecAtMs) && nowMs - lastRecAtMs >= reconcileIntervalMin * 60 * 1000) {
+          await reconcileSyncWithSource(executor, SYSTEM_SYNC_ACTOR, { triggerType: 'auto' }, fetchFn).catch(() => undefined);
+        }
+      } catch {
+        // Non-fatal periodic reconciliation check
+      }
+    }
     const updatedState = await readWorkerStateRow(executor);
+    const outNext = updatedState?.next_run_at
+      ? (updatedState.next_run_at instanceof Date ? updatedState.next_run_at.toISOString() : String(updatedState.next_run_at))
+      : computeNextScheduledRunAt({
+          enabled: true,
+          intervalSeconds: cfg.intervalSeconds,
+          nowMs: Date.now(),
+          reason: 'auto_completed'
+        });
     return {
       executed: true,
       reason: 'completed',
-      nextRunAt: updatedState?.next_run_at
-        ? (updatedState.next_run_at instanceof Date ? updatedState.next_run_at.toISOString() : String(updatedState.next_run_at))
-        : null,
-      importedCount: Number(gasData?.importedCount || 0),
-      updatedCount: Number(gasData?.updatedCount || 0),
-      extensionsCount: Number(gasData?.extensionsCount || 0)
+      nextRunAt: outNext,
+      importedCount: syncResult.importedCount,
+      updatedCount: syncResult.updatedCount,
+      extensionsCount: syncResult.extensionsCount
     };
   } catch (err: any) {
     const msg = String(err?.message || 'AUTO_SYNC_FAILED');

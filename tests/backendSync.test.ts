@@ -2332,6 +2332,9 @@ test('deleteEmployee deletes target employee, revokes sessions, scrubs assignmen
   });
   const agentToken = agentLogin.data.token;
 
+  // Respect strict MAX_WORKSPACE_USERS = 5 in test fixture by freeing one unused seeded slot before creating temp_agent_del
+  db.state.employees = db.state.employees.filter((e: any) => e.username !== 'agent2');
+
   // Create a temporary employee, log them in, and assign them to a reservation
   const created = await dispatchCrmRequest(db, {
     action: 'createEmployee',

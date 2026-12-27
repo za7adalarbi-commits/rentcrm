@@ -9,6 +9,8 @@ import * as healthCenter from './healthCenter.js';
 import * as kbService from './kbService.js';
 import * as outboxPreview from './outboxPreviewService.js';
 import * as devControlCenter from './devControlCenter.js';
+import * as aiAssistant from './aiAssistant.js';
+import * as workspaceOps from './workspaceOps.js';
 import * as queries from './queries.js';
 
 export interface CrmApiResponse<T = any> {
@@ -610,6 +612,45 @@ export async function dispatchCrmRequest(
         break;
       case 'reportClientError':
         result = await queries.reportClientError(executor, session, payload);
+        break;
+      case 'getAiStatus':
+        result = aiAssistant.getAiStatus();
+        break;
+      case 'aiChat':
+        result = await aiAssistant.runAiChat(executor, session, payload);
+        break;
+      case 'getAiConversations':
+        result = await aiAssistant.getAiConversations(executor, session, payload);
+        break;
+      case 'getAiConversationMessages':
+        result = await aiAssistant.getAiConversationMessages(executor, session, payload);
+        break;
+      case 'deleteAiConversation':
+        result = await aiAssistant.deleteAiConversation(executor, session, payload);
+        break;
+      case 'confirmAiAction':
+        result = await aiAssistant.confirmAiAction(executor, session, payload);
+        break;
+      case 'getLiveMonitoringData':
+        result = await workspaceOps.getLiveMonitoringData(executor, session);
+        break;
+      case 'getSavedFilters':
+        result = await workspaceOps.getSavedFilters(executor, session, payload);
+        break;
+      case 'saveFilterPreset':
+        result = await workspaceOps.saveFilterPreset(executor, session, payload);
+        break;
+      case 'deleteFilterPreset':
+        result = await workspaceOps.deleteFilterPreset(executor, session, payload);
+        break;
+      case 'getUserWorkspacePrefs':
+        result = await workspaceOps.getUserWorkspacePrefs(executor, session);
+        break;
+      case 'saveUserWorkspacePrefs':
+        result = await workspaceOps.saveUserWorkspacePrefs(executor, session, payload);
+        break;
+      case 'markAllNotificationsRead':
+        result = await workspaceOps.markAllNotificationsRead(executor, session);
         break;
       default:
         throw new Error(`UNKNOWN_ACTION: الإجراء المطلوب غير معروف (${action}).`);

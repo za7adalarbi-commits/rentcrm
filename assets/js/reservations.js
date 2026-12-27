@@ -541,8 +541,18 @@
                 '<span>' + (isEn ? 'Advanced Filters' : 'فلاتر متقدمة') + '</span>' +
                 '<span class="rg-filter-count-dot hidden" id="res-adv-filter-count">0</span>' +
               '</button>' +
+              '<button type="button" class="btn btn-sm" id="res-saved-filters-btn">' + (isEn ? 'Saved Filters' : 'الفلاتر المحفوظة') + '</button>' +
               '<button type="button" class="btn btn-sm" id="res-reset-filters">' + t('reset_filters') + '</button>' +
             '</div>' +
+            '<div class="zeyad-saved-filters-bar">' +
+              '<button type="button" class="zeyad-sf-chip" data-smart-preset="today">' + (isEn ? 'Today' : 'اليوم') + '</button>' +
+              '<button type="button" class="zeyad-sf-chip" data-smart-preset="tomorrow">' + (isEn ? 'Tomorrow' : 'غداً') + '</button>' +
+              '<button type="button" class="zeyad-sf-chip" data-smart-preset="3d">' + (isEn ? 'Next 3 Days' : 'خلال 3 أيام') + '</button>' +
+              '<button type="button" class="zeyad-sf-chip" data-smart-preset="7d">' + (isEn ? 'Next 7 Days' : 'خلال 7 أيام') + '</button>' +
+              '<button type="button" class="zeyad-sf-chip" data-smart-preset="unfollowed">' + (isEn ? 'No Follow-up' : 'بدون متابعة') + '</button>' +
+              '<button type="button" class="zeyad-sf-chip" data-smart-preset="problems">' + (isEn ? 'Has Problem' : 'بها مشكلة') + '</button>' +
+            '</div>' +
+            '<div id="res-saved-filters-popover" class="zeyad-saved-filters-popover hidden"></div>' +
             '<div id="res-adv-filters-panel" class="rg-filter-adv-panel hidden">' +
               '<div class="rg-res-extra-filter-grid">' +
                 '<select class="select" id="res-branch" aria-label="' + t('branch') + '"><option value="">' + t('all_branches') + '</option>' +
@@ -2167,6 +2177,131 @@
       refreshTableRegion({ forceRefresh: true });
       ctx.toast(ctx.lang === 'en' ? 'Filters reset.' : 'تمت إعادة ضبط جميع الفلاتر.');
     });
+
+    (function bindSavedFiltersAndSmartPresets() {
+      var sfBtn = document.getElementById('res-saved-filters-btn');
+      var sfPop = document.getElementById('res-saved-filters-popover');
+      var ymdPlus = function (days) {
+        var d = new Date(Date.now() + (3 * 3600000) + (days * 86400000));
+        return d.toISOString().slice(0, 10);
+      };
+
+      container.querySelectorAll('[data-smart-preset]').forEach(function (chip) {
+        chip.addEventListener('click', function () {
+          var key = chip.getAttribute('data-smart-preset') || '';
+          if (key === 'today') {
+            var td = ymdPlus(0);
+            Object.assign(state, { dateField: 'end_date', dateFrom: td, dateTo: td, unfollowedOnly: false, hasProblemsOnly: false, page: 1 });
+          } else if (key === 'tomorrow') {
+            var tm = ymdPlus(1);
+            Object.assign(state, { dateField: 'end_date', dateFrom: tm, dateTo: tm, unfollowedOnly: false, hasProblemsOnly: false, page: 1 });
+          } else if (key === '3d') {
+            Object.assign(state, { dateField: 'end_date', dateFrom: ymdPlus(0), dateTo: ymdPlus(3), unfollowedOnly: false, hasProblemsOnly: false, page: 1 });
+          } else if (key === '7d') {
+            Object.assign(state, { dateField: 'end_date', dateFrom: ymdPlus(0), dateTo: ymdPlus(7), unfollowedOnly: false, hasProblemsOnly: false, page: 1 });
+          } else if (key === 'unfollowed') {
+            Object.assign(state, { unfollowedOnly: true, hasProblemsOnly: false, page: 1 });
+          } else if (key === 'problems') {
+            Object.assign(state, { hasProblemsOnly: true, unfollowedOnly: false, page: 1 });
+          }
+          if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+          refreshTableRegion({ forceRefresh: true });
+        });
+      });
+
+      if (!sfBtn || !sfPop) return;
+
+      function renderSfPopover(items) {
+        var list = Array.isArray(items) ? items : [];
+        var rowsHtml = list.length
+          ? list.map(function (it) {
+              return '<div class="zeyad-sf-row">' +
+                '<button type="button" class="zeyad-sf-apply" data-sf-apply="' + esc(it.id) + '">' + esc(it.name) + '</button>' +
+                '<button type="button" class="zeyad-sf-del" data-sf-del="' + esc(it.id) + '" title="' + (isEn ? 'Delete' : 'حذف') + '">×</button>' +
+              '</div>';
+            }).join('')
+          : '<div class="zeyad-sf-empty">' + (isEn ? 'No saved filters yet.' : 'لا توجد فلاتر محفوظة بعد.') + '</div>';
+
+        sfPop.innerHTML =
+          '<div class="zeyad-sf-form">' +
+            '<input type="text" class="input" id="zeyad-sf-name" placeholder="' + (isEn ? 'Filter name...' : 'اسم الفلتر الجديد...') + '">' +
+            '<button type="button" class="btn btn-sm btn-primary" id="zeyad-sf-save">' + (isEn ? 'Save' : 'حفظ الفلتر') + '</button>' +
+          '</div>' +
+          '<div class="zeyad-sf-list">' + rowsHtml + '</div>';
+
+        var saveBtn = sfPop.querySelector('#zeyad-sf-save');
+        var nameEl = sfPop.querySelector('#zeyad-sf-name');
+        if (saveBtn && nameEl) {
+          saveBtn.addEventListener('click', function () {
+            var nm = String(nameEl.value || '').trim();
+            if (!nm) return;
+            var payload = {
+              search: state.search || '',
+              reservationNumber: state.reservationNumber || '',
+              company: state.company || '',
+              branch: state.branch || '',
+              status: state.status || '',
+              employeeId: state.employeeId || '',
+              priority: state.priority || '',
+              dateField: state.dateField || 'auto',
+              dateFrom: state.dateFrom || '',
+              dateTo: state.dateTo || '',
+              unfollowedOnly: Boolean(state.unfollowedOnly),
+              hasProblemsOnly: Boolean(state.hasProblemsOnly),
+              overdueUnpaidOnly: Boolean(state.overdueUnpaidOnly)
+            };
+            root.RGApi.callApi('saveFilterPreset', { name: nm, scope: 'reservations', filters: payload }).then(function (resp) {
+              if (resp && resp.success) {
+                ctx.toast(isEn ? 'Filter saved.' : 'تم حفظ الفلتر بنجاح.');
+                loadSfList();
+              }
+            }).catch(function () {});
+          });
+        }
+
+        sfPop.querySelectorAll('[data-sf-apply]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var id = b.getAttribute('data-sf-apply') || '';
+            var match = list.find(function (x) { return x.id === id; });
+            if (match && (match.filters || match.filterPayload)) {
+              Object.assign(state, match.filters || match.filterPayload, { page: 1 });
+              if (ctx.saveRouteFilters) ctx.saveRouteFilters();
+              refreshTableRegion({ forceRefresh: true });
+              sfPop.classList.add('hidden');
+            }
+          });
+        });
+
+        sfPop.querySelectorAll('[data-sf-del]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var id = b.getAttribute('data-sf-del') || '';
+            if (!id) return;
+            root.RGApi.callApi('deleteFilterPreset', { id: id }).then(function () {
+              loadSfList();
+            }).catch(function () {});
+          });
+        });
+      }
+
+      function loadSfList() {
+        if (!root.RGApi || !root.RGApi.callApi) {
+          renderSfPopover([]);
+          return;
+        }
+        root.RGApi.callApi('getSavedFilters', { scope: 'reservations' }).then(function (resp) {
+          var data = (resp && resp.data) ? resp.data : resp;
+          renderSfPopover((data && data.items) || []);
+        }).catch(function () {
+          renderSfPopover([]);
+        });
+      }
+
+      sfBtn.addEventListener('click', function () {
+        var isHidden = sfPop.classList.contains('hidden');
+        sfPop.classList.toggle('hidden', !isHidden);
+        if (isHidden) loadSfList();
+      });
+    })();
 
     var colsBtnEl = document.getElementById('res-cols-btn');
     if (colsBtnEl) {

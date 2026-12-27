@@ -1226,20 +1226,32 @@
                 '<span>' + (isEn ? 'Board' : 'لوحة كانبان') + '</span>' +
               '</button>' +
             '</div>' +
-            '<div class="segmented-control" id="myfu-tabs" role="tablist" aria-label="تبويبات متابعاتي">' +
-              '<button type="button" class="segmented-btn' + (fuState.tab === 'assigned' ? ' active' : '') + '" data-myfu-tab="assigned">' +
-                '<span>' + (isEn ? 'My Bookings' : 'حجوزاتي المستلمة') + '</span>' +
+            '<div class="segmented-control zeyad-fu-subtabs" id="myfu-tabs" role="tablist" aria-label="تبويبات متابعاتي">' +
+              '<button type="button" class="segmented-btn' + (fuState.tab === 'assigned' || fuState.tab === 'open' ? ' active' : '') + '" data-myfu-tab="assigned">' +
+                '<span>' + (isEn ? 'Open Follow-Ups' : 'المتابعات المفتوحة') + '</span>' +
                 '<span class="rg-tab-cnt tabular-nums">(<span id="myfu-tab-count-assigned">' + assigned.length + '</span>)</span>' +
+              '</button>' +
+              '<button type="button" class="segmented-btn' + (fuState.tab === 'urgent' ? ' active' : '') + '" data-myfu-tab="urgent">' +
+                '<span>' + (isEn ? 'Urgent' : 'المتابعات العاجلة') + '</span>' +
+              '</button>' +
+              '<button type="button" class="segmented-btn' + (fuState.tab === 'problems' ? ' active' : '') + '" data-myfu-tab="problems">' +
+                '<span>' + (isEn ? 'Problems' : 'المشكلات') + '</span>' +
+              '</button>' +
+              '<button type="button" class="segmented-btn' + (fuState.tab === 'completed' ? ' active' : '') + '" data-myfu-tab="completed">' +
+                '<span>' + (isEn ? 'Completed' : 'المتابعات المكتملة') + '</span>' +
+              '</button>' +
+              '<button type="button" class="segmented-btn' + (fuState.tab === 'deferred' ? ' active' : '') + '" data-myfu-tab="deferred">' +
+                '<span>' + (isEn ? 'Deferred' : 'المتابعات المؤجلة') + '</span>' +
               '</button>' +
               (canViewCreatedPickupTab ? (
                 '<button type="button" class="segmented-btn' + (fuState.tab === 'created' ? ' active' : '') + '" data-myfu-tab="created">' +
-                  '<span>' + (isEn ? 'Created Pickup' : 'استلام حجوزات تم الإنشاء') + '</span>' +
+                  '<span>' + (isEn ? 'Created Pickup' : 'استلام المنشأة') + '</span>' +
                   '<span class="rg-tab-cnt tabular-nums">(<span id="myfu-tab-count-created">' + createdQueueCount + '</span>)</span>' +
                 '</button>'
               ) : '') +
               (canViewMentionsTab ? (
                 '<button type="button" class="segmented-btn' + (fuState.tab === 'mentions' ? ' active' : '') + '" data-myfu-tab="mentions">' +
-                  '<span>' + (isEn ? '@Mentions Received' : 'إشارات <bdi dir="ltr">@Mention</bdi>') + '</span>' +
+                  '<span>' + (isEn ? '@Mentions' : 'إشارات <bdi dir="ltr">@Mention</bdi>') + '</span>' +
                   '<span class="rg-tab-cnt tabular-nums">(<span id="myfu-tab-count-mentions">' + mentionFollowUps.length + '</span>)</span>' +
                 '</button>'
               ) : '') +
@@ -1296,7 +1308,53 @@
         ? document.activeElement.selectionStart
         : null;
       if (contentRegion) {
-        if (fuState.tab === 'mentions' && canViewMentionsTab) {
+        if (fuState.tab === 'problems') {
+          contentRegion.innerHTML = '<div id="myfu-problems-embedded-slot"></div>';
+          var prbSlot = contentRegion.querySelector('#myfu-problems-embedded-slot');
+          if (prbSlot && root.RGProblems && typeof root.RGProblems.render === 'function') {
+            Promise.resolve(root.RGProblems.render(prbSlot, ctx)).catch(function () {
+              prbSlot.innerHTML = '<div class="empty-state" style="padding:20px;">' + (isEn ? 'Could not load problems.' : 'تعذر تحميل قسم المشكلات.') + '</div>';
+            });
+          } else if (prbSlot) {
+            prbSlot.innerHTML = '<div class="empty-state" style="padding:20px;">' + (isEn ? 'No open problems.' : 'لا توجد مشكلات مفتوحة حالياً.') + '</div>';
+          }
+        } else if (fuState.tab === 'urgent') {
+          var urgentRows = assigned.filter(function (r) {
+            var pr = String((r && (r.priority || r.internalStatus || r.notes)) || '').toLowerCase();
+            return pr.includes('عاجل') || pr.includes('urgent') || pr.includes('حرج') || pr.includes('متأخر') || Boolean(r && r.isPinnedCritical);
+          });
+          contentRegion.innerHTML = urgentRows.length
+            ? '<div class="surface-card"><div class="table-wrap"><table class="data-table"><thead><tr><th>رقم الحجز</th><th>العميل</th><th>الحالة</th><th>آخر تحديث</th></tr></thead><tbody>' +
+                urgentRows.map(function (r) {
+                  return '<tr><td>#' + esc(r.reservationNumber || r.id || '-') + '</td><td>' + esc(r.customerName || '-') + '</td><td><span class="status-tag status-danger">' + esc(r.internalStatus || r.originalStatusAr || 'عاجل') + '</span></td><td>' + esc(r.lastUpdateText || '-') + '</td></tr>';
+                }).join('') +
+              '</tbody></table></div></div>'
+            : '<div class="empty-state" style="padding:24px;">' + (isEn ? 'No urgent follow-ups right now.' : 'لا توجد متابعات عاجلة حالياً.') + '</div>';
+        } else if (fuState.tab === 'completed') {
+          var doneRows = assigned.filter(function (r) {
+            var st = String((r && r.internalStatus) || '').toLowerCase();
+            return ['تم التسليم', 'تم الاستلام', 'تم الإرجاع', 'مكتمل', 'مكتملة', 'completed', 'closed'].indexOf(st) !== -1;
+          });
+          contentRegion.innerHTML = doneRows.length
+            ? '<div class="surface-card"><div class="table-wrap"><table class="data-table"><thead><tr><th>رقم الحجز</th><th>العميل</th><th>الحالة</th><th>آخر تحديث</th></tr></thead><tbody>' +
+                doneRows.map(function (r) {
+                  return '<tr><td>#' + esc(r.reservationNumber || r.id || '-') + '</td><td>' + esc(r.customerName || '-') + '</td><td><span class="status-tag status-success">' + esc(r.internalStatus || '-') + '</span></td><td>' + esc(r.lastUpdateText || '-') + '</td></tr>';
+                }).join('') +
+              '</tbody></table></div></div>'
+            : '<div class="empty-state" style="padding:24px;">' + (isEn ? 'No completed follow-ups yet.' : 'لا توجد متابعات مكتملة ضمن القائمة الحالية.') + '</div>';
+        } else if (fuState.tab === 'deferred') {
+          var defRows = assigned.filter(function (r) {
+            var st = String((r && r.internalStatus) || '').toLowerCase();
+            return ['معلق', 'مؤجل', 'بانتظار الدفع', 'قيد الانتظار', 'pending', 'deferred'].indexOf(st) !== -1;
+          });
+          contentRegion.innerHTML = defRows.length
+            ? '<div class="surface-card"><div class="table-wrap"><table class="data-table"><thead><tr><th>رقم الحجز</th><th>العميل</th><th>الحالة</th><th>آخر تحديث</th></tr></thead><tbody>' +
+                defRows.map(function (r) {
+                  return '<tr><td>#' + esc(r.reservationNumber || r.id || '-') + '</td><td>' + esc(r.customerName || '-') + '</td><td><span class="status-tag status-warning">' + esc(r.internalStatus || '-') + '</span></td><td>' + esc(r.lastUpdateText || '-') + '</td></tr>';
+                }).join('') +
+              '</tbody></table></div></div>'
+            : '<div class="empty-state" style="padding:24px;">' + (isEn ? 'No deferred follow-ups right now.' : 'لا توجد متابعات مؤجلة حالياً.') + '</div>';
+        } else if (fuState.tab === 'mentions' && canViewMentionsTab) {
           contentRegion.innerHTML = renderMentionsTabHtml();
         } else if (fuState.tab === 'created' && canViewCreatedPickupTab) {
           contentRegion.innerHTML = renderCreatedPickupTabHtml();
@@ -1306,7 +1364,7 @@
       }
       var histHost = container.querySelector('#myfu-history-host');
       if (histHost) {
-        histHost.innerHTML = renderHistoryCardHtml();
+        histHost.innerHTML = fuState.tab === 'problems' ? '' : renderHistoryCardHtml();
       }
       if (activeCreatedSearchFocus) {
         var cSearchEl = container.querySelector('#myfu-created-search');

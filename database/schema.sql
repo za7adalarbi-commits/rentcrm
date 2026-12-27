@@ -1249,3 +1249,50 @@ CREATE INDEX IF NOT EXISTS idx_reservations_start_date_prefix ON reservations (L
 CREATE INDEX IF NOT EXISTS idx_reservations_created_wf_created_at ON reservations (created_workflow_state, created_at DESC) WHERE deleted_at IS NULL AND created_workflow_state IN ('created', 'claimed');
 CREATE INDEX IF NOT EXISTS idx_sync_log_mode_started ON sync_log (sync_mode, started_at DESC);
 
+-- 43. ZEYAD Personal Operations Center: Saved Filters, AI Assistant Conversations & Workspace Preferences
+CREATE TABLE IF NOT EXISTS saved_filters (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'reservations',
+  name TEXT NOT NULL,
+  filters_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  is_favorite BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_saved_filters_user_scope ON saved_filters (user_id, scope, is_favorite DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_conversations (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT 'محادثة جديدة',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_conversations_user_updated ON ai_conversations (user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ai_messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES ai_conversations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+  content TEXT NOT NULL DEFAULT '',
+  meta_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ai_messages_conv_created ON ai_messages (conversation_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_ai_messages_user_created ON ai_messages (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_workspace_prefs (
+  user_id TEXT PRIMARY KEY,
+  dashboard_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  notifications_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  monitoring_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- High-scale operational query indexes
+CREATE INDEX IF NOT EXISTS idx_reservations_end_date_active ON reservations (LEFT(COALESCE(NULLIF(extended_until_date, ''), NULLIF(end_date, ''), NULLIF(original_end_date, '')), 10)) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_follow_ups_res_status_date ON follow_ups (reservation_id, status, follow_up_date);
+CREATE INDEX IF NOT EXISTS idx_problems_status_priority_created ON problems (status, priority, created_at DESC) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_notifications_event_key_recip ON notifications (event_key, recipient_employee_id) WHERE event_key <> '' AND deleted_at IS NULL;
