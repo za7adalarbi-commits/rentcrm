@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import type { AuthSession } from './auth.js';
 import { crmCore } from './auth.js';
 import type { DbExecutor } from './db.js';
+import { isLegacyGasMirrorEnabled } from './gasGuard.js';
 import { resolveServerConfig } from './serverConfig.js';
+import { getSupabaseStatusDiagnostics } from './supabaseClient.js';
 
 function str(v: unknown): string {
   return String(v ?? '').trim();
@@ -75,7 +77,7 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
       `SELECT r.id, r.reservation_number, r.customer_name, r.customer_phone, r.company_name, r.branch_name,
               r.car_name, r.start_date, r.start_time, r.end_date, r.end_time, r.extended_until_date,
               r.extended_until_time, r.internal_status, r.original_status_ar, r.original_status_code,
-              r.is_accepted_and_paid, r.updated_at, r.has_problem, r.created_workflow_state
+              r.updated_at, r.has_problem, r.created_workflow_state
        FROM reservations r
        ${scopeSql}
        ORDER BY COALESCE(NULLIF(r.extended_until_date, ''), r.end_date) ASC NULLS LAST, r.updated_at DESC
@@ -168,7 +170,7 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
       originalStatusCode: str(row.original_status_code),
       extendedUntilDate: str(row.extended_until_date),
       extendedUntilTime: str(row.extended_until_time),
-      isAcceptedAndPaid: Boolean(row.is_accepted_and_paid),
+      isAcceptedAndPaid: (extByResId[str(row.id)] || []).some((ex) => Boolean(ex.isAcceptedAndPaid)),
       hasProblem: Boolean(row.has_problem),
       status: str(row.internal_status || row.original_status_ar || row.original_status_code),
       updatedAt: isoVal(row.updated_at)
@@ -834,7 +836,7 @@ export async function getSystemHealthSummary(executor: DbExecutor, _session: Aut
     dbLatencyMs = Math.max(1, Date.now() - t0);
   }
 
-  const [workerRes, outboxRes, countsRes, errLogsRes, serverCfg] = await Promise.all([
+  const [workerRes, outboxRes, countsRes, errLogsRes, syncJobsRes, serverCfg] = await Promise.all([
     executor.query<any>(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`).catch(() => ({ rows: [] })),
     executor.query<any>(
       `SELECT
@@ -856,17 +858,33 @@ export async function getSystemHealthSummary(executor: DbExecutor, _session: Aut
     executor.query<any>(
       `SELECT id, status, error_message, started_at FROM sync_log WHERE COALESCE(error_message, '') <> '' ORDER BY started_at DESC LIMIT 6`
     ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT
+         COUNT(*)::int AS total_cnt,
+         COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_cnt,
+         COUNT(*) FILTER (WHERE status = 'completed')::int AS completed_cnt
+       FROM sync_jobs
+       WHERE started_at >= NOW() - INTERVAL '24 hours'`
+    ).catch(() => ({ rows: [{}] })),
     resolveServerConfig(executor).catch(() => ({ rgToken: '' } as any))
   ]);
 
   const w = workerRes.rows?.[0] || {};
   const ob = outboxRes.rows?.[0] || {};
   const c = countsRes.rows?.[0] || {};
+  const sj = syncJobsRes.rows?.[0] || {};
 
   return {
     checkedAt: new Date().toISOString(),
     backend: { healthy: true, uptimeSec: Math.round(process.uptime()) },
     database: { healthy: dbOk, latencyMs: dbLatencyMs },
+    supabase: getSupabaseStatusDiagnostics(),
+    legacyGasMirrorEnabled: isLegacyGasMirrorEnabled(),
+    syncJobs24h: {
+      total: Number(sj.total_cnt || 0),
+      completed: Number(sj.completed_cnt || 0),
+      failed: Number(sj.failed_cnt || 0)
+    },
     api: { configured: Boolean(str(serverCfg?.rgToken)), status: str(serverCfg?.rgToken) ? 'configured' : 'missing_token' },
     sync: {
       workerStatus: str(w.canonical_status || w.status || 'stopped'),

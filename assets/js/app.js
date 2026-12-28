@@ -4004,6 +4004,16 @@
           root.RGDrafts.render(slot, {
             state: state,
             api: root.RGApi,
+            openReservationDetails: function (id, reservationNumber) {
+              if (root.RGReservations && typeof root.RGReservations.openDetailsModal === 'function' && id) {
+                root.RGReservations.openDetailsModal(id, ctx);
+              } else {
+                if (reservationNumber) {
+                  state.reservations = Object.assign({}, state.reservations || {}, { search: String(reservationNumber), page: 1 });
+                }
+                navigateToRoute('reservations');
+              }
+            },
             navigate: function (routeId, opts) { navigateToRoute(routeId, opts); }
           });
         }

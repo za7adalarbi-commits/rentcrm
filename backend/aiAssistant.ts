@@ -175,16 +175,21 @@ export async function buildGroundedOperationalContext(
   const resScopeSql = canViewAll ? 'WHERE r.deleted_at IS NULL' : `WHERE r.deleted_at IS NULL AND r.assigned_employee_ids @> $1::jsonb`;
   const resScopeParams = canViewAll ? [] : [JSON.stringify([session.user.id])];
 
-  const [resRows, fuRows, prbRows, syncRes, actRes, serverCfg] = await Promise.all([
+  const [resRows, extRows, fuRows, prbRows, syncRes, actRes, serverCfg] = await Promise.all([
     executor.query<any>(
       `SELECT id, reservation_number, customer_name, company_name, start_date, end_date, end_time,
               extended_until_date, extended_until_time, internal_status, original_status_ar,
-              original_status_code, created_workflow_state, is_accepted_and_paid, assigned_employee_ids
+              original_status_code, created_workflow_state, assigned_employee_ids
        FROM reservations r
        ${resScopeSql}
        ORDER BY r.updated_at DESC
        LIMIT 600`,
       resScopeParams
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT reservation_id, end_date, end_time, status_code, payment_status, is_accepted_and_paid
+       FROM extensions
+       WHERE is_accepted_and_paid = TRUE`
     ).catch(() => ({ rows: [] })),
     executor.query<any>(
       `SELECT id, reservation_number, customer_name, status, follow_up_date, notes, employee_id
@@ -202,13 +207,28 @@ export async function buildGroundedOperationalContext(
        LIMIT 30`
     ).catch(() => ({ rows: [] })),
     executor.query<any>(
-      `SELECT status, last_sync_finished_at, last_error, canonical_status FROM sync_worker_state WHERE id = 'primary' LIMIT 1`
+      `SELECT status, last_success_at, last_run_at, last_error, canonical_status FROM sync_worker_state WHERE id = 'primary' LIMIT 1`
     ).catch(() => ({ rows: [] })),
     executor.query<any>(
       `SELECT action_type, entity_type, details, created_at FROM activity_log ORDER BY created_at DESC LIMIT 15`
     ).catch(() => ({ rows: [] })),
     resolveServerConfig(executor).catch(() => ({ rgToken: '' } as any))
   ]);
+
+  const extByResId: Record<string, any[]> = {};
+  for (const ex of extRows.rows || []) {
+    const rid = str(ex.reservation_id);
+    if (!rid) continue;
+    if (!extByResId[rid]) extByResId[rid] = [];
+    extByResId[rid].push({
+      reservationId: rid,
+      endDate: str(ex.end_date),
+      endTime: str(ex.end_time),
+      statusCode: str(ex.status_code),
+      paymentStatus: str(ex.payment_status),
+      isAcceptedAndPaid: Boolean(ex.is_accepted_and_paid)
+    });
+  }
 
   const rows = resRows.rows || [];
   let activeCount = 0;
@@ -232,7 +252,7 @@ export async function buildGroundedOperationalContext(
       internalStatus: r.internal_status,
       originalStatusAr: r.original_status_ar,
       originalStatusCode: r.original_status_code,
-      isAcceptedAndPaid: Boolean(r.is_accepted_and_paid)
+      isAcceptedAndPaid: (extByResId[str(r.id)] || []).length > 0
     };
     const isInactive = typeof crmCore.isInactiveReservation === 'function' && crmCore.isInactiveReservation(mapped);
     if (r.created_workflow_state === 'created' || r.created_workflow_state === 'claimed') {
@@ -270,7 +290,7 @@ export async function buildGroundedOperationalContext(
     }
 
     if (typeof crmCore.isReservationOverdueUnpaid === 'function') {
-      const ov = crmCore.isReservationOverdueUnpaid(mapped, [], nowMs);
+      const ov = crmCore.isReservationOverdueUnpaid(mapped, extByResId[str(r.id)] || [], nowMs);
       if (ov && ov.isOverdueUnpaid) {
         if (overdueSample.length < 15) {
           overdueSample.push({
@@ -299,8 +319,8 @@ export async function buildGroundedOperationalContext(
       internalStatus: r.internal_status,
       originalStatusAr: r.original_status_ar,
       originalStatusCode: r.original_status_code,
-      isAcceptedAndPaid: Boolean(r.is_accepted_and_paid)
-    }, [], nowMs).isOverdueUnpaid;
+      isAcceptedAndPaid: (extByResId[str(r.id)] || []).length > 0
+    }, extByResId[str(r.id)] || [], nowMs).isOverdueUnpaid;
   }).length;
 
   const kbMatches: AiGroundedContext['kbMatches'] = [];
@@ -334,9 +354,10 @@ export async function buildGroundedOperationalContext(
 
   const openFu = (fuRows.rows || []).filter((f: any) => !['مكتملة', 'مغلقة', 'completed', 'closed'].includes(str(f.status).toLowerCase()));
   const syncRow = syncRes.rows?.[0] || {};
-  const lastSyncIso = syncRow.last_sync_finished_at instanceof Date
-    ? syncRow.last_sync_finished_at.toISOString()
-    : str(syncRow.last_sync_finished_at);
+  const rawLastSync = syncRow.last_success_at || syncRow.last_run_at;
+  const lastSyncIso = rawLastSync instanceof Date
+    ? rawLastSync.toISOString()
+    : str(rawLastSync);
 
   return {
     generatedAt: new Date(nowMs).toISOString(),

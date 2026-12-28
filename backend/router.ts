@@ -13,7 +13,9 @@ import * as aiAssistant from './aiAssistant.js';
 import * as workspaceOps from './workspaceOps.js';
 import * as draftsService from './draftsService.js';
 import * as kbV2Service from './kbV2Service.js';
-import { getPermissionsPolicySummary } from './permissionsPolicy.js';
+import { getPermissionsPolicySummary, isDeveloperRole } from './permissionsPolicy.js';
+import * as supabaseClient from './supabaseClient.js';
+import * as supabaseSyncEngine from './supabaseSyncEngine.js';
 import * as queries from './queries.js';
 
 export interface CrmApiResponse<T = any> {
@@ -750,6 +752,69 @@ export async function dispatchCrmRequest(
       case 'unifiedKbSearch':
         result = await kbV2Service.unifiedKbSearch(executor, session, payload);
         break;
+      case 'getDraftRevisions':
+        result = await draftsService.getDraftRevisions(executor, session, payload);
+        break;
+      case 'restoreDraftRevision':
+        result = await draftsService.restoreDraftRevision(executor, session, payload);
+        break;
+      case 'searchReservationsForDraft':
+        result = await draftsService.searchReservationsForDraft(executor, session, payload);
+        break;
+      case 'getDraftReservations':
+        result = await draftsService.getDraftReservations(executor, session, payload);
+        break;
+      case 'linkDraftReservation':
+        result = await draftsService.linkDraftReservation(executor, session, payload);
+        break;
+      case 'unlinkDraftReservation':
+        result = await draftsService.unlinkDraftReservation(executor, session, payload);
+        break;
+      case 'toggleDraftPin':
+        result = await draftsService.toggleDraftPin(executor, session, payload);
+        break;
+      case 'getSupabaseStatus':
+        if (!isDeveloperRole(session.user)) {
+          throw new Error('FORBIDDEN: فحص إعدادات Supabase متاح لحساب المبرمج فقط.');
+        }
+        result = supabaseClient.getSupabaseStatusDiagnostics();
+        break;
+      case 'getSyncEngineDashboard':
+        if (!isDeveloperRole(session.user)) {
+          throw new Error('FORBIDDEN: لوحة محرك المزامنة متاحة لحساب المبرمج فقط.');
+        }
+        result = await supabaseSyncEngine.getSyncEngineDashboard(executor);
+        break;
+      case 'targetedSyncReservation':
+        if (!isDeveloperRole(session.user)) {
+          throw new Error('FORBIDDEN: المزامنة المحددة للحجز متاحة لحساب المبرمج فقط.');
+        }
+        result = await supabaseSyncEngine.targetedSyncReservation(executor, String(payload.externalId || payload.reservationNumber || ''), {
+          triggeredBy: session.user.id
+        });
+        break;
+      case 'uploadStorageFile':
+        result = await supabaseClient.uploadStorageObject(executor, {
+          bucket: String(payload.bucket || 'knowledge-attachments'),
+          fileName: String(payload.fileName || ''),
+          mimeType: String(payload.mimeType || ''),
+          base64Content: String(payload.base64Content || ''),
+          folderPrefix: String(payload.folderPrefix || session.user.id),
+          entityType: String(payload.entityType || ''),
+          entityId: String(payload.entityId || ''),
+          uploadedBy: session.user.id
+        });
+        break;
+      case 'getSignedStorageUrl':
+        result = await supabaseClient.createSignedStorageUrl(
+          String(payload.bucket || ''),
+          String(payload.storagePath || ''),
+          Number(payload.expiresInSec || 900)
+        );
+        break;
+      case 'deleteStorageFile':
+        result = await supabaseClient.deleteStorageObject(executor, String(payload.fileId || payload.id || ''), session.user.id);
+        break;
       default:
         throw new Error(`UNKNOWN_ACTION: الإجراء المطلوب غير معروف (${action}).`);
     }
@@ -797,6 +862,7 @@ export async function dispatchCrmRequest(
       };
       broadcastCrmEvent(rtEvent);
       await publishPgNotify(executor, rtEvent).catch(() => undefined);
+      void supabaseClient.publishSupabaseRealtimeEvent(rtEvent).catch(() => undefined);
     }
 
     return outResult;

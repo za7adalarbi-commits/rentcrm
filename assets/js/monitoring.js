@@ -737,7 +737,10 @@
           }).then(function (resp) {
             btn.disabled = false;
             if (resp && resp.success === false) {
-              lastError = resp.error || resp.message || (isAr ? 'تعذر إنشاء مسودة المتابعة.' : 'Could not create draft.');
+              var rawSaveErr = String(resp.error || resp.message || '');
+              lastError = /UNKNOWN_ACTION/i.test(rawSaveErr)
+                ? (isAr ? 'حفظ المسودات يتطلب اتصال قاعدة البيانات PostgreSQL (غير متصلة في وضع المحاكاة).' : 'Saving drafts requires a live PostgreSQL connection.')
+                : (rawSaveErr || (isAr ? 'تعذر إنشاء مسودة المتابعة.' : 'Could not create draft.'));
             } else {
               quickToast = isAr ? ('تم إنشاء مسودة متابعة للحجز #' + resNum + ' بنجاح.') : ('Follow-up draft created for #' + resNum);
               setTimeout(function () {
@@ -771,7 +774,10 @@
           return;
         }
         if (resp && resp.success === false) {
-          lastError = resp.error || resp.message || (isAr ? 'فشل تحديث بيانات المراقبة.' : 'Monitoring refresh failed.');
+          var rawErr = String(resp.error || resp.message || '');
+          lastError = /UNKNOWN_ACTION/i.test(rawErr)
+            ? (isAr ? 'شاشة المراقبة المباشرة تتطلب اتصال قاعدة البيانات PostgreSQL (غير متصلة في وضع المحاكاة المحلي).' : 'Live Monitoring requires a live PostgreSQL connection (unavailable in local sandbox mode).')
+            : (rawErr || (isAr ? 'فشل تحديث بيانات المراقبة.' : 'Monitoring refresh failed.'));
           isLoading = false;
           patchDynamicRegions();
           return;

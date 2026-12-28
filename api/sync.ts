@@ -7,6 +7,7 @@ import { ensureSeededDatabase } from '../backend/queries.js';
 import { recordApiRequestMetric } from '../backend/requestMonitor.js';
 import { ensureSyncApiSecret, sanitizeSecretToken } from '../backend/serverConfig.js';
 import { flushSheetsMirrorOutbox, ingestIncrementalSyncBatch, readWorkerStateRow } from '../backend/syncService.js';
+import { isLegacyGasMirrorEnabled } from '../backend/gasGuard.js';
 import { attachAppVersionHeaders } from '../backend/versionManifest.js';
 
 function parseBody(rawBody: any): Record<string, any> {
@@ -88,10 +89,12 @@ export default async function handler(req: any, res: any) {
       const getAction = String(req.query?.action || '').trim();
       if (getAction === 'runAutoSyncTick') {
         const cycleResult = await runAutoSyncCycle(executor, { forceDue: String(req.query?.forceDue || '') === 'true' });
-        const mirrorResult = await flushSheetsMirrorOutbox(executor).catch(() => ({ sent: 0, failed: 0, skipped: true }));
+        const mirrorResult = isLegacyGasMirrorEnabled()
+          ? await flushSheetsMirrorOutbox(executor).catch(() => ({ sent: 0, failed: 0, skipped: true }))
+          : { sent: 0, failed: 0, skipped: true, reason: 'legacy_gas_mirror_disabled' };
         res.status(200).json({
           success: true,
-          message: 'تم تنفيذ دورة المزامنة التلقائية الخلفية ومعالجة Outbox.',
+          message: 'تم تنفيذ دورة المزامنة التلقائية الخلفية مع Supabase PostgreSQL.',
           data: { cycle: cycleResult, mirrorOutbox: mirrorResult },
           error: null
         });
@@ -141,10 +144,19 @@ export default async function handler(req: any, res: any) {
     }
 
     if (body.action === 'flushOutbox') {
+      if (!isLegacyGasMirrorEnabled()) {
+        res.status(200).json({
+          success: true,
+          message: 'تم تعطيل المزامنة العكسية مع Google Apps Script افتراضياً (الاعتماد الكلي على Supabase PostgreSQL).',
+          data: { sent: 0, failed: 0, skipped: true, reason: 'legacy_gas_mirror_disabled' },
+          error: null
+        });
+        return;
+      }
       const mirrorResult = await flushSheetsMirrorOutbox(executor);
       res.status(200).json({
         success: true,
-        message: 'تمت معالجة قائمة المزامنة العكسية مع Google Sheets.',
+        message: 'تمت معالجة قائمة المزامنة العكسية.',
         data: mirrorResult,
         error: null
       });
@@ -174,7 +186,9 @@ export default async function handler(req: any, res: any) {
     }
 
     const syncResult = await ingestIncrementalSyncBatch(executor, body);
-    const mirrorResult = await flushSheetsMirrorOutbox(executor).catch(() => ({ sent: 0, failed: 0, skipped: true }));
+    const mirrorResult = isLegacyGasMirrorEnabled()
+      ? await flushSheetsMirrorOutbox(executor).catch(() => ({ sent: 0, failed: 0, skipped: true }))
+      : { sent: 0, failed: 0, skipped: true, reason: 'legacy_gas_mirror_disabled' };
 
     void recordApiRequestMetric(executor, {
       requestId,
@@ -189,7 +203,7 @@ export default async function handler(req: any, res: any) {
 
     res.status(200).json({
       success: true,
-      message: 'تمت المزامنة التزايدية مع Neon PostgreSQL بنجاح.',
+      message: 'تمت المزامنة التزايدية مع قاعدة بيانات PostgreSQL بنجاح.',
       data: {
         ...syncResult,
         mirrorOutbox: mirrorResult

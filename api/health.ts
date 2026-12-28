@@ -1,5 +1,7 @@
 import { checkDatabaseHealth, createPgExecutor, getDatabaseProviderInfo, isDatabaseConfigured } from '../backend/db.js';
+import { isLegacyGasMirrorEnabled } from '../backend/gasGuard.js';
 import { readPublicHealthAutoBind } from '../backend/serverConfig.js';
+import { getSupabaseStatusDiagnostics } from '../backend/supabaseClient.js';
 import { attachAppVersionHeaders } from '../backend/versionManifest.js';
 
 export default async function handler(_req: any, res: any) {
@@ -70,9 +72,11 @@ export default async function handler(_req: any, res: any) {
       ...health,
       mode,
       backendApiUrl,
-      gasWebAppUrl: autoBind.gasWebAppUrl,
+      gasWebAppUrl: (isLegacyGasMirrorEnabled() || mode === 'gas') ? autoBind.gasWebAppUrl : '',
+      legacyGasMirrorEnabled: isLegacyGasMirrorEnabled(),
+      supabase: getSupabaseStatusDiagnostics(),
       serverlessProxyAvailable: true,
-      envGasConfigured: Boolean(String(process.env.GAS_WEBAPP_URL || '').trim()),
+      envGasConfigured: (isLegacyGasMirrorEnabled() || mode === 'gas') && Boolean(String(process.env.GAS_WEBAPP_URL || '').trim()),
       syncMeta
     });
   } catch (err: any) {

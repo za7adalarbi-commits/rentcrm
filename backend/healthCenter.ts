@@ -1960,7 +1960,7 @@ async function collectSyncHealth(
 
   const [workerQ, outboxLeaseQ, logsQ, cpQ, outboxCountsQ, outboxErrBreakdownQ, outboxCatStatsQ, outboxRecentErrQ, lastOutboxSentQ, lastUpsertQ, syncSecretDiag, rgTokenDiag, gasFlowDiag, serverCfg] = await runBoundedPromises([
     () => capSync('sync_worker_state', () => executor.query(`SELECT * FROM sync_worker_state WHERE id = 'primary' LIMIT 1`)),
-    () => capSync('outbox_worker_lease', () => executor.query(`SELECT status, is_syncing, last_trigger_type, worker_heartbeat_at, lock_expires_at, lock_owner FROM sync_worker_state WHERE id = 'outbox_mirror' LIMIT 1`)),
+    () => capSync('outbox_worker_lease', () => executor.query(`SELECT status, is_syncing, last_trigger_type, worker_heartbeat_at, lock_expires_at, locked_by FROM sync_worker_state WHERE id = 'outbox_mirror' LIMIT 1`)),
     () => capSync('sync_log', () => executor.query(`SELECT * FROM sync_log ORDER BY started_at DESC LIMIT 20`)),
     () => capSync('sync_checkpoints', () => executor.query(`SELECT * FROM sync_checkpoints ORDER BY updated_at DESC LIMIT 20`)),
     () => capSync('outbox_counts', () =>
