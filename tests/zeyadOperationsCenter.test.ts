@@ -124,11 +124,13 @@ test('ZEYAD OPS: autoSyncWorker requires direct rgToken and never falls back to 
 
 test('ZEYAD OPS: AI Assistant status, action proposal detection, honest unconfigured error, and confirmation execution', async () => {
   const prevKey = process.env.GEMINI_API_KEY;
+  const prevAiKey = process.env.AI_API_KEY;
   delete process.env.GEMINI_API_KEY;
+  delete process.env.AI_API_KEY;
   try {
     const status = getAiStatus();
     assert.equal(status.configured, false);
-    assert.equal(status.model, 'gemini-helium');
+    assert.equal(status.model, 'nvidia/nemotron-3-ultra-550b-a55b');
 
     const fakeExec: any = {
       async query(sql: string) {
@@ -167,6 +169,7 @@ test('ZEYAD OPS: AI Assistant status, action proposal detection, honest unconfig
     assert.equal(confirmed.reservationNumber, 'RG-9988');
   } finally {
     if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+    if (prevAiKey !== undefined) process.env.AI_API_KEY = prevAiKey;
   }
 });
 

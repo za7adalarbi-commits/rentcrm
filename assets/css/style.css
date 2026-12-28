@@ -14590,3 +14590,108 @@ html[data-theme="light"] .zeyad-hbar-track {
   }
 }
 
+.zeyad-mon-sec-title {
+  margin: 14px 0 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-secondary, #cbd5e1);
+}
+.zeyad-mon-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.zeyad-mon-mini-stat {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--glass-l2, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.zeyad-mon-mini-stat span {
+  font-size: 11.5px;
+  color: var(--text-muted, #94a3b8);
+}
+.zeyad-mon-mini-stat strong {
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.zeyad-mon-details {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(15, 10, 12, 0.55);
+  font-size: 12px;
+}
+.zeyad-mon-details.is-err {
+  border-color: rgba(244, 63, 94, 0.35);
+}
+.zeyad-mon-details summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+.zeyad-mon-details pre {
+  margin: 8px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  white-space: pre-wrap;
+  word-break: break-word;
+  direction: ltr;
+  text-align: left;
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+}
+.zeyad-ai-notice-ok {
+  margin: 8px 14px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  background: rgba(16, 185, 129, 0.12);
+  color: #6ee7b7;
+}
+
+@media (max-width: 640px) {
+  .zeyad-monitoring-root {
+    max-width: 100%;
+    overflow-x: hidden;
+    padding: 12px !important;
+    box-sizing: border-box;
+  }
+  .zeyad-mon-header {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 10px !important;
+  }
+  .zeyad-mon-meta,
+  .zeyad-mon-controls,
+  .zeyad-mon-tabs-bar {
+    flex-wrap: wrap !important;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .zeyad-mon-controls .rg-select-wrap,
+  .zeyad-mon-controls .zeyad-mon-select {
+    min-width: 0 !important;
+    flex: 1 1 120px !important;
+  }
+  .zeyad-mon-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    max-width: 100% !important;
+  }
+  .zeyad-ai-header {
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+  }
+}
+
+

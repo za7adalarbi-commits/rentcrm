@@ -141,12 +141,18 @@ test('supabaseSyncEngine: targetedSyncReservation skips UPDATE when hash unchang
   try {
     const baseRecord = {
       external_id: 'RG-777',
+      reservation_number: 'RG-777',
       customer_name: 'خالد',
       customer_phone: '0500000000',
       company_name: 'يلو',
       branch_name: 'الرياض',
       car_name: 'كامري',
-      original_status_code: 'confirmed',
+      start_date: null,
+      start_time: null,
+      end_date: null,
+      end_time: null,
+      original_status_code: 'CONFIRMED',
+      original_status_ar: 'مؤكد',
       total_amount: 300
     };
     const matchingHash = computeCanonicalRecordHash(baseRecord);
@@ -208,7 +214,7 @@ test('supabaseSyncEngine: targetedSyncReservation skips UPDATE when hash unchang
 
     const diffRes = await targetedSyncReservation(changedExec, 'RG-777', { fetchFn: mockFetchChanged });
     assert.equal(diffRes.outcome, 'updated');
-    assert.deepEqual(diffRes.changedFields, ['original_status_code', 'total_amount']);
+    assert.deepEqual(diffRes.changedFields, ['original_status_code', 'original_status_ar', 'total_amount']);
     assert.equal(
       changedExec.calls.some((c: any) => c.sql.includes('UPDATE reservations')),
       true

@@ -8,6 +8,7 @@ import {
   validateAllowedRgExternalUrl
 } from './rgApiClient.js';
 import { resolveServerConfig } from './serverConfig.js';
+import { mergeSafeSourceUpdate, validateReservationRecord } from './dataAccuracyEngine.js';
 
 export type SyncJobType = 'initial' | 'incremental' | 'scheduled' | 'manual' | 'targeted' | 'reconciliation';
 
@@ -277,22 +278,29 @@ export async function targetedSyncReservation(
       throw new Error('RG_API_INVALID_PAYLOAD: الاستجابة لا تحتوي على بيانات حجز صالحة.');
     }
 
-    const mappedIncoming: Record<string, any> = {
-      external_id: externalId,
-      customer_name: String(sourceRow.customerName ?? sourceRow.customer_name ?? sourceRow.user?.name ?? '').trim(),
-      customer_phone: String(sourceRow.customerPhone ?? sourceRow.customer_phone ?? sourceRow.user?.phone ?? '').trim(),
-      company_name: String(sourceRow.companyName ?? sourceRow.company_name ?? sourceRow.company?.name ?? '').trim(),
-      branch_name: String(sourceRow.branchName ?? sourceRow.branch_name ?? sourceRow.branch?.name ?? '').trim(),
-      car_name: String(sourceRow.carName ?? sourceRow.car_name ?? sourceRow.vehicle?.name ?? '').trim(),
-      original_status_code: String(sourceRow.status ?? sourceRow.statusCode ?? '').trim(),
-      total_amount: Number(sourceRow.totalAmount ?? sourceRow.total_amount ?? sourceRow.price ?? 0) || 0
-    };
-
-    const newHash = computeCanonicalRecordHash(mappedIncoming);
+    const validation = validateReservationRecord(sourceRow, externalId);
+    const mappedIncoming = validation.normalized;
+    const newHash = computeCanonicalRecordHash({
+      external_id: mappedIncoming.external_id,
+      reservation_number: mappedIncoming.reservation_number,
+      customer_name: mappedIncoming.customer_name,
+      customer_phone: mappedIncoming.customer_phone,
+      company_name: mappedIncoming.company_name,
+      branch_name: mappedIncoming.branch_name,
+      car_name: mappedIncoming.car_name,
+      start_date: mappedIncoming.start_date,
+      start_time: mappedIncoming.start_time,
+      end_date: mappedIncoming.end_date,
+      end_time: mappedIncoming.end_time,
+      original_status_code: mappedIncoming.original_status_code,
+      original_status_ar: mappedIncoming.original_status_ar,
+      total_amount: mappedIncoming.total_amount
+    });
     const existingRes = await executor.query<any>(
-      `SELECT id, external_id, source_reservation_id, source_hash,
+      `SELECT id, external_id, source_reservation_id, source_hash, reservation_number,
               customer_name, customer_phone, company_name, branch_name, car_name,
-              original_status_code, total_amount
+              start_date, start_time, end_date, end_time,
+              original_status_code, original_status_ar, total_amount
          FROM reservations
         WHERE external_id = $1 OR source_reservation_id = $1 OR reservation_number = $1
         LIMIT 1`,
@@ -308,14 +316,23 @@ export async function targetedSyncReservation(
         recordsUnchanged: 0,
         recordsFailed: 0,
         durationMs: Date.now() - startedMs,
-        checkpointAfter: { externalId, outcome: 'not_present_locally' }
+        checkpointAfter: { externalId, outcome: 'not_present_locally', validationWarnings: validation.warnings.length }
       });
-      return { jobId, externalId, outcome: 'not_present_locally', changedFields: [], hash: newHash };
+      return {
+        jobId,
+        externalId,
+        outcome: 'not_present_locally',
+        changedFields: [],
+        protectedFields: [],
+        issues: validation.issues,
+        hash: newHash
+      };
     }
 
     const oldHash = String(existing.source_hash || '');
-    const comparableFields = Object.keys(mappedIncoming);
-    const changedFields = diffRecordFields(existing, mappedIncoming, comparableFields);
+    const mergeResult = mergeSafeSourceUpdate(existing, sourceRow, { fallbackExternalId: externalId });
+    const changedFields = mergeResult.changedFields;
+    const p = mergeResult.mergePatch;
 
     if (oldHash && oldHash === newHash && changedFields.length === 0) {
       await recordSyncEvent(executor, { externalId, eventType: 'unchanged', oldHash, newHash, changedFields: [] });
@@ -329,10 +346,18 @@ export async function targetedSyncReservation(
         durationMs: Date.now() - startedMs,
         checkpointAfter: { externalId, outcome: 'unchanged' }
       });
-      return { jobId, externalId, outcome: 'unchanged', changedFields: [], hash: newHash };
+      return {
+        jobId,
+        externalId,
+        outcome: 'unchanged',
+        changedFields: [],
+        protectedFields: mergeResult.protectedFields,
+        issues: mergeResult.issues,
+        hash: newHash
+      };
     }
 
-    // Update ONLY changed source fields; preserve local notes, assignments, follow-ups, and problems
+    // Update ONLY validated source fields while protecting existing non-empty values & local links
     await executor.query(
       `UPDATE reservations
           SET external_id = $2,
@@ -341,22 +366,32 @@ export async function targetedSyncReservation(
               company_name = COALESCE(NULLIF($5, ''), company_name),
               branch_name = COALESCE(NULLIF($6, ''), branch_name),
               car_name = COALESCE(NULLIF($7, ''), car_name),
-              original_status_code = COALESCE(NULLIF($8, ''), original_status_code),
-              total_amount = CASE WHEN $9::numeric > 0 THEN $9::numeric ELSE total_amount END,
-              source_hash = $10,
+              start_date = COALESCE(NULLIF($8, ''), start_date),
+              start_time = COALESCE(NULLIF($9, ''), start_time),
+              end_date = COALESCE(NULLIF($10, ''), end_date),
+              end_time = COALESCE(NULLIF($11, ''), end_time),
+              original_status_code = COALESCE(NULLIF($12, ''), original_status_code),
+              original_status_ar = COALESCE(NULLIF($13, ''), original_status_ar),
+              total_amount = CASE WHEN $14::numeric IS NOT NULL AND $14::numeric > 0 THEN $14::numeric ELSE total_amount END,
+              source_hash = $15,
               last_sync_at = NOW(),
               updated_at = NOW()
         WHERE id = $1`,
       [
         existing.id,
         externalId,
-        mappedIncoming.customer_name,
-        mappedIncoming.customer_phone,
-        mappedIncoming.company_name,
-        mappedIncoming.branch_name,
-        mappedIncoming.car_name,
-        mappedIncoming.original_status_code,
-        mappedIncoming.total_amount,
+        p.customer_name || '',
+        p.customer_phone || '',
+        p.company_name || '',
+        p.branch_name || '',
+        p.car_name || '',
+        p.start_date || '',
+        p.start_time || '',
+        p.end_date || '',
+        p.end_time || '',
+        p.original_status_code || '',
+        p.original_status_ar || '',
+        p.total_amount === null || p.total_amount === undefined ? null : Number(p.total_amount),
         newHash
       ]
     );
@@ -370,10 +405,19 @@ export async function targetedSyncReservation(
       recordsUnchanged: 0,
       recordsFailed: 0,
       durationMs: Date.now() - startedMs,
-      checkpointAfter: { externalId, outcome: 'updated', changedFields }
+      checkpointAfter: { externalId, outcome: 'updated', changedFields, protectedFields: mergeResult.protectedFields }
     });
 
-    return { jobId, externalId, outcome: 'updated', changedFields, hash: newHash };
+    return {
+      jobId,
+      externalId,
+      outcome: 'updated',
+      changedFields,
+      protectedFields: mergeResult.protectedFields,
+      discrepancies: mergeResult.discrepancies,
+      issues: mergeResult.issues,
+      hash: newHash
+    };
   } catch (err: any) {
     const msg = String(err?.message || 'TARGETED_SYNC_FAILED');
     await recordSyncError(executor, {

@@ -10058,6 +10058,7 @@
     getKbDuplicates: true,
     unifiedKbSearch: true,
     getAiStatus: true,
+    testAiConnection: true,
     getAiConversations: true,
     getAiConversationMessages: true
   };

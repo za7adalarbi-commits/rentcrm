@@ -625,6 +625,9 @@ export async function dispatchCrmRequest(
       case 'getAiStatus':
         result = aiAssistant.getAiStatus();
         break;
+      case 'testAiConnection':
+        result = await aiAssistant.testAiConnection();
+        break;
       case 'aiChat':
         result = await aiAssistant.runAiChat(executor, session, payload);
         break;

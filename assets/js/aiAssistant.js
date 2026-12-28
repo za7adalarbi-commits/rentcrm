@@ -70,8 +70,15 @@
       messages: [],
       search: '',
       sending: false,
+      testing: false,
+      testNotice: '',
+      testOk: false,
       error: '',
       configured: aiStatusCache ? Boolean(aiStatusCache.configured) : true,
+      providerLabel: (aiStatusCache && aiStatusCache.providerLabel) || '',
+      model: (aiStatusCache && aiStatusCache.model) || '',
+      missingReason: (aiStatusCache && aiStatusCache.missingReason) || '',
+      warnings: (aiStatusCache && Array.isArray(aiStatusCache.warnings)) ? aiStatusCache.warnings : [],
       lastSyncAt: ''
     };
 
@@ -135,13 +142,25 @@
       }
 
       var statusBanner = !state.configured
-        ? '<div class="zeyad-ai-notice-warn">' + (isAr
-            ? 'المساعد الذكي غير مفعّل بعد على الخادم. يرجى إضافة مفتاح الخدمة في إعدادات الخادم لتفعيل الردود المباشرة.'
-            : 'AI Assistant is not active yet. Please configure the service key in server settings to enable live responses.') + '</div>'
+        ? '<div class="zeyad-ai-notice-warn">' + esc(state.missingReason || (isAr
+            ? 'المساعد الذكي غير مفعّل بعد على الخادم. يرجى إضافة AI_API_KEY في متغيرات البيئة على الخادم لتفعيل الردود المباشرة.'
+            : 'AI Assistant is not active yet. Please configure AI_API_KEY in server environment variables.')) + '</div>'
+        : '';
+
+      var warnBanner = (state.warnings && state.warnings.length)
+        ? '<div class="zeyad-ai-notice-warn">' + esc(state.warnings[0]) + '</div>'
+        : '';
+
+      var testBanner = state.testNotice
+        ? '<div class="' + (state.testOk ? 'zeyad-ai-notice-ok' : 'zeyad-ai-notice-err') + '">' + esc(state.testNotice) + '</div>'
         : '';
 
       var errorBanner = state.error
         ? '<div class="zeyad-ai-notice-err">' + esc(state.error) + '</div>'
+        : '';
+
+      var providerBadge = state.providerLabel
+        ? '<span class="zeyad-mon-tag ' + (state.configured ? 'is-success' : 'is-warning') + '" style="margin-inline-start:6px">' + esc(state.providerLabel) + (state.model ? ' · ' + esc(state.model) : '') + '</span>'
         : '';
 
       return (
@@ -156,12 +175,17 @@
           '<section class="zeyad-ai-main">' +
             '<header class="zeyad-ai-header">' +
               '<div>' +
-                '<h2>' + (isAr ? 'المساعد الشخصي الذكي' : 'AI Personal Assistant') + '</h2>' +
+                '<h2>' + (isAr ? 'المساعد الشخصي الذكي' : 'AI Personal Assistant') + providerBadge + '</h2>' +
                 '<span class="zeyad-ai-sub">' + (isAr ? 'تحليل حي مرتبط ببيانات العمليات الفعلية' : 'Grounded on live operational data') + '</span>' +
               '</div>' +
-              (isCompact ? '<button type="button" class="btn btn-sm zeyad-ai-close-drawer" id="zeyad-ai-close-drawer">×</button>' : '') +
+              '<div style="display:flex;align-items:center;gap:6px">' +
+                '<button type="button" class="btn btn-sm" id="zeyad-ai-test-btn"' + (state.testing ? ' disabled' : '') + '>' + (state.testing ? (isAr ? 'جاري الفحص...' : 'Testing...') : (isAr ? 'اختبار الاتصال' : 'Test Connection')) + '</button>' +
+                (isCompact ? '<button type="button" class="btn btn-sm zeyad-ai-close-drawer" id="zeyad-ai-close-drawer">×</button>' : '') +
+              '</div>' +
             '</header>' +
             statusBanner +
+            warnBanner +
+            testBanner +
             errorBanner +
             '<div class="zeyad-ai-messages" id="zeyad-ai-messages">' + msgsHtml + '</div>' +
             '<form class="zeyad-ai-composer" id="zeyad-ai-form">' +
@@ -349,6 +373,38 @@
         });
       });
 
+      var testBtn = container.querySelector('#zeyad-ai-test-btn');
+      if (testBtn) {
+        testBtn.addEventListener('click', function () {
+          state.testing = true;
+          state.testNotice = '';
+          rerender();
+          invokeApi(api, 'testAiConnection', { _bypassCache: true }).then(function (resp) {
+            state.testing = false;
+            var res = (resp && resp.data) ? resp.data : resp;
+            if (resp && resp.success === false) {
+              state.testOk = false;
+              state.testNotice = String(resp.error || resp.message || (isAr ? 'فشل اختبار الاتصال بالمساعد الذكي.' : 'AI connection test failed.'));
+            } else if (res && res.ok) {
+              state.testOk = true;
+              state.configured = true;
+              state.providerLabel = res.providerLabel || state.providerLabel;
+              state.model = res.model || state.model;
+              state.testNotice = (isAr ? 'تم الاتصال بنجاح — ' : 'Connected — ') + (res.model || '') + ' (' + Number(res.latencyMs || 0) + 'ms)';
+            } else {
+              state.testOk = false;
+              state.testNotice = String((res && (res.message || res.errorCode)) || (isAr ? 'تعذر التحقق من اتصال المزود.' : 'Could not verify AI provider.'));
+            }
+            if (container.isConnected) rerender();
+          }).catch(function (err) {
+            state.testing = false;
+            state.testOk = false;
+            state.testNotice = String((err && err.message) || (isAr ? 'تعذر الاتصال بخدمة اختبار الذكاء الاصطناعي.' : 'AI test call failed.'));
+            if (container.isConnected) rerender();
+          });
+        });
+      }
+
       var closeDrawer = container.querySelector('#zeyad-ai-close-drawer');
       if (closeDrawer) {
         closeDrawer.addEventListener('click', function () {
@@ -362,6 +418,10 @@
     invokeApi(api, 'getAiStatus', {}).then(function (resp) {
       aiStatusCache = (resp && resp.data) ? resp.data : resp;
       state.configured = Boolean(aiStatusCache && aiStatusCache.configured);
+      state.providerLabel = (aiStatusCache && aiStatusCache.providerLabel) || '';
+      state.model = (aiStatusCache && aiStatusCache.model) || '';
+      state.missingReason = (aiStatusCache && aiStatusCache.missingReason) || '';
+      state.warnings = (aiStatusCache && Array.isArray(aiStatusCache.warnings)) ? aiStatusCache.warnings : [];
       if (container.isConnected) rerender();
     }).catch(function () {});
     if (!isCompact) loadConversations();

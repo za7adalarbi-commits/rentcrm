@@ -276,6 +276,8 @@
     sync = sync || {};
     var st = sync.apiStatus || (sync.apiConfigured ? 'configured' : 'missing_token');
     if (st === 'configured') return { text: isAr ? 'متصل' : 'Connected', cls: 'is-success' };
+    if (st === 'token_expired') return { text: isAr ? 'انتهت صلاحية التوكن' : 'Token Expired', cls: 'is-danger' };
+    if (st === 'invalid_token') return { text: isAr ? 'صيغة التوكن غير صالحة' : 'Invalid Token', cls: 'is-danger' };
     if (st === 'auth_error') return { text: isAr ? 'توكن منتهي (401)' : 'Auth Error (401)', cls: 'is-danger' };
     if (st === 'degraded') return { text: isAr ? 'أخطاء متكررة' : 'Degraded', cls: 'is-warning' };
     return { text: isAr ? 'التوكن غير مضبوط' : 'Token Missing', cls: 'is-danger' };
@@ -399,12 +401,64 @@
     );
   }
 
-  function renderSyncPanel(sync, isAr) {
+  function renderSyncPanel(sync, syncSection, isAr) {
     sync = sync || {};
-    var statusText = String(sync.workerStatus || sync.status || 'stopped');
+    syncSection = syncSection || {};
+    var statusText = String(syncSection.workerStatus || sync.workerStatus || sync.status || 'stopped');
     var apiInfo = apiStatusLabel(sync, isAr);
     var healthy = Boolean(sync.dbHealthy !== false && sync.apiStatus === 'configured');
+    var jobs = Array.isArray(syncSection.jobs) ? syncSection.jobs : [];
+    var errors = Array.isArray(syncSection.errors) ? syncSection.errors : [];
+    var checkpoints = Array.isArray(syncSection.checkpoints) ? syncSection.checkpoints : [];
     var logs = Array.isArray(sync.recentLogs) ? sync.recentLogs : [];
+
+    var jobsHtml = jobs.length
+      ? '<div class="table-wrap zeyad-mon-table-wrap"><table class="data-table zeyad-mon-table"><thead><tr>' +
+          '<th>' + (isAr ? 'النوع' : 'Type') + '</th>' +
+          '<th>' + (isAr ? 'الحالة' : 'Status') + '</th>' +
+          '<th>' + (isAr ? 'مستلم' : 'Recv') + '</th>' +
+          '<th>' + (isAr ? 'جديد / محدث / بدون تغيير' : '+ / ~ / =') + '</th>' +
+          '<th>' + (isAr ? 'فشل' : 'Fail') + '</th>' +
+          '<th>' + (isAr ? 'الوقت' : 'Started') + '</th>' +
+        '</tr></thead><tbody>' +
+        jobs.slice(0, 12).map(function (j) {
+          var jSt = String(j.status || '').toLowerCase();
+          var cls = (jSt === 'failed') ? 'is-danger' : (jSt === 'partial' ? 'is-warning' : 'is-success');
+          return '<tr>' +
+            '<td>' + esc(j.jobType || '—') + '</td>' +
+            '<td><span class="zeyad-mon-tag ' + cls + '">' + esc(j.status || '—') + '</span></td>' +
+            '<td>' + Number(j.recordsReceived || 0) + '</td>' +
+            '<td>+' + Number(j.recordsInserted || 0) + ' / ~' + Number(j.recordsUpdated || 0) + ' / =' + Number(j.recordsUnchanged || 0) + '</td>' +
+            '<td>' + Number(j.recordsFailed || 0) + '</td>' +
+            '<td>' + esc(formatTs(j.startedAt)) + '</td>' +
+          '</tr>' +
+          (j.errorSummary ? '<tr><td colspan="6"><details class="zeyad-mon-details"><summary>' + (isAr ? 'تفاصيل الخطأ' : 'Error details') + '</summary><pre>' + esc(j.errorSummary) + '</pre></details></td></tr>' : '');
+        }).join('') +
+        '</tbody></table></div>'
+      : '';
+
+    var errorsHtml = errors.length
+      ? '<div class="zeyad-mon-sec-title">' + (isAr ? 'أخطاء المزامنة المسجلة' : 'Recorded Sync Errors') + '</div>' +
+        errors.slice(0, 12).map(function (er) {
+          return '<details class="zeyad-mon-details is-err"><summary>' +
+            '<span class="zeyad-mon-tag is-danger">' + esc(er.errorType || 'ERROR') + '</span> ' +
+            esc(er.externalId ? ('#' + er.externalId + ' — ') : '') +
+            '<span class="zeyad-muted">' + esc(formatTs(er.createdAt)) + '</span>' +
+          '</summary><pre>' + esc(er.errorMessage || '') + '</pre></details>';
+        }).join('')
+      : '';
+
+    var cpHtml = checkpoints.length
+      ? '<div class="zeyad-mon-sec-title">' + (isAr ? 'نقاط الاستئناف (Checkpoints)' : 'Checkpoints') + '</div>' +
+        checkpoints.map(function (cp) {
+          return '<div class="zeyad-sync-log-row">' +
+            '<strong>' + esc(cp.resource || cp.provider || '—') + '</strong>' +
+            '<span>' + (isAr ? 'آخر صفحة: ' : 'Page: ') + Number(cp.lastPage || 0) + '</span>' +
+            '<span class="zeyad-muted">' + esc(formatTs(cp.lastSyncedAt || cp.updatedAt)) + '</span>' +
+          '</div>';
+        }).join('')
+      : '';
+
     var logsHtml = logs.length
       ? logs.slice(0, 8).map(function (lg) {
           var lSt = String(lg.status || '').toLowerCase();
@@ -440,8 +494,153 @@
         '</div>' +
       '</div>' +
       (sync.lastError ? '<div class="zeyad-mon-alert-danger">' + esc(sync.lastError) + '</div>' : '') +
+      cpHtml +
+      jobsHtml +
+      errorsHtml +
+      '<div class="zeyad-mon-sec-title">' + (isAr ? 'سجل المزامنة التاريخي' : 'Historical Sync Logs') + '</div>' +
       '<div class="zeyad-sync-logs-list">' + logsHtml + '</div>'
     );
+  }
+
+  function renderDatabasePanel(dbSec, isAr) {
+    dbSec = dbSec || {};
+    var rc = dbSec.rowCounts || {};
+    var connected = Boolean(dbSec.connected);
+    var supa = dbSec.supabase || {};
+    var qErrs = Array.isArray(dbSec.queryErrors) ? dbSec.queryErrors : [];
+    var cards = [
+      { label: isAr ? 'الحجوزات' : 'Reservations', val: Number(rc.reservations || 0) },
+      { label: isAr ? 'المتابعات' : 'Follow-ups', val: Number(rc.followUps || 0) },
+      { label: isAr ? 'المشكلات' : 'Problems', val: Number(rc.problems || 0) },
+      { label: isAr ? 'المسودات' : 'Drafts', val: Number(rc.drafts || 0) },
+      { label: isAr ? 'مقالات المعرفة' : 'KB Articles', val: Number(rc.kbArticles || 0) },
+      { label: isAr ? 'الإشعارات' : 'Notifications', val: Number(rc.notifications || 0) },
+      { label: isAr ? 'مهام المزامنة' : 'Sync Jobs', val: Number(rc.syncJobs || 0) }
+    ];
+    return (
+      '<div class="zeyad-mon-sync-grid">' +
+        '<div class="zeyad-mon-sync-card">' +
+          '<span class="zeyad-mon-sync-label">' + (isAr ? 'اتصال قاعدة البيانات' : 'Database Connection') + '</span>' +
+          '<strong class="zeyad-mon-sync-val ' + (connected ? 'is-ok' : 'is-warn') + '">' + (connected ? (isAr ? 'متصل (PostgreSQL)' : 'Connected') : (isAr ? 'غير متصل' : 'Disconnected')) + '</strong>' +
+          '<small>' + (isAr ? 'زمن الاستجابة: ' : 'Latency: ') + Number(dbSec.latencyMs || 0) + 'ms · ' + esc(formatTs(dbSec.checkedAt)) + '</small>' +
+        '</div>' +
+        '<div class="zeyad-mon-sync-card">' +
+          '<span class="zeyad-mon-sync-label">Supabase</span>' +
+          '<strong class="zeyad-mon-sync-val">' + esc(supa.configured ? (isAr ? 'مضبوط' : 'Configured') : (isAr ? 'غير مكتمل' : 'Partial / PG Direct')) + '</strong>' +
+          '<small>' + esc(supa.mode || 'postgresql') + '</small>' +
+        '</div>' +
+      '</div>' +
+      '<div class="zeyad-mon-mini-grid">' +
+        cards.map(function (c) {
+          return '<div class="zeyad-mon-mini-stat"><span>' + esc(c.label) + '</span><strong>' + c.val + '</strong></div>';
+        }).join('') +
+      '</div>' +
+      (qErrs.length
+        ? '<div class="zeyad-mon-sec-title">' + (isAr ? 'أخطاء الاستعلامات المرصودة' : 'Detected Query Errors') + '</div>' +
+          qErrs.map(function (err) {
+            return '<div class="zeyad-mon-alert-danger">' + esc(err) + '</div>';
+          }).join('')
+        : '<div class="zeyad-mon-empty">' + (isAr ? 'لا توجد أخطاء استعلام في آخر فحص لقاعدة البيانات.' : 'No query errors on last database check.') + '</div>')
+    );
+  }
+
+  function renderApiPanel(apiSec, sync, isAr) {
+    apiSec = apiSec || {};
+    var info = apiStatusLabel(sync, isAr);
+    var reqs = Array.isArray(apiSec.recentRequests) ? apiSec.recentRequests : [];
+    var rowsHtml = reqs.length
+      ? '<div class="table-wrap zeyad-mon-table-wrap"><table class="data-table zeyad-mon-table"><thead><tr>' +
+          '<th>Endpoint</th><th>HTTP</th><th>ms</th><th>' + (isAr ? 'الوقت' : 'Time') + '</th><th>' + (isAr ? 'تفاصيل' : 'Detail') + '</th>' +
+        '</tr></thead><tbody>' +
+        reqs.slice(0, 15).map(function (r) {
+          var cls = r.statusCode >= 400 ? 'is-danger' : 'is-success';
+          return '<tr><td dir="ltr" style="text-align:left">' + esc(r.endpoint || '—') + '</td>' +
+            '<td><span class="zeyad-mon-tag ' + cls + '">' + Number(r.statusCode || 0) + '</span></td>' +
+            '<td>' + Number(r.durationMs || 0) + '</td>' +
+            '<td>' + esc(formatTs(r.createdAt)) + '</td>' +
+            '<td>' + esc(r.errorMessage || '—') + '</td></tr>';
+        }).join('') +
+        '</tbody></table></div>'
+      : '<div class="zeyad-mon-empty">' + (isAr ? 'لا توجد طلبات API مسجلة بعد.' : 'No API requests recorded yet.') + '</div>';
+
+    return (
+      '<div class="zeyad-mon-sync-grid">' +
+        '<div class="zeyad-mon-sync-card">' +
+          '<span class="zeyad-mon-sync-label">Rental Gate API</span>' +
+          '<strong class="zeyad-mon-sync-val ' + (info.cls === 'is-success' ? 'is-ok' : 'is-warn') + '">' + esc(info.text) + '</strong>' +
+          '<small dir="ltr">' + esc(apiSec.baseUrl || 'https://api.rentalgate.net/api') + '</small>' +
+        '</div>' +
+        '<div class="zeyad-mon-sync-card">' +
+          '<span class="zeyad-mon-sync-label">' + (isAr ? 'صلاحية التوكن' : 'Token Status') + '</span>' +
+          '<strong class="zeyad-mon-sync-val">' + (apiSec.tokenConfigured ? (apiSec.tokenExpired ? (isAr ? 'منتهي الصلاحية' : 'Expired') : (isAr ? 'مهيّأ' : 'Configured')) : (isAr ? 'مفقود' : 'Missing')) + '</strong>' +
+          '<small>' + (apiSec.tokenExpiresAt ? ((isAr ? 'ينتهي: ' : 'Expires: ') + esc(formatTs(apiSec.tokenExpiresAt))) : (isAr ? 'لا يتم عرض التوكن أبداً لأسباب أمنية' : 'Token value is never exposed')) + '</small>' +
+        '</div>' +
+        '<div class="zeyad-mon-sync-card">' +
+          '<span class="zeyad-mon-sync-label">' + (isAr ? 'أخطاء API الأخيرة' : 'Recent API Errors') + '</span>' +
+          '<strong class="zeyad-mon-sync-val">' + Number((apiSec.authErrorsCount || 0) + (apiSec.rateLimitCount || 0) + (apiSec.serverErrorsCount || 0)) + '</strong>' +
+          '<small>401/403: ' + Number(apiSec.authErrorsCount || 0) + ' · 429: ' + Number(apiSec.rateLimitCount || 0) + ' · 5xx: ' + Number(apiSec.serverErrorsCount || 0) + '</small>' +
+        '</div>' +
+      '</div>' + rowsHtml
+    );
+  }
+
+  function renderIntegrityPanel(intSec, isAr) {
+    intSec = intSec || {};
+    var dups = Array.isArray(intSec.duplicateReservations) ? intSec.duplicateReservations : [];
+    var issues = Array.isArray(intSec.openIssues) ? intSec.openIssues : [];
+    return (
+      '<div class="zeyad-mon-mini-grid">' +
+        '<div class="zeyad-mon-mini-stat"><span>' + (isAr ? 'حقول ناقصة' : 'Missing Required') + '</span><strong>' + Number(intSec.missingRequiredCount || 0) + '</strong></div>' +
+        '<div class="zeyad-mon-mini-stat"><span>' + (isAr ? 'سجلات مكررة' : 'Duplicates') + '</span><strong>' + dups.length + '</strong></div>' +
+        '<div class="zeyad-mon-mini-stat"><span>' + (isAr ? 'تواريخ غير صالحة' : 'Invalid Dates') + '</span><strong>' + Number(intSec.invalidDatesCount || 0) + '</strong></div>' +
+        '<div class="zeyad-mon-mini-stat"><span>' + (isAr ? 'غير محدثة +48س' : 'Stale 48h+') + '</span><strong>' + Number(intSec.staleCount || 0) + '</strong></div>' +
+        '<div class="zeyad-mon-mini-stat"><span>' + (isAr ? 'متابعات يتيمة' : 'Orphan Follow-ups') + '</span><strong>' + Number(intSec.orphanFollowUpsCount || 0) + '</strong></div>' +
+        '<div class="zeyad-mon-mini-stat"><span>' + (isAr ? 'مشكلات يتيمة' : 'Orphan Problems') + '</span><strong>' + Number(intSec.orphanProblemsCount || 0) + '</strong></div>' +
+      '</div>' +
+      (dups.length
+        ? '<div class="zeyad-mon-sec-title">' + (isAr ? 'أرقام الحجوزات المكررة' : 'Duplicate Booking Numbers') + '</div>' +
+          dups.map(function (d) {
+            return '<div class="zeyad-sync-log-row"><strong>#' + esc(d.reservationNumber) + '</strong><span class="zeyad-mon-tag is-danger">' + Number(d.count || 0) + 'x</span></div>';
+          }).join('')
+        : '') +
+      (issues.length
+        ? '<div class="zeyad-mon-sec-title">' + (isAr ? 'مشكلات دقة البيانات المفتوحة' : 'Open Integrity Issues') + '</div>' +
+          issues.map(function (i) {
+            return '<details class="zeyad-mon-details is-err"><summary><span class="zeyad-mon-tag is-warning">' + esc(i.issueType || 'ISSUE') + '</span> ' + esc(i.entityId || '') + ' · ' + esc(formatTs(i.createdAt)) + '</summary><pre>' + esc(i.description || '') + '</pre></details>';
+          }).join('')
+        : (!dups.length ? '<div class="zeyad-mon-empty">' + (isAr ? 'لا توجد مشكلات تكامل أو تكرار مفتوحة حالياً.' : 'No open integrity issues or duplicates.') + '</div>' : ''))
+    );
+  }
+
+  function renderActivityPanel(actSec, isAr) {
+    actSec = actSec || {};
+    var acts = Array.isArray(actSec.recentActivity) ? actSec.recentActivity : [];
+    var errs = Array.isArray(actSec.recentErrors) ? actSec.recentErrors : [];
+    var actsHtml = acts.length
+      ? '<div class="table-wrap zeyad-mon-table-wrap"><table class="data-table zeyad-mon-table"><thead><tr>' +
+          '<th>' + (isAr ? 'المستخدم' : 'User') + '</th>' +
+          '<th>' + (isAr ? 'العملية' : 'Action') + '</th>' +
+          '<th>' + (isAr ? 'الكيان' : 'Entity') + '</th>' +
+          '<th>' + (isAr ? 'التفاصيل' : 'Details') + '</th>' +
+          '<th>' + (isAr ? 'الوقت' : 'Time') + '</th>' +
+        '</tr></thead><tbody>' +
+        acts.slice(0, 20).map(function (a) {
+          return '<tr><td>' + esc(a.employeeName || '—') + '</td>' +
+            '<td><span class="zeyad-mon-tag is-info">' + esc(a.actionType || '—') + '</span></td>' +
+            '<td>' + esc(a.entityType || '—') + '</td>' +
+            '<td>' + esc(a.details || '—') + '</td>' +
+            '<td>' + esc(formatTs(a.createdAt)) + '</td></tr>';
+        }).join('') +
+        '</tbody></table></div>'
+      : '<div class="zeyad-mon-empty">' + (isAr ? 'لا توجد أنشطة حديثة مسجلة.' : 'No recent activity recorded.') + '</div>';
+
+    var errsHtml = errs.length
+      ? '<div class="zeyad-mon-sec-title">' + (isAr ? 'أخطاء النظام الأخيرة' : 'Recent System Errors') + '</div>' +
+        errs.slice(0, 10).map(function (e) {
+          return '<details class="zeyad-mon-details is-err"><summary><span class="zeyad-mon-tag is-danger">' + esc(e.context || 'SYS') + '</span> ' + esc(e.action || '') + ' · ' + esc(formatTs(e.createdAt)) + '</summary><pre>' + esc(e.message || '') + '</pre></details>';
+        }).join('')
+      : '';
+    return actsHtml + errsHtml;
   }
 
   function render(container, ctx) {
@@ -535,7 +734,11 @@
         { key: 'stale', label: isAr ? 'غير محدثة' : 'Stale', count: Number(c.staleBookings || 0) },
         { key: 'followups', label: isAr ? 'المتابعات' : 'Follow-ups', count: Number((c.overdueFollowUps || 0) + (c.dueFollowUps || 0) + (c.urgentFollowUps || 0)) },
         { key: 'problems', label: isAr ? 'المشكلات' : 'Problems', count: Number(c.openProblems || 0) },
-        { key: 'sync', label: isAr ? 'صحة المزامنة' : 'Sync Health', count: null }
+        { key: 'database', label: isAr ? 'قاعدة البيانات' : 'Database', count: null },
+        { key: 'api', label: 'API', count: null },
+        { key: 'sync', label: isAr ? 'المزامنة' : 'Sync Health', count: Number(c.openSyncErrors || 0) || null },
+        { key: 'integrity', label: isAr ? 'دقة البيانات' : 'Data Integrity', count: Number(c.integrityIssues || 0) || null },
+        { key: 'activity', label: isAr ? 'النشاط' : 'Activity', count: null }
       ];
       return tabs.map(function (t) {
         return (
@@ -551,6 +754,7 @@
       var d = latestData || {};
       var lists = d.lists || {};
       var sync = d.sync || {};
+      var sections = d.sections || {};
       if (isLoading) {
         return '<div class="zeyad-mon-loading">' + (isAr ? 'جاري تحميل بيانات المراقبة المباشرة...' : 'Loading live monitoring snapshot...') + '</div>';
       }
@@ -596,7 +800,19 @@
       if (currentTab === 'problems') {
         return renderProblemsTable(lists.openProblems, isAr);
       }
-      return renderSyncPanel(sync, isAr);
+      if (currentTab === 'database') {
+        return renderDatabasePanel(sections.database, isAr);
+      }
+      if (currentTab === 'api') {
+        return renderApiPanel(sections.api, sync, isAr);
+      }
+      if (currentTab === 'integrity') {
+        return renderIntegrityPanel(sections.integrity, isAr);
+      }
+      if (currentTab === 'activity') {
+        return renderActivityPanel(sections.activity, isAr);
+      }
+      return renderSyncPanel(sync, sections.sync, isAr);
     }
 
     function mountShell() {

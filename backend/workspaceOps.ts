@@ -3,8 +3,9 @@ import type { AuthSession } from './auth.js';
 import { crmCore } from './auth.js';
 import type { DbExecutor } from './db.js';
 import { isLegacyGasMirrorEnabled } from './gasGuard.js';
-import { resolveServerConfig } from './serverConfig.js';
+import { inspectJwtExpiryInfo, resolveServerConfig } from './serverConfig.js';
 import { getSupabaseStatusDiagnostics } from './supabaseClient.js';
+import { validateRgToken } from './rgApiClient.js';
 
 function str(v: unknown): string {
   return String(v ?? '').trim();
@@ -72,12 +73,32 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
     recordErr('db_ping', err);
   }
 
-  const [resRes, extRes, fuRes, prbRes, workerRes, syncLogRes, myDayRes, notifRes, serverCfg] = await Promise.all([
+  const [
+    resRes,
+    extRes,
+    fuRes,
+    prbRes,
+    workerRes,
+    syncLogRes,
+    myDayRes,
+    notifRes,
+    serverCfg,
+    tableCountsRes,
+    syncJobsRes,
+    syncCheckpointsRes,
+    syncErrorsRes,
+    apiLogsRes,
+    dupCheckRes,
+    orphanCheckRes,
+    integrityIssuesRes,
+    activityRes,
+    errorLogsRes
+  ] = await Promise.all([
     executor.query<any>(
-      `SELECT r.id, r.reservation_number, r.customer_name, r.customer_phone, r.company_name, r.branch_name,
+      `SELECT r.id, r.reservation_number, r.source_reservation_id, r.external_id, r.customer_name, r.customer_phone, r.company_name, r.branch_name,
               r.car_name, r.start_date, r.start_time, r.end_date, r.end_time, r.extended_until_date,
               r.extended_until_time, r.internal_status, r.original_status_ar, r.original_status_code,
-              r.updated_at, r.has_problem, r.created_workflow_state
+              r.updated_at, r.has_problem, r.created_workflow_state, r.last_sync_at
        FROM reservations r
        ${scopeSql}
        ORDER BY COALESCE(NULLIF(r.extended_until_date, ''), r.end_date) ASC NULLS LAST, r.updated_at DESC
@@ -103,7 +124,7 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
       `SELECT id, status, imported_count, updated_count, failed_count, pages_fetched, error_message, started_at, finished_at
        FROM sync_log
        ORDER BY started_at DESC
-       LIMIT 10`
+       LIMIT 20`
     ).catch((err) => { recordErr('sync_log', err); return { rows: [] }; }),
     executor.query<any>(
       `SELECT id, title, priority, status, linked_reservation_number
@@ -122,7 +143,75 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
        LIMIT 8`,
       [session.user.id, session.user.role]
     ).catch(() => ({ rows: [] })),
-    resolveServerConfig(executor).catch(() => ({ rgToken: '' } as any))
+    resolveServerConfig(executor).catch(() => ({ rgToken: '', rgApiBaseUrl: '' } as any)),
+    executor.query<any>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM reservations WHERE deleted_at IS NULL) AS reservations_count,
+         (SELECT COUNT(*)::int FROM follow_ups) AS follow_ups_count,
+         (SELECT COUNT(*)::int FROM problems WHERE deleted_at IS NULL) AS problems_count,
+         (SELECT COUNT(*)::int FROM workspace_drafts) AS drafts_count,
+         (SELECT COUNT(*)::int FROM notifications WHERE deleted_at IS NULL) AS notifications_count,
+         (SELECT COUNT(*)::int FROM kb_articles WHERE is_archived = FALSE) AS kb_articles_count,
+         (SELECT COUNT(*)::int FROM sync_jobs) AS sync_jobs_count`
+    ).catch((err) => { recordErr('table_counts', err); return { rows: [] }; }),
+    executor.query<any>(
+      `SELECT id, provider, job_type, status, triggered_by, started_at, completed_at, duration_ms,
+              records_received, records_inserted, records_updated, records_unchanged, records_failed, error_summary
+         FROM sync_jobs
+        ORDER BY started_at DESC
+        LIMIT 20`
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT provider, resource, cursor_value, last_page, last_synced_at, updated_at
+         FROM sync_checkpoints
+        ORDER BY updated_at DESC
+        LIMIT 10`
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT id, job_id, provider, external_id, error_type, error_message, retry_count, status, created_at
+         FROM sync_errors
+        ORDER BY created_at DESC
+        LIMIT 25`
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT id, endpoint, status_code, duration_ms, error_message, created_at
+         FROM api_request_logs
+        ORDER BY created_at DESC
+        LIMIT 30`
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT reservation_number, COUNT(*)::int AS cnt
+         FROM reservations
+        WHERE deleted_at IS NULL AND COALESCE(reservation_number, '') <> ''
+        GROUP BY reservation_number
+       HAVING COUNT(*) > 1
+        ORDER BY cnt DESC
+        LIMIT 20`
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM follow_ups f WHERE f.reservation_id IS NOT NULL AND f.reservation_id <> '' AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.id = f.reservation_id)) AS orphan_follow_ups,
+         (SELECT COUNT(*)::int FROM problems p WHERE p.deleted_at IS NULL AND p.reservation_id IS NOT NULL AND p.reservation_id <> '' AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.id = p.reservation_id)) AS orphan_problems`
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT id, issue_type, severity, entity_type, entity_id, description, status, created_at
+         FROM data_integrity_issues
+        WHERE COALESCE(status, 'open') IN ('open', 'retrying')
+        ORDER BY created_at DESC
+        LIMIT 25`
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT id, employee_name, action_type, entity_type, entity_id, details, created_at
+         FROM activity_log
+        ORDER BY created_at DESC
+        LIMIT 30`
+    ).catch(() => ({ rows: [] })),
+    executor.query<any>(
+      `SELECT id, context, action, message, created_at
+         FROM error_logs
+        ORDER BY created_at DESC
+        LIMIT 20`
+    ).catch(() => ({ rows: [] }))
   ]);
 
   const extByResId: Record<string, any[]> = {};
@@ -142,6 +231,7 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
   }
 
   let totalActive = 0;
+  let invalidDatesCount = 0;
   const expiringToday: any[] = [];
   const expiring24h: any[] = [];
   const expiring48h: any[] = [];
@@ -153,6 +243,12 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
   const needsInterventionMap = new Map<string, any>();
 
   for (const row of resRes.rows || []) {
+    const rawStart = str(row.start_date);
+    const rawEnd = str(row.extended_until_date || row.end_date);
+    if ((rawStart && !/^\d{4}-\d{2}-\d{2}/.test(rawStart)) || (rawEnd && !/^\d{4}-\d{2}-\d{2}/.test(rawEnd))) {
+      invalidDatesCount += 1;
+    }
+
     const item: any = {
       id: str(row.id),
       reservationNumber: str(row.reservation_number),
@@ -161,9 +257,9 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
       companyName: str(row.company_name),
       branchName: str(row.branch_name),
       carName: str(row.car_name),
-      startDate: str(row.start_date).slice(0, 10),
+      startDate: rawStart.slice(0, 10),
       startTime: str(row.start_time),
-      endDate: str(row.extended_until_date || row.end_date).slice(0, 10),
+      endDate: rawEnd.slice(0, 10),
       endTime: str(row.extended_until_time || row.end_time),
       internalStatus: str(row.internal_status),
       originalStatusAr: str(row.original_status_ar),
@@ -295,17 +391,111 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
   const needsIntervention = Array.from(needsInterventionMap.values());
   overdueReturn.sort((a, b) => (b.overdueMinutes || 0) - (a.overdueMinutes || 0));
 
-  const rgTokenPresent = Boolean(str(serverCfg?.rgToken));
+  const rawRgToken = str(serverCfg?.rgToken);
+  const rgTokenPresent = Boolean(rawRgToken);
+  const tokenValidation = rawRgToken ? validateRgToken(rawRgToken) : null;
+  const jwtInfo = rawRgToken ? inspectJwtExpiryInfo(rawRgToken) : { isJwt: false, expired: false, expiresAt: null };
   const lastSuccessAt = isoVal(worker.last_success_at || worker.last_sync_finished_at || worker.last_run_at);
   const nextRunAt = isoVal(worker.next_run_at);
   const workerErr = str(worker.last_error);
   const apiStatus = !rgTokenPresent
     ? 'missing_token'
-    : /401|unauth|expired/i.test(workerErr)
-      ? 'auth_error'
-      : Number(worker.consecutive_errors || 0) > 0
-        ? 'degraded'
-        : 'configured';
+    : jwtInfo.expired
+      ? 'token_expired'
+      : tokenValidation && !tokenValidation.valid
+        ? 'invalid_token'
+        : /401|unauth|expired/i.test(workerErr)
+          ? 'auth_error'
+          : Number(worker.consecutive_errors || 0) > 0
+            ? 'degraded'
+            : 'configured';
+
+  const tableCountsRow = tableCountsRes.rows?.[0] || {};
+  const orphanRow = orphanCheckRes.rows?.[0] || {};
+  const apiLogs = (apiLogsRes.rows || []).map((a: any) => ({
+    id: str(a.id),
+    endpoint: str(a.endpoint),
+    statusCode: Number(a.status_code || 0),
+    durationMs: Number(a.duration_ms || 0),
+    errorMessage: str(a.error_message),
+    createdAt: isoVal(a.created_at)
+  }));
+  const apiErrors401 = apiLogs.filter((a) => a.statusCode === 401 || a.statusCode === 403).length;
+  const apiErrors429 = apiLogs.filter((a) => a.statusCode === 429).length;
+  const apiErrors5xx = apiLogs.filter((a) => a.statusCode >= 500).length;
+  const apiAvgLatency = apiLogs.length
+    ? Math.round(apiLogs.reduce((acc, a) => acc + a.durationMs, 0) / apiLogs.length)
+    : Number(worker.api_response_ms || 0);
+
+  const supabaseDiag = (() => {
+    try {
+      return getSupabaseStatusDiagnostics();
+    } catch {
+      return { configured: false, mode: 'unknown' };
+    }
+  })();
+
+  const syncJobs = (syncJobsRes.rows || []).map((j: any) => ({
+    id: str(j.id),
+    provider: str(j.provider),
+    jobType: str(j.job_type),
+    status: str(j.status),
+    triggeredBy: str(j.triggered_by),
+    startedAt: isoVal(j.started_at),
+    completedAt: isoVal(j.completed_at),
+    durationMs: Number(j.duration_ms || 0),
+    recordsReceived: Number(j.records_received || 0),
+    recordsInserted: Number(j.records_inserted || 0),
+    recordsUpdated: Number(j.records_updated || 0),
+    recordsUnchanged: Number(j.records_unchanged || 0),
+    recordsFailed: Number(j.records_failed || 0),
+    errorSummary: str(j.error_summary)
+  }));
+
+  const syncErrors = (syncErrorsRes.rows || []).map((e: any) => ({
+    id: str(e.id),
+    jobId: str(e.job_id),
+    externalId: str(e.external_id),
+    errorType: str(e.error_type),
+    errorMessage: str(e.error_message),
+    retryCount: Number(e.retry_count || 0),
+    status: str(e.status),
+    createdAt: isoVal(e.created_at)
+  }));
+
+  const duplicateReservations = (dupCheckRes.rows || []).map((d: any) => ({
+    reservationNumber: str(d.reservation_number),
+    count: Number(d.cnt || 0)
+  }));
+
+  const integrityIssues = (integrityIssuesRes.rows || []).map((i: any) => ({
+    id: str(i.id),
+    issueType: str(i.issue_type),
+    severity: str(i.severity),
+    entityType: str(i.entity_type),
+    entityId: str(i.entity_id),
+    description: str(i.description),
+    status: str(i.status),
+    createdAt: isoVal(i.created_at)
+  }));
+
+  const recentActivity = (activityRes.rows || []).map((a: any) => ({
+    id: str(a.id),
+    employeeName: str(a.employee_name),
+    actionType: str(a.action_type),
+    entityType: str(a.entity_type),
+    entityId: str(a.entity_id),
+    details: str(a.details),
+    createdAt: isoVal(a.created_at)
+  }));
+
+  const recentErrors = (errorLogsRes.rows || []).map((e: any) => ({
+    id: str(e.id),
+    context: str(e.context),
+    action: str(e.action),
+    message: str(e.message),
+    createdAt: isoVal(e.created_at)
+  }));
 
   return {
     serverTime: new Date(nowMs).toISOString(),
@@ -329,7 +519,10 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
       waitingReplyFollowUps: waitingReplyFollowUps.length,
       openProblems: openProblems.length,
       unreadNotifications: (notifRes.rows || []).length,
-      openTasks: (myDayRes.rows || []).length
+      openTasks: (myDayRes.rows || []).length,
+      openSyncErrors: syncErrors.filter((e) => e.status === 'open' || e.status === 'retrying').length,
+      duplicateGroups: duplicateReservations.length,
+      integrityIssues: integrityIssues.length + duplicateReservations.length + invalidDatesCount + Number(orphanRow.orphan_follow_ups || 0) + Number(orphanRow.orphan_problems || 0)
     },
     lists: {
       overdueReturn: overdueReturn.slice(0, 60),
@@ -372,12 +565,77 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
       nextRunAt,
       lastError: workerErr,
       consecutiveErrors: Number(worker.consecutive_errors || 0),
-      apiResponseMs: Number(worker.api_response_ms || 0),
+      apiResponseMs: Number(worker.api_response_ms || apiAvgLatency || 0),
       dbProcessingMs: Number(worker.db_processing_ms || 0),
       lastImportedCount: Number(worker.last_imported_count ?? recentLogs[0]?.importedCount ?? 0),
       lastUpdatedCount: Number(worker.last_updated_count ?? recentLogs[0]?.updatedCount ?? 0),
       lastFailedCount: Number(recentLogs[0]?.failedCount || 0),
       recentLogs
+    },
+    sections: {
+      database: {
+        connected: dbHealthy,
+        latencyMs: dbLatencyMs,
+        checkedAt: new Date(nowMs).toISOString(),
+        supabase: supabaseDiag,
+        rowCounts: {
+          reservations: Number(tableCountsRow.reservations_count || 0),
+          followUps: Number(tableCountsRow.follow_ups_count || 0),
+          problems: Number(tableCountsRow.problems_count || 0),
+          drafts: Number(tableCountsRow.drafts_count || 0),
+          notifications: Number(tableCountsRow.notifications_count || 0),
+          kbArticles: Number(tableCountsRow.kb_articles_count || 0),
+          syncJobs: Number(tableCountsRow.sync_jobs_count || 0)
+        },
+        queryErrors
+      },
+      api: {
+        baseUrl: str(serverCfg?.rgApiBaseUrl || 'https://api.rentalgate.net/api'),
+        status: apiStatus,
+        tokenConfigured: rgTokenPresent,
+        tokenValidFormat: Boolean(tokenValidation?.valid),
+        tokenIsJwt: Boolean(jwtInfo.isJwt),
+        tokenExpired: Boolean(jwtInfo.expired),
+        tokenExpiresAt: jwtInfo.expiresAt || null,
+        avgLatencyMs: apiAvgLatency,
+        lastHttpStatus: apiLogs[0]?.statusCode || 0,
+        authErrorsCount: apiErrors401,
+        rateLimitCount: apiErrors429,
+        serverErrorsCount: apiErrors5xx,
+        recentRequests: apiLogs
+      },
+      sync: {
+        workerStatus: str(worker.canonical_status || worker.status || 'stopped'),
+        isSyncing: Boolean(worker.is_syncing),
+        lastSyncAt: lastSuccessAt,
+        nextRunAt,
+        consecutiveErrors: Number(worker.consecutive_errors || 0),
+        lastError: workerErr,
+        checkpoints: (syncCheckpointsRes.rows || []).map((c: any) => ({
+          provider: str(c.provider),
+          resource: str(c.resource),
+          cursorValue: str(c.cursor_value),
+          lastPage: Number(c.last_page || 0),
+          lastSyncedAt: isoVal(c.last_synced_at),
+          updatedAt: isoVal(c.updated_at)
+        })),
+        jobs: syncJobs,
+        errors: syncErrors,
+        legacyLogs: recentLogs
+      },
+      integrity: {
+        missingRequiredCount: missingData.length,
+        staleCount: staleBookings.length,
+        invalidDatesCount,
+        orphanFollowUpsCount: Number(orphanRow.orphan_follow_ups || 0),
+        orphanProblemsCount: Number(orphanRow.orphan_problems || 0),
+        duplicateReservations,
+        openIssues: integrityIssues
+      },
+      activity: {
+        recentActivity,
+        recentErrors
+      }
     }
   };
 }
