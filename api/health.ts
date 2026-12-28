@@ -1,4 +1,4 @@
-import { checkDatabaseHealth, createPgExecutor, getDatabaseProviderInfo, isDatabaseConfigured } from '../backend/db.js';
+import { checkDatabaseHealth, createPgExecutor, getDatabaseProviderInfo, getPoolMetrics, isDatabaseConfigured } from '../backend/db.js';
 import { isLegacyGasMirrorEnabled } from '../backend/gasGuard.js';
 import { readPublicHealthAutoBind } from '../backend/serverConfig.js';
 import { getSupabaseStatusDiagnostics } from '../backend/supabaseClient.js';
@@ -59,6 +59,7 @@ export default async function handler(_req: any, res: any) {
     }
 
     const providerInfo = getDatabaseProviderInfo();
+    const poolMetrics = getPoolMetrics();
 
     res.status(200).json({
       ok: true,
@@ -70,6 +71,16 @@ export default async function handler(_req: any, res: any) {
       provider: providerInfo.provider,
       providerLabel: providerInfo.label,
       ...health,
+      pool: {
+        maxPoolSize: poolMetrics.maxPoolSize,
+        totalCount: poolMetrics.totalCount,
+        idleCount: poolMetrics.idleCount,
+        waitingCount: poolMetrics.waitingCount,
+        connectionTimeoutMs: poolMetrics.connectionTimeoutMs,
+        queryTimeoutMs: poolMetrics.queryTimeoutMs,
+        poolExhausted: poolMetrics.poolExhausted,
+        timeoutCount: poolMetrics.timeoutCount
+      },
       mode,
       backendApiUrl,
       gasWebAppUrl: (isLegacyGasMirrorEnabled() || mode === 'gas') ? autoBind.gasWebAppUrl : '',

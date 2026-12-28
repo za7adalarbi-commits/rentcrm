@@ -91,8 +91,8 @@ test('aiAssistant resolves NVIDIA Nemotron config cleanly and flags AI_STREAN ty
     AI_STREAN: 'true'
   });
   assert.equal(missing.configured, false);
-  assert.equal(missing.provider, 'nvidia');
-  assert.ok(missing.missingReason.includes('AI_API_KEY'));
+  assert.equal(missing.provider, 'none');
+  assert.ok(missing.missingReason.includes('AI_KEY'));
   assert.ok(missing.warnings.some((w) => w.includes('AI_STREAN')));
 
   const valid = resolveAiConfig({

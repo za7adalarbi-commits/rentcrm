@@ -246,7 +246,7 @@ export async function validateLiveDatabaseColumns(
 
 export const CRITICAL_SCHEMA_CONTRACTS: Record<string, string[]> = {
   reservations: [
-    'id', 'reservation_number', 'source_reservation_id', 'customer_name', 'customer_phone',
+    'id', 'reservation_number', 'source_reservation_id', 'external_id', 'customer_name', 'customer_phone',
     'company_name', 'branch_name', 'deliver_branch_name', 'car_name', 'plate_number',
     'start_date', 'start_time', 'end_date', 'end_time', 'extended_until_date',
     'extended_until_time', 'internal_status', 'original_status_ar', 'original_status_code',

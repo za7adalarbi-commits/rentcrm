@@ -130,11 +130,11 @@ test('ZEYAD OPS: AI Assistant status, action proposal detection, honest unconfig
   try {
     const status = getAiStatus();
     assert.equal(status.configured, false);
-    assert.equal(status.model, 'nvidia/nemotron-3-ultra-550b-a55b');
+    assert.equal(status.model, '');
 
     const fakeExec: any = {
       async query(sql: string) {
-        if (sql.includes('SELECT id, reservation_number, customer_name FROM reservations')) {
+        if (sql.includes('FROM reservations')) {
           return {
             rows: [{
               id: 'RES_100',

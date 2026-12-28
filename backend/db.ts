@@ -496,15 +496,9 @@ function selectPreferredPostgresUrl(candidates: Array<string | undefined>): stri
 }
 
 export function getDatabaseUrl(): string {
-  // Primary DATABASE_URL / SUPABASE_DATABASE_URL never falls back to NEON_DATABASE_URL if Supabase or primary URL is set.
-  const primary = selectPreferredPostgresUrl([
-    process.env.DATABASE_URL,
-    process.env.SUPABASE_DATABASE_URL,
-    process.env.POSTGRES_PRISMA_URL,
-    process.env.POSTGRES_URL
-  ]);
-  if (primary) return primary;
+  // Primary Neon PostgreSQL URL ONLY — NEVER silently fall back to Supabase.
   return selectPreferredPostgresUrl([
+    process.env.DATABASE_URL,
     process.env.NEON_DATABASE_URL,
     FIXED_SERVER_CONFIG.databaseUrl
   ]);
@@ -640,12 +634,12 @@ export function buildPgPoolConfig(
   const envMax = parsePositiveIntEnv('PG_POOL_MAX');
   const max =
     opts.maxPoolSize ??
-    Math.max(1, Math.min(25, envMax ?? 3));
+    Math.max(1, Math.min(25, envMax ?? 4));
   const idleTimeoutMillis =
-    opts.idleTimeoutMillis ?? (parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? 10000);
+    opts.idleTimeoutMillis ?? (parsePositiveIntEnv('PG_IDLE_TIMEOUT_MS') ?? 15000);
   const connectionTimeoutMillis =
-    opts.connectionTimeoutMillis ?? (parsePositiveIntEnv('PG_CONN_TIMEOUT_MS') ?? 10000);
-  // Use client-side query_timeout (never startup parameter statement_timeout) for pooler compatibility (Supabase PgBouncer, Neon, Layerbase)
+    opts.connectionTimeoutMillis ?? (parsePositiveIntEnv('PG_CONN_TIMEOUT_MS') ?? 15000);
+  // Use client-side query_timeout (never startup parameter statement_timeout) for Neon serverless & pooler compatibility
   const query_timeout =
     opts.queryTimeoutMs ??
     (parsePositiveIntEnv('PG_QUERY_TIMEOUT_MS', 'PG_STATEMENT_TIMEOUT_MS') ?? 30000);
@@ -1736,6 +1730,9 @@ const INCREMENTAL_EXISTING_DB_MIGRATIONS: string[] = [
   `ALTER TABLE data_integrity_runs ADD COLUMN IF NOT EXISTS run_mode TEXT NOT NULL DEFAULT 'manual';`,
   `ALTER TABLE data_integrity_actions ADD COLUMN IF NOT EXISTS rollback_supported BOOLEAN NOT NULL DEFAULT FALSE;`,
   `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS customer_id TEXT NOT NULL DEFAULT '';`,
+  `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS external_id TEXT DEFAULT NULL;`,
+  `UPDATE reservations SET external_id = NULLIF(BTRIM(source_reservation_id), '') WHERE (external_id IS NULL OR BTRIM(external_id) = '') AND COALESCE(BTRIM(source_reservation_id), '') <> '';`,
+  `CREATE INDEX IF NOT EXISTS idx_reservations_external_id_lookup ON reservations (external_id) WHERE deleted_at IS NULL AND external_id IS NOT NULL;`,
   `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ DEFAULT NULL;`,
   `ALTER TABLE reservations ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;`,
   `ALTER TABLE employees ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ DEFAULT NULL;`,
@@ -4069,11 +4066,25 @@ export async function checkDatabaseHealth(): Promise<{
   databaseConfigured: boolean;
   connected: boolean;
   transport: DatabaseTransportMode;
+  provider?: string;
+  providerLabel?: string;
+  latencyMs?: number;
+  legacySupabaseUrlWarning?: boolean;
   error?: string;
 }> {
   const transport = getDatabaseTransportMode();
+  const providerInfo = getDatabaseProviderInfo();
+  const legacySupabaseUrlWarning = isSupabaseHostUrl(getDatabaseUrl());
   if (transport === 'none') {
-    return { databaseConfigured: false, connected: false, transport };
+    return {
+      databaseConfigured: false,
+      connected: false,
+      transport,
+      provider: providerInfo.provider,
+      providerLabel: providerInfo.label,
+      legacySupabaseUrlWarning: false,
+      error: 'DATABASE_UNCONFIGURED: متغير DATABASE_URL الخاص بـ Neon PostgreSQL غير مضبوط.'
+    };
   }
   if (transport === 'gateway') {
     const gwHealth = await checkGatewayHealth();
@@ -4081,18 +4092,33 @@ export async function checkDatabaseHealth(): Promise<{
       databaseConfigured: gwHealth.databaseConfigured,
       connected: gwHealth.connected,
       transport,
+      provider: providerInfo.provider,
+      providerLabel: providerInfo.label,
       error: gwHealth.error
     };
   }
+  const startedMs = Date.now();
   try {
     const exec = createPgExecutor();
     await exec.query('SELECT 1 AS ok');
-    return { databaseConfigured: true, connected: true, transport };
+    return {
+      databaseConfigured: true,
+      connected: true,
+      transport,
+      provider: providerInfo.provider,
+      providerLabel: providerInfo.label,
+      latencyMs: Math.max(1, Date.now() - startedMs),
+      legacySupabaseUrlWarning
+    };
   } catch (err: any) {
     return {
       databaseConfigured: true,
       connected: false,
       transport,
+      provider: providerInfo.provider,
+      providerLabel: providerInfo.label,
+      latencyMs: Math.max(1, Date.now() - startedMs),
+      legacySupabaseUrlWarning,
       error: String(err?.message || 'CONNECTION_FAILED').slice(0, 200)
     };
   }

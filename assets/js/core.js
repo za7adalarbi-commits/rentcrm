@@ -10059,6 +10059,8 @@
     unifiedKbSearch: true,
     getAiStatus: true,
     testAiConnection: true,
+    listAiModels: true,
+    setAiModel: true,
     getAiConversations: true,
     getAiConversationMessages: true
   };

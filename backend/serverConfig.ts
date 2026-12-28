@@ -17,11 +17,8 @@ function resolveEffectivePostgresOrAppMode(
 ): FixedConnectionMode {
   if (dbMode === 'sandbox' || dbMode === 'gas') return dbMode;
   if (isDatabaseConfigured()) {
-    const isSupa = isSupabaseHostUrl(getDatabaseUrl());
-    if (isSupa && envMode !== 'gas' && envMode !== 'sandbox') {
-      return 'supabase';
-    }
-    return dbMode || envMode || fixedMode || (isSupa ? 'supabase' : 'neon');
+    if (envMode === 'gas' || envMode === 'sandbox') return envMode;
+    return dbMode || envMode || fixedMode || 'neon';
   }
   return dbMode || envMode || fixedMode || fallbackIfUnconfigured;
 }

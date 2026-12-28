@@ -71,8 +71,13 @@
       search: '',
       sending: false,
       testing: false,
+      loadingModels: false,
+      selectingModel: '',
       testNotice: '',
       testOk: false,
+      availableModels: [],
+      verifiedModels: [],
+      unavailableModels: [],
       error: '',
       configured: aiStatusCache ? Boolean(aiStatusCache.configured) : true,
       providerLabel: (aiStatusCache && aiStatusCache.providerLabel) || '',
@@ -143,8 +148,8 @@
 
       var statusBanner = !state.configured
         ? '<div class="zeyad-ai-notice-warn">' + esc(state.missingReason || (isAr
-            ? 'المساعد الذكي غير مفعّل بعد على الخادم. يرجى إضافة AI_API_KEY في متغيرات البيئة على الخادم لتفعيل الردود المباشرة.'
-            : 'AI Assistant is not active yet. Please configure AI_API_KEY in server environment variables.')) + '</div>'
+            ? 'المساعد الذكي غير مفعّل بعد على الخادم. يرجى إضافة AI_KEY و AI_MODEL في متغيرات البيئة على الخادم.'
+            : 'AI Assistant is not active yet. Please configure AI_KEY and AI_MODEL in server environment variables.')) + '</div>'
         : '';
 
       var warnBanner = (state.warnings && state.warnings.length)
@@ -154,6 +159,36 @@
       var testBanner = state.testNotice
         ? '<div class="' + (state.testOk ? 'zeyad-ai-notice-ok' : 'zeyad-ai-notice-err') + '">' + esc(state.testNotice) + '</div>'
         : '';
+
+      var verifiedList = Array.isArray(state.verifiedModels) ? state.verifiedModels : [];
+      var unavailList = Array.isArray(state.unavailableModels) ? state.unavailableModels : [];
+      var modelsBanner = '';
+      if (verifiedList.length > 0) {
+        modelsBanner = (
+          '<div class="zeyad-ai-notice-ok" style="display:flex;flex-direction:column;gap:8px">' +
+            '<strong>' + (isAr ? 'النماذج التي تم اختبارها وتعمل فعلياً لحسابك (اضغط لاختيار وتفعيل النموذج):' : 'Verified working NVIDIA models (click to activate):') + '</strong>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:6px" dir="ltr">' +
+              verifiedList.map(function (m) {
+                var mid = typeof m === 'string' ? m : (m.id || '');
+                var lat = (m && typeof m.latencyMs === 'number') ? (' · ' + m.latencyMs + 'ms') : '';
+                var isActive = mid === state.model;
+                var isBusy = state.selectingModel === mid;
+                return '<button type="button" class="btn btn-sm ' + (isActive ? 'btn-primary' : '') + '" data-ai-pick-model="' + esc(mid) + '"' + (isBusy ? ' disabled' : '') + '>' +
+                  (isBusy ? '...' : (isActive ? '✓ ' : '')) + esc(mid) + esc(lat) +
+                '</button>';
+              }).join('') +
+            '</div>' +
+            (unavailList.length ? '<small style="opacity:0.8">' + (isAr ? 'غير متاحة (404): ' : 'Unavailable (404): ') + esc(unavailList.join(' · ')) + '</small>' : '') +
+          '</div>'
+        );
+      } else if (state.availableModels && state.availableModels.length) {
+        modelsBanner = '<div class="zeyad-ai-notice-warn" dir="ltr" style="text-align:left"><strong>' + (isAr ? 'النماذج المرشحة (اضغط لتجربة التفعيل):' : 'Candidate NVIDIA models (click to test & activate):') + '</strong><br>' +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">' +
+          state.availableModels.slice(0, 12).map(function (m) {
+            return '<button type="button" class="btn btn-sm" data-ai-pick-model="' + esc(m) + '">' + esc(m) + '</button>';
+          }).join('') +
+          '</div></div>';
+      }
 
       var errorBanner = state.error
         ? '<div class="zeyad-ai-notice-err">' + esc(state.error) + '</div>'
@@ -178,7 +213,8 @@
                 '<h2>' + (isAr ? 'المساعد الشخصي الذكي' : 'AI Personal Assistant') + providerBadge + '</h2>' +
                 '<span class="zeyad-ai-sub">' + (isAr ? 'تحليل حي مرتبط ببيانات العمليات الفعلية' : 'Grounded on live operational data') + '</span>' +
               '</div>' +
-              '<div style="display:flex;align-items:center;gap:6px">' +
+              '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+                '<button type="button" class="btn btn-sm" id="zeyad-ai-models-btn"' + (state.loadingModels ? ' disabled' : '') + '>' + (state.loadingModels ? (isAr ? 'جاري الجلب...' : 'Loading...') : (isAr ? 'عرض النماذج المتاحة' : 'List Models')) + '</button>' +
                 '<button type="button" class="btn btn-sm" id="zeyad-ai-test-btn"' + (state.testing ? ' disabled' : '') + '>' + (state.testing ? (isAr ? 'جاري الفحص...' : 'Testing...') : (isAr ? 'اختبار الاتصال' : 'Test Connection')) + '</button>' +
                 (isCompact ? '<button type="button" class="btn btn-sm zeyad-ai-close-drawer" id="zeyad-ai-close-drawer">×</button>' : '') +
               '</div>' +
@@ -186,6 +222,7 @@
             statusBanner +
             warnBanner +
             testBanner +
+            modelsBanner +
             errorBanner +
             '<div class="zeyad-ai-messages" id="zeyad-ai-messages">' + msgsHtml + '</div>' +
             '<form class="zeyad-ai-composer" id="zeyad-ai-form">' +
@@ -373,6 +410,72 @@
         });
       });
 
+      container.querySelectorAll('[data-ai-pick-model]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var chosen = btn.getAttribute('data-ai-pick-model') || '';
+          if (!chosen) return;
+          state.selectingModel = chosen;
+          state.testNotice = '';
+          rerender();
+          invokeApi(api, 'setAiModel', { model: chosen, _bypassCache: true }).then(function (resp) {
+            state.selectingModel = '';
+            var res = (resp && resp.data) ? resp.data : resp;
+            if (res && res.ok) {
+              state.testOk = true;
+              state.configured = true;
+              state.model = res.model || chosen;
+              state.providerLabel = res.providerLabel || state.providerLabel;
+              state.error = '';
+              state.testNotice = res.message || ((isAr ? 'تم تفعيل النموذج بنجاح: ' : 'Activated model: ') + chosen);
+            } else {
+              state.testOk = false;
+              state.testNotice = String((res && res.error) || (resp && resp.error) || (isAr ? 'النموذج غير متاح.' : 'Model unavailable.'));
+            }
+            if (container.isConnected) rerender();
+          }).catch(function (err) {
+            state.selectingModel = '';
+            state.testOk = false;
+            state.testNotice = String((err && err.message) || (isAr ? 'تعذر تفعيل النموذج.' : 'Failed to activate model.'));
+            if (container.isConnected) rerender();
+          });
+        });
+      });
+
+      var modelsBtn = container.querySelector('#zeyad-ai-models-btn');
+      if (modelsBtn) {
+        modelsBtn.addEventListener('click', function () {
+          state.loadingModels = true;
+          state.testNotice = '';
+          rerender();
+          invokeApi(api, 'listAiModels', { probe: true, _bypassCache: true }).then(function (resp) {
+            state.loadingModels = false;
+            var res = (resp && resp.data) ? resp.data : resp;
+            if (res && res.ok) {
+              state.verifiedModels = Array.isArray(res.verifiedModels) ? res.verifiedModels : [];
+              state.unavailableModels = Array.isArray(res.unavailableModels) ? res.unavailableModels : [];
+              state.availableModels = Array.isArray(res.recommendedChatModels) && res.recommendedChatModels.length
+                ? res.recommendedChatModels
+                : (Array.isArray(res.models) ? res.models.slice(0, 12).map(function (m) { return m.id; }) : []);
+              state.testOk = state.verifiedModels.length > 0;
+              state.testNotice = state.verifiedModels.length > 0
+                ? ((isAr ? 'تم التحقق فعلياً من النماذج العاملة: ' : 'Verified working models: ') + state.verifiedModels.length)
+                : ((isAr ? 'تم جلب قائمة الكتالوج: ' : 'Catalog models loaded: ') + Number(res.totalCount || state.availableModels.length) + (isAr ? ' (لم يُعثر على نموذج دالة نشط).' : ' (no active chat endpoint responded 200).'));
+            } else {
+              state.testOk = false;
+              state.verifiedModels = [];
+              state.availableModels = [];
+              state.testNotice = String((res && res.error) || (resp && resp.error) || (isAr ? 'تعذر جلب قائمة النماذج.' : 'Failed to load models.'));
+            }
+            if (container.isConnected) rerender();
+          }).catch(function (err) {
+            state.loadingModels = false;
+            state.testOk = false;
+            state.testNotice = String((err && err.message) || (isAr ? 'تعذر الاتصال بنقطة جلب النماذج.' : 'Model discovery call failed.'));
+            if (container.isConnected) rerender();
+          });
+        });
+      }
+
       var testBtn = container.querySelector('#zeyad-ai-test-btn');
       if (testBtn) {
         testBtn.addEventListener('click', function () {
@@ -388,11 +491,20 @@
             } else if (res && res.ok) {
               state.testOk = true;
               state.configured = true;
+              state.error = '';
+              state.verifiedModels = Array.isArray(res.verifiedModels) ? res.verifiedModels : [];
+              state.unavailableModels = Array.isArray(res.unavailableModels) ? res.unavailableModels : [];
+              state.availableModels = Array.isArray(res.availableModels) ? res.availableModels : [];
               state.providerLabel = res.providerLabel || state.providerLabel;
               state.model = res.model || state.model;
-              state.testNotice = (isAr ? 'تم الاتصال بنجاح — ' : 'Connected — ') + (res.model || '') + ' (' + Number(res.latencyMs || 0) + 'ms)';
+              state.testNotice = res.autoSwitched && res.message
+                ? res.message
+                : ((isAr ? 'تم الاتصال بنجاح — ' : 'Connected — ') + (res.model || '') + ' (' + Number(res.latencyMs || 0) + 'ms)');
             } else {
               state.testOk = false;
+              state.verifiedModels = Array.isArray(res && res.verifiedModels) ? res.verifiedModels : [];
+              state.unavailableModels = Array.isArray(res && res.unavailableModels) ? res.unavailableModels : [];
+              state.availableModels = Array.isArray(res && res.availableModels) ? res.availableModels : [];
               state.testNotice = String((res && (res.message || res.errorCode)) || (isAr ? 'تعذر التحقق من اتصال المزود.' : 'Could not verify AI provider.'));
             }
             if (container.isConnected) rerender();

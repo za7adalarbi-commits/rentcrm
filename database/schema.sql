@@ -1395,3 +1395,9 @@ CREATE TABLE IF NOT EXISTS kb_article_revisions (
 );
 CREATE INDEX IF NOT EXISTS idx_kb_article_revisions_art ON kb_article_revisions (article_id, version DESC);
 
+
+-- 45. Neon PostgreSQL Repair: ensure external_id on reservations & partial unique index
+ALTER TABLE reservations ADD COLUMN IF NOT EXISTS external_id TEXT DEFAULT NULL;
+UPDATE reservations SET external_id = NULLIF(BTRIM(source_reservation_id), '') WHERE (external_id IS NULL OR BTRIM(external_id) = '') AND COALESCE(BTRIM(source_reservation_id), '') <> '';
+CREATE INDEX IF NOT EXISTS idx_reservations_external_id_lookup ON reservations (external_id) WHERE deleted_at IS NULL AND external_id IS NOT NULL;
+

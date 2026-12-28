@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { AuthSession } from './auth.js';
 import { crmCore } from './auth.js';
-import type { DbExecutor } from './db.js';
+import { getDatabaseProviderInfo, getPoolMetrics, type DbExecutor } from './db.js';
 import { isLegacyGasMirrorEnabled } from './gasGuard.js';
 import { inspectJwtExpiryInfo, resolveServerConfig } from './serverConfig.js';
 import { getSupabaseStatusDiagnostics } from './supabaseClient.js';
@@ -95,7 +95,7 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
     errorLogsRes
   ] = await Promise.all([
     executor.query<any>(
-      `SELECT r.id, r.reservation_number, r.source_reservation_id, r.external_id, r.customer_name, r.customer_phone, r.company_name, r.branch_name,
+      `SELECT r.id, r.reservation_number, r.source_reservation_id, r.customer_name, r.customer_phone, r.company_name, r.branch_name,
               r.car_name, r.start_date, r.start_time, r.end_date, r.end_time, r.extended_until_date,
               r.extended_until_time, r.internal_status, r.original_status_ar, r.original_status_code,
               r.updated_at, r.has_problem, r.created_workflow_state, r.last_sync_at
@@ -577,6 +577,15 @@ export async function getLiveMonitoringData(executor: DbExecutor, session: AuthS
         connected: dbHealthy,
         latencyMs: dbLatencyMs,
         checkedAt: new Date(nowMs).toISOString(),
+        provider: getDatabaseProviderInfo().provider,
+        providerLabel: getDatabaseProviderInfo().label,
+        pool: {
+          maxPoolSize: getPoolMetrics().maxPoolSize,
+          totalCount: getPoolMetrics().totalCount,
+          idleCount: getPoolMetrics().idleCount,
+          waitingCount: getPoolMetrics().waitingCount,
+          poolExhausted: getPoolMetrics().poolExhausted
+        },
         supabase: supabaseDiag,
         rowCounts: {
           reservations: Number(tableCountsRow.reservations_count || 0),

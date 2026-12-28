@@ -517,17 +517,19 @@
       { label: isAr ? 'الإشعارات' : 'Notifications', val: Number(rc.notifications || 0) },
       { label: isAr ? 'مهام المزامنة' : 'Sync Jobs', val: Number(rc.syncJobs || 0) }
     ];
+    var provLabel = dbSec.providerLabel || 'Neon PostgreSQL';
+    var poolInfo = dbSec.pool || {};
     return (
       '<div class="zeyad-mon-sync-grid">' +
         '<div class="zeyad-mon-sync-card">' +
           '<span class="zeyad-mon-sync-label">' + (isAr ? 'اتصال قاعدة البيانات' : 'Database Connection') + '</span>' +
-          '<strong class="zeyad-mon-sync-val ' + (connected ? 'is-ok' : 'is-warn') + '">' + (connected ? (isAr ? 'متصل (PostgreSQL)' : 'Connected') : (isAr ? 'غير متصل' : 'Disconnected')) + '</strong>' +
+          '<strong class="zeyad-mon-sync-val ' + (connected ? 'is-ok' : 'is-warn') + '">' + (connected ? (isAr ? 'متصل — ' + provLabel : 'Connected — ' + provLabel) : (isAr ? 'غير متصل' : 'Disconnected')) + '</strong>' +
           '<small>' + (isAr ? 'زمن الاستجابة: ' : 'Latency: ') + Number(dbSec.latencyMs || 0) + 'ms · ' + esc(formatTs(dbSec.checkedAt)) + '</small>' +
         '</div>' +
         '<div class="zeyad-mon-sync-card">' +
-          '<span class="zeyad-mon-sync-label">Supabase</span>' +
-          '<strong class="zeyad-mon-sync-val">' + esc(supa.configured ? (isAr ? 'مضبوط' : 'Configured') : (isAr ? 'غير مكتمل' : 'Partial / PG Direct')) + '</strong>' +
-          '<small>' + esc(supa.mode || 'postgresql') + '</small>' +
+          '<span class="zeyad-mon-sync-label">' + (isAr ? 'مزود البيانات وحالة الاتصالات' : 'Database Provider & Pool') + '</span>' +
+          '<strong class="zeyad-mon-sync-val">' + esc(provLabel) + '</strong>' +
+          '<small>' + (isAr ? 'الحد الأقصى للاتصالات: ' : 'Max pool: ') + Number(poolInfo.maxPoolSize || 4) + ' · ' + (isAr ? 'خامل: ' : 'Idle: ') + Number(poolInfo.idleCount || 0) + (poolInfo.waitingCount ? (' · ' + (isAr ? 'منتظر: ' : 'Waiting: ') + poolInfo.waitingCount) : '') + '</small>' +
         '</div>' +
       '</div>' +
       '<div class="zeyad-mon-mini-grid">' +

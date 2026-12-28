@@ -622,11 +622,21 @@ export async function dispatchCrmRequest(
       case 'reportClientError':
         result = await queries.reportClientError(executor, session, payload);
         break;
-      case 'getAiStatus':
-        result = aiAssistant.getAiStatus();
+      case 'getAiStatus': {
+        const savedModel = await aiAssistant.getActiveAiModelOverride(executor);
+        result = aiAssistant.getAiStatus(process.env, savedModel);
         break;
+      }
       case 'testAiConnection':
-        result = await aiAssistant.testAiConnection();
+        result = await aiAssistant.testAiConnection({ executor, autoSelectOn404: true });
+        break;
+      case 'listAiModels': {
+        const savedModel = await aiAssistant.getActiveAiModelOverride(executor);
+        result = await aiAssistant.listNvidiaModels({ probe: payload?.probe !== false, modelOverride: savedModel });
+        break;
+      }
+      case 'setAiModel':
+        result = await aiAssistant.setVerifiedAiModel(executor, String(payload?.model || payload?.modelId || ''));
         break;
       case 'aiChat':
         result = await aiAssistant.runAiChat(executor, session, payload);
